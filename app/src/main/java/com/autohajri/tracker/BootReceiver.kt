@@ -9,7 +9,13 @@ class BootReceiver : BroadcastReceiver() {
         if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
             val cfg = AttendanceStore(context).getConfig()
             if (cfg.isSet) {
-                GeofenceHelper.registerDutyGeofence(context, cfg.lat, cfg.lng, cfg.radiusMeters)
+                GeofenceHelper.registerDutyGeofence(
+                    context,
+                    cfg.lat,
+                    cfg.lng,
+                    cfg.radiusMeters,
+                    cfg.dwellMinutes
+                )
             }
             AutoAbsentWorker.schedule(context)
         }

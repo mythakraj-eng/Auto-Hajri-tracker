@@ -11,16 +11,43 @@ class GeofenceBroadcastReceiver : BroadcastReceiver() {
         val event = GeofencingEvent.fromIntent(intent) ?: return
         if (event.hasError()) return
 
-        if (event.geofenceTransition == Geofence.GEOFENCE_TRANSITION_ENTER) {
-            val store = AttendanceStore(context)
-            val today = store.todayStr()
-            val added = store.markAttendance(today, "PRESENT", "Auto GPS", overwrite = false)
-            if (added) {
-                NotificationHelper.show(
-                    context,
-                    "Auto Hajri: Present Marked",
-                    "Aap duty location par pahunch gaye hain (${store.nowTimeStr()})."
-                )
+        val store = AttendanceStore(context)
+        val cfg = store.getConfig()
+
+        when (event.geofenceTransition) {
+            Geofence.GEOFENCE_TRANSITION_ENTER -> {
+                // Record entry timestamp for dual-layer anti-false hajri verification
+                val loc = event.triggeringLocation
+                if (loc != null && cfg.isSet) {
+                    val dist = store.calculateDistanceMeters(loc.latitude, loc.longitude, cfg.lat, cfg.lng)
+                    store.saveLastRadarCheck(dist, dist <= cfg.radiusMeters)
+                }
+            }
+            Geofence.GEOFENCE_TRANSITION_EXIT -> {
+                val loc = event.triggeringLocation
+                if (loc != null && cfg.isSet) {
+                    val dist = store.calculateDistanceMeters(loc.latitude, loc.longitude, cfg.lat, cfg.lng)
+                    store.saveLastRadarCheck(dist, false)
+                }
+            }
+            Geofence.GEOFENCE_TRANSITION_DWELL -> {
+                // Triggered only after worker stays inside the duty zone for >= dwellMinutes
+                val loc = event.triggeringLocation
+                if (loc != null && cfg.isSet) {
+                    // Reject severely inaccurate cell-tower jumps (> 120m inaccuracy)
+                    if (loc.hasAccuracy() && loc.accuracy > 120f) return
+                    val dist = store.calculateDistanceMeters(loc.latitude, loc.longitude, cfg.lat, cfg.lng)
+                    store.saveLastRadarCheck(dist, true)
+                }
+                val (marked, msg) = store.recordAutoArrival(sourceTag = "Geofence Dwell ${cfg.dwellMinutes}m")
+                if (marked) {
+                    NotificationHelper.show(
+                        context,
+                        "Auto Hajri Marked",
+                        msg,
+                        id = 1001
+                    )
+                }
             }
         }
     }

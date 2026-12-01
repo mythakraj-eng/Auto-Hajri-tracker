@@ -1,13 +1,12 @@
-# Auto Hajri — Standalone Android App
+# Auto Hajri Pro v3.0 — Enterprise Automatic Attendance Engine
 
-Automatic personal attendance (Hajri) app for Android:
-- **Auto-Present:** Uses background GPS Geofencing to mark **Present** automatically when you arrive at your duty location.
-- **Auto-Absent:** Uses WorkManager to automatically mark **Absent** if you don't arrive before your shift cutoff time (skipping your selected week-off).
-
-## GitHub par APK kaise banayein (Bina Android Studio ke)
-
-1. GitHub.com par ek **New Repository** banayein (jaise `auto-hajri-app`).
-2. Is `.zip` ko extract karein aur saari files (including `.github` folder) us repository mein upload/push karein.
-3. Repository ke **Actions** tab mein jayein — **Build Auto Hajri APK** workflow apne aap chalega (2–4 minute lagenge).
-4. Workflow green hone ke baad us par click karein aur **Artifacts** section se **`AutoHajri-APK`** download karein.
-5. Zip ke andar `app-debug.apk` milega — use apne Android phone mein install karein!
+100% Automatic Zero-Touch Industrial Attendance (Hajri) App for Android:
+- **Zero Manual Attendance Overrides:** 100% tamper-proof automatic attendance via GPS Geofencing + Continuous Dwell Engine.
+- **Redesigned Enterprise UI & Adaptive Icon:** Executive Dark-Slate & Emerald dashboard, live GPS Distance Radar, and an Android 8.0+ Adaptive Launcher Icon (`mipmap-anydpi-v26`) with radar ripples, biometric shield, and 24h shift clock arc.
+- **Anti-False Hajri (Dual-Layer Dwell Filter):** Requires staying inside the company duty zone for the configured dwell duration (default 15 mins) before marking hajri. Short company visits or passing by the gate never trigger false attendance.
+- **12-Hour Auto Shift Detection:** Day Shift (`08:00 – 20:00`) and Night Shift (`20:00 – 08:00`) with intelligent boundary resolution.
+- **Meal / Tea Break Deduplication:** Stepping out for lunch, dinner, or tea and returning in the same shift is automatically ignored so hajri never double-counts.
+- **Continuous Double Hajri (2x) & Shift Change Engine:**
+  - **Double Hajri (`2x`):** Automatically tracks Day + Night (or Night + Day) double shifts—even if the worker stays continuously inside the plant across the `20:00` or `08:00` shift boundary without leaving the geofence!
+  - **Shift Change (`⇄`):** Automatically detects when a worker completes Night Shift and returns for Day Shift (`Night -> Day`) or transitions `Day -> Night`, marking `SHIFT CHANGE`.
+- **Interactive Monthly Calendar:** Visual monthly grid with status ticks (`✓`, `2x`, `⇄`, `✕`, `WO`) on every date and detailed shift arrival timestamps.
