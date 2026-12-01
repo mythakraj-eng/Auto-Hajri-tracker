@@ -178,8 +178,7 @@ class MainActivity : AppCompatActivity() {
         val historyText = if (all.isEmpty()) {
             "Abhi koi record nahi hai."
         } else {
-            all.take(15).joinToString("
-") { r ->
+            all.take(15).joinToString("\n") { r ->
                 "${r.date}  —  ${r.status} (${r.time}, ${r.mode})"
             }
         }
