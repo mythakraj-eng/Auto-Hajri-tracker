@@ -3,7 +3,7 @@
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#F1F5F9"
+    android:background="#F7F9F8"
     android:orientation="vertical">
 
     <!-- Executive Dark-Slate & Indigo Gradient Header -->
@@ -40,7 +40,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:letterSpacing="0.01"
-                    android:text="Auto Hajri Pro"
+                    android:text="Auto Hajri"
                     android:textColor="#FFFFFF"
                     android:textSize="20sp"
                     android:textStyle="bold" />
@@ -64,7 +64,7 @@
                 android:paddingTop="5dp"
                 android:paddingEnd="12dp"
                 android:paddingBottom="5dp"
-                android:text="● AUTO GUARD"
+                android:text="● AUTOMATIC"
                 android:textColor="#047857"
                 android:textSize="11sp"
                 android:textStyle="bold" />
@@ -88,7 +88,7 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:text="GPS Dwell Engine · Zero Manual Override Mode"
+                android:text="Attendance runs automatically in the background"
                 android:textColor="#CBD5E1"
                 android:textSize="11sp" />
 
@@ -101,6 +101,15 @@
                 android:textSize="11sp"
                 android:textStyle="bold" />
         </LinearLayout>
+
+        <TextView
+            android:id="@+id/tvGuardianHealth"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="7dp"
+            android:text="Guardian V8 · Zero-Fail Multi-Signal Engine Active"
+            android:textColor="#CBD5E1"
+            android:textSize="11sp" />
     </LinearLayout>
 
     <ScrollView
@@ -120,9 +129,9 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 app:cardBackgroundColor="#FFFFFF"
-                app:cardCornerRadius="20dp"
-                app:cardElevation="2dp"
-                app:strokeColor="#E2E8F0"
+                app:cardCornerRadius="16dp"
+                app:cardElevation="1dp"
+                app:strokeColor="#E8EEEA"
                 app:strokeWidth="1dp">
 
                 <LinearLayout
@@ -280,7 +289,7 @@
                     app:cardBackgroundColor="#FFFFFF"
                     app:cardCornerRadius="16dp"
                     app:cardElevation="1dp"
-                    app:strokeColor="#E2E8F0"
+                    app:strokeColor="#E8EEEA"
                     app:strokeWidth="1dp">
 
                     <LinearLayout
@@ -318,7 +327,7 @@
                     app:cardBackgroundColor="#FFFFFF"
                     app:cardCornerRadius="16dp"
                     app:cardElevation="1dp"
-                    app:strokeColor="#E2E8F0"
+                    app:strokeColor="#E8EEEA"
                     app:strokeWidth="1dp">
 
                     <LinearLayout
@@ -356,7 +365,7 @@
                     app:cardBackgroundColor="#FFFFFF"
                     app:cardCornerRadius="16dp"
                     app:cardElevation="1dp"
-                    app:strokeColor="#E2E8F0"
+                    app:strokeColor="#E8EEEA"
                     app:strokeWidth="1dp">
 
                     <LinearLayout
@@ -393,7 +402,7 @@
                     app:cardBackgroundColor="#FFFFFF"
                     app:cardCornerRadius="16dp"
                     app:cardElevation="1dp"
-                    app:strokeColor="#E2E8F0"
+                    app:strokeColor="#E8EEEA"
                     app:strokeWidth="1dp">
 
                     <LinearLayout
@@ -430,9 +439,9 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="12dp"
                 app:cardBackgroundColor="#FFFFFF"
-                app:cardCornerRadius="20dp"
-                app:cardElevation="2dp"
-                app:strokeColor="#E2E8F0"
+                app:cardCornerRadius="16dp"
+                app:cardElevation="1dp"
+                app:strokeColor="#E8EEEA"
                 app:strokeWidth="1dp">
 
                 <LinearLayout
@@ -552,9 +561,9 @@
                 android:layout_marginTop="12dp"
                 android:layout_marginBottom="24dp"
                 app:cardBackgroundColor="#FFFFFF"
-                app:cardCornerRadius="20dp"
-                app:cardElevation="2dp"
-                app:strokeColor="#E2E8F0"
+                app:cardCornerRadius="16dp"
+                app:cardElevation="1dp"
+                app:strokeColor="#E8EEEA"
                 app:strokeWidth="1dp">
 
                 <LinearLayout
@@ -606,7 +615,7 @@
                             android:id="@+id/tvDutyLocation"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:text="Duty GPS Location not configured yet"
+                            android:text="Work location not set"
                             android:textColor="#F8FAFC"
                             android:textSize="13sp"
                             android:textStyle="bold" />
@@ -627,44 +636,33 @@
                         android:layout_marginTop="14dp"
                         android:orientation="horizontal">
 
-                        <com.google.android.material.button.MaterialButton
+                                                <com.google.android.material.button.MaterialButton
                             android:id="@+id/btnSetCurrentGps"
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
                             android:layout_marginEnd="6dp"
                             android:layout_weight="1"
-                            android:backgroundTint="#4F46E5"
-                            android:text="Lock Current GPS"
+                            android:backgroundTint="#167A55"
+                            android:text="Change Work Location"
                             android:textAllCaps="false"
                             android:textSize="13sp"
-                            app:cornerRadius="12dp" />
+                            app:cornerRadius="10dp" />
 
                         <com.google.android.material.button.MaterialButton
-                            android:id="@+id/btnManualLocation"
+                            android:id="@+id/btnBatteryShield"
                             style="@style/Widget.Material3.Button.OutlinedButton"
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
                             android:layout_marginStart="6dp"
                             android:layout_weight="1"
-                            android:text="Set Lat / Lng"
+                            android:text="Enable Doze Shield"
                             android:textAllCaps="false"
                             android:textColor="#0F172A"
                             android:textSize="13sp"
-                            app:cornerRadius="12dp"
+                            app:cornerRadius="10dp"
                             app:strokeColor="#CBD5E1" />
-                    </LinearLayout>
-
-                    <com.google.android.material.button.MaterialButton
-                        android:id="@+id/btnProtectionSettings"
-                        style="@style/Widget.Material3.Button.TextButton"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="4dp"
-                        android:text="Configure Anti-False Hajri Dwell Time, Radius &amp; Week-Off"
-                        android:textAllCaps="false"
-                        android:textColor="#4F46E5"
-                        android:textSize="13sp" />
-                </LinearLayout>
+</LinearLayout>
+</LinearLayout>
             </com.google.android.material.card.MaterialCardView>
 
         </LinearLayout>

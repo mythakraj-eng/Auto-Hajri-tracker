@@ -6,18 +6,30 @@ import android.content.Intent
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
-            val cfg = AttendanceStore(context).getConfig()
-            if (cfg.isSet) {
-                GeofenceHelper.registerDutyGeofence(
-                    context,
-                    cfg.lat,
-                    cfg.lng,
-                    cfg.radiusMeters,
-                    cfg.dwellMinutes
-                )
+        when (intent.action) {
+            Intent.ACTION_BOOT_COMPLETED,
+            Intent.ACTION_MY_PACKAGE_REPLACED,
+            Intent.ACTION_TIME_CHANGED,
+            Intent.ACTION_TIMEZONE_CHANGED -> {
+                val app = context.applicationContext
+                AutoAbsentWorker.schedule(app)
+                GuardianWorker.schedule(app)
+                ShiftBoundaryAlarmReceiver.scheduleNextBoundaryPulse(app)
+                if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
+                    app.getSharedPreferences("auto_hajri_pro_prefs", Context.MODE_PRIVATE)
+                        .edit().putBoolean("geofence_registered", false).apply()
+                }
+                val cfg = AttendanceStore(app).getConfig()
+                if (cfg.isSet && GeofenceHelper.hasRequiredLocationPermissions(app)) {
+                    GeofenceHelper.registerDutyGeofence(
+                        app,
+                        cfg.lat,
+                        cfg.lng,
+                        cfg.radiusMeters,
+                        cfg.dwellMinutes
+                    )
+                }
             }
-            AutoAbsentWorker.schedule(context)
         }
     }
 }

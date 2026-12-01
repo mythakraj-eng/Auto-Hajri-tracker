@@ -36,7 +36,15 @@ data class HajriRecord(
 }
 
 class AttendanceStore(context: Context) {
-    private val prefs = context.getSharedPreferences("auto_hajri_pro_prefs", Context.MODE_PRIVATE)
+    companion object {
+        private val RECORD_LOCK = Any()
+    }
+
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences("auto_hajri_pro_prefs", Context.MODE_PRIVATE)
+    private val database = LocalAttendanceDatabase(appContext).also {
+        it.migrateLegacyJsonIfNeeded(appContext)
+    }
 
     fun formatDate(cal: Calendar): String =
         SimpleDateFormat("yyyy-MM-dd", Locale.US).format(cal.time)
@@ -47,13 +55,17 @@ class AttendanceStore(context: Context) {
         SimpleDateFormat("hh:mm a", Locale.US).format(cal.time)
 
     fun saveDutyLocation(lat: Double, lng: Double, radiusMeters: Float = 150f) {
+        require(lat.isFinite() && lat in -90.0..90.0) { "Invalid latitude" }
+        require(lng.isFinite() && lng in -180.0..180.0) { "Invalid longitude" }
+        require(radiusMeters.isFinite() && radiusMeters in 50f..1000f) { "Invalid geofence radius" }
         prefs.edit()
             .putBoolean("duty_set", true)
             .putString("duty_lat", lat.toString())
             .putString("duty_lng", lng.toString())
             .putFloat("duty_radius", radiusMeters)
             .putLong("duty_set_epoch", System.currentTimeMillis())
-            .apply()
+            .commit().also { check(it) { "Unable to save work location" } }
+        WifiAnchorHelper.learnCurrentWifiAnchor(appContext, clearExisting = true)
     }
 
     fun saveProtectionRules(radiusMeters: Float, dwellMinutes: Int, weekOffDay: Int) {
@@ -63,6 +75,8 @@ class AttendanceStore(context: Context) {
             .putInt("week_off", weekOffDay)
             .apply()
     }
+
+    fun getDutyLocationSetEpoch(): Long = prefs.getLong("duty_set_epoch", 0L)
 
     fun getConfig(): DutyConfig {
         val isSet = prefs.getBoolean("duty_set", false)
@@ -95,208 +109,387 @@ class AttendanceStore(context: Context) {
         return res[0]
     }
 
-    /**
-     * Context-Aware 12-Hour Shift & Duty Date Engine:
-     * - Day Shift: 08:00 to 19:59 (Early arrival buffer 07:15–07:59 belongs to Day Shift ONLY
-     *   if yesterday's Night Shift was already marked or if user did not enter during Night Shift).
-     * - Night Shift: 20:00 to 07:59 (Times between 00:00 and 07:14 belong to yesterday's Night Shift;
-     *   07:15–07:59 maps to today's Day Shift for early morning arrivals).
-     */
-    fun resolveShiftAndDutyDate(cal: Calendar = Calendar.getInstance()): Pair<String, String> {
-        val hour = cal.get(Calendar.HOUR_OF_DAY)
-        val min = cal.get(Calendar.MINUTE)
-        val totalMins = hour * 60 + min
+    fun resolveShiftAndDutyDate(cal: Calendar = Calendar.getInstance()): Pair<String, String> =
+        ShiftPolicy.resolve(cal)
 
-        return when {
-            // 07:15 AM to 07:59 PM -> Today's Day Shift (08:00 - 20:00 window with 45m early gate buffer)
-            totalMins in (7 * 60 + 15) until (20 * 60) -> {
-                "DAY" to formatDate(cal)
-            }
-            // 08:00 PM to 11:59 PM -> Today's Night Shift (20:00 - 08:00 window)
-            totalMins >= 20 * 60 -> {
-                "NIGHT" to formatDate(cal)
-            }
-            // 12:00 AM to 07:14 AM -> Yesterday's Night Shift (20:00 - 08:00 window)
-            else -> {
-                val yest = (cal.clone() as Calendar).apply {
-                    add(Calendar.DAY_OF_MONTH, -1)
-                }
-                "NIGHT" to formatDate(yest)
-            }
-        }
-    }
-
-    /**
-     * Higher-Logic Automatic Arrival & Shift Transition Engine:
-     * 1. Meal / Tea Break Deduplication: Ignores repeat entries inside the same shift.
-     * 2. Continuous Double Hajri (2x):
-     *    - Case A: Day Shift + Night Shift on the same duty date -> DOUBLE (2x).
-     *    - Case B: Night Shift (yesterday) + Day Shift (today) continuous 24h duty -> Marks Shift Change / Double tracking.
-     * 3. Shift Change Detection (⇄):
-     *    - Worker did Night Shift yesterday and arrived for Day Shift today -> SHIFT_CHANGE (Night -> Day).
-     *    - Worker did Day Shift yesterday and arrived for Night Shift today -> SHIFT_CHANGE (Day -> Night).
-     */
     fun recordAutoArrival(
         cal: Calendar = Calendar.getInstance(),
         sourceTag: String = "GPS Dwell"
     ): Pair<Boolean, String> {
-        val (shift, dutyDate) = resolveShiftAndDutyDate(cal)
-        val existing = getRecord(dutyDate)
-        val timeNow = nowTimeStr(cal)
+        return synchronized(RECORD_LOCK) {
+            val (shift, dutyDate) = resolveShiftAndDutyDate(cal)
+            val existing = getRecord(dutyDate)
+            val timeNow = nowTimeStr(cal)
 
-        // 1. Meal / Lunch / Tea Break Deduplication
-        if (shift == "DAY" && existing?.dayMarked == true) {
-            return false to "Day Shift pehle se marked hai (${existing.dayTime}) — Meal/Break entry ignored"
-        }
-        if (shift == "NIGHT" && existing?.nightMarked == true) {
-            return false to "Night Shift pehle se marked hai (${existing.nightTime}) — Dinner/Break entry ignored"
-        }
+            // 1. Meal / Lunch / Tea Break Deduplication
+            if (shift == "DAY" && existing?.dayMarked == true) {
+                return@synchronized false to "Day Shift pehle se marked hai (${existing.dayTime}) — Meal/Break entry ignored"
+            }
+            if (shift == "NIGHT" && existing?.nightMarked == true) {
+                return@synchronized false to "Night Shift pehle se marked hai (${existing.nightTime}) — Dinner/Break entry ignored"
+            }
 
-        val yestCal = Calendar.getInstance().apply {
-            val parts = dutyDate.split("-").map { it.toInt() }
-            set(parts[0], parts[1] - 1, parts[2], 12, 0, 0)
-            add(Calendar.DAY_OF_MONTH, -1)
-        }
-        val yesterdayRec = getRecord(formatDate(yestCal))
+            // Snapshot previous state before committing so Upgrade 7 (Short-Visit Reversal) can cleanly revert if worker leaves within 35 mins
+            savePreArrivalSnapshot(dutyDate, shift, existing, cal.timeInMillis)
+            WifiAnchorHelper.learnCurrentWifiAnchor(appContext)
 
-        val dayMarked = (existing?.dayMarked == true) || (shift == "DAY")
-        val dayTime = if (shift == "DAY") timeNow else (existing?.dayTime ?: "")
-        val nightMarked = (existing?.nightMarked == true) || (shift == "NIGHT")
-        val nightTime = if (shift == "NIGHT") timeNow else (existing?.nightTime ?: "")
+            val yestCal = Calendar.getInstance().apply {
+                val parts = dutyDate.split("-").map { it.toInt() }
+                set(parts[0], parts[1] - 1, parts[2], 12, 0, 0)
+                add(Calendar.DAY_OF_MONTH, -1)
+            }
+            val yesterdayRec = getRecord(formatDate(yestCal))
 
-        val (newStatus, note) = when {
-            dayMarked && nightMarked -> {
-                "DOUBLE" to "Double Hajri 2x (Day + Night Continuous Duty)"
-            }
-            shift == "DAY" && yesterdayRec?.nightMarked == true -> {
-                "SHIFT_CHANGE" to "Shift Change (Night ➔ Day Continuous/Transition)"
-            }
-            shift == "NIGHT" && yesterdayRec?.dayMarked == true && !dayMarked -> {
-                "SHIFT_CHANGE" to "Shift Change (Day ➔ Night Rotation)"
-            }
-            shift == "DAY" -> {
-                "PRESENT" to "Day Shift (08:00 – 20:00) · Verified ($sourceTag)"
-            }
-            else -> {
-                "PRESENT" to "Night Shift (20:00 – 08:00) · Verified ($sourceTag)"
-            }
-        }
+            val dayMarked = (existing?.dayMarked == true) || (shift == "DAY")
+            val dayTime = if (shift == "DAY") timeNow else (existing?.dayTime ?: "")
+            val nightMarked = (existing?.nightMarked == true) || (shift == "NIGHT")
+            val nightTime = if (shift == "NIGHT") timeNow else (existing?.nightTime ?: "")
 
-        saveRecord(
-            HajriRecord(
-                date = dutyDate,
-                dayMarked = dayMarked,
-                dayTime = dayTime,
-                nightMarked = nightMarked,
-                nightTime = nightTime,
-                status = newStatus,
-                note = note
+            val (newStatus, note) = when {
+                dayMarked && nightMarked -> {
+                    "DOUBLE" to "Double Hajri 2x (Day + Night Continuous Duty)"
+                }
+                shift == "DAY" && yesterdayRec?.nightMarked == true -> {
+                    "SHIFT_CHANGE" to "Shift Change (Night ➔ Day Continuous/Transition)"
+                }
+                shift == "NIGHT" && yesterdayRec?.dayMarked == true && !dayMarked -> {
+                    "SHIFT_CHANGE" to "Shift Change (Day ➔ Night Rotation)"
+                }
+                shift == "DAY" -> {
+                    "PRESENT" to "Day Shift (08:00 – 20:00) · Verified ($sourceTag)"
+                }
+                else -> {
+                    "PRESENT" to "Night Shift (20:00 – 08:00) · Verified ($sourceTag)"
+                }
+            }
+
+            saveRecord(
+                HajriRecord(
+                    date = dutyDate,
+                    dayMarked = dayMarked,
+                    dayTime = dayTime,
+                    nightMarked = nightMarked,
+                    nightTime = nightTime,
+                    status = newStatus,
+                    note = note
+                )
             )
-        )
-        return true to "$note @ $timeNow"
+            return@synchronized true to "$note @ $timeNow"
+        }
+    }
+
+    private fun savePreArrivalSnapshot(
+        dutyDate: String,
+        shift: String,
+        previous: HajriRecord?,
+        arrivalEpochMs: Long
+    ) {
+        val keyPrefix = "arrival_guard_${dutyDate}_$shift"
+        val entryEpochKey = "continuous_entry_epoch_${dutyDate}_$shift"
+        val firstSeenMs = prefs.getLong(entryEpochKey, 0L).takeIf { it > 0L }
+            ?: (arrivalEpochMs - getConfig().dwellMinutes * 60_000L)
+        val editor = prefs.edit()
+            .putLong("${keyPrefix}_entry_ms", firstSeenMs)
+            .putLong("${keyPrefix}_commit_ms", arrivalEpochMs)
+            .putBoolean("${keyPrefix}_had_prev", previous != null)
+        if (previous != null) {
+            val prevJson = JSONObject().apply {
+                put("dayMarked", previous.dayMarked)
+                put("dayTime", previous.dayTime)
+                put("nightMarked", previous.nightMarked)
+                put("nightTime", previous.nightTime)
+                put("status", previous.status)
+                put("note", previous.note)
+            }.toString()
+            editor.putString("${keyPrefix}_prev_json", prevJson)
+        }
+        editor.apply()
     }
 
     /**
-     * Dual-Layer Anti-False Hajri Dwell Verifier for Continuous Shift Rollover:
-     * When a worker is already inside the company at 08:00 PM (Night Shift start) or 08:00 AM (Day Shift start),
-     * Play Services does not fire a second DWELL transition unless they exit and re-enter.
-     * This method tracks continuous inside-zone timestamps across samples and marks Hajri ONLY after
-     * the worker has continuously stayed inside the geofence for >= dwellMinutes in the new shift.
+     * Upgrade 7: Smart 35-Minute Short-Visit Reversal Guard.
      */
+    fun evaluateShortVisitExitReversal(
+        rawDistanceMeters: Float,
+        nowMs: Long = System.currentTimeMillis()
+    ): Pair<Boolean, String> {
+        return synchronized(RECORD_LOCK) {
+            val cfg = getConfig()
+            if (!cfg.isSet) return@synchronized false to "Not configured"
+            val (shift, dutyDate) = resolveShiftAndDutyDate(
+                Calendar.getInstance().apply { timeInMillis = nowMs }
+            )
+            val current = getRecord(dutyDate) ?: return@synchronized false to "No record"
+            val shiftMarked = if (shift == "DAY") current.dayMarked else current.nightMarked
+            if (!shiftMarked) return@synchronized false to "Shift not marked"
+
+            val keyPrefix = "arrival_guard_${dutyDate}_$shift"
+            val entryMs = prefs.getLong("${keyPrefix}_entry_ms", 0L)
+            if (!ShiftPolicy.shouldRevertShortVisit(entryMs, nowMs, rawDistanceMeters, cfg.radiusMeters)) {
+                return@synchronized false to "Stay exceeds short-visit reversal window"
+            }
+
+            val hadPrev = prefs.getBoolean("${keyPrefix}_had_prev", false)
+            val prevJsonStr = prefs.getString("${keyPrefix}_prev_json", null)
+            if (hadPrev && !prevJsonStr.isNullOrBlank()) {
+                val obj = JSONObject(prevJsonStr)
+                val restored = HajriRecord(
+                    date = dutyDate,
+                    dayMarked = obj.optBoolean("dayMarked", false),
+                    dayTime = obj.optString("dayTime", ""),
+                    nightMarked = obj.optBoolean("nightMarked", false),
+                    nightTime = obj.optString("nightTime", ""),
+                    status = obj.optString("status", "PRESENT"),
+                    note = obj.optString("note", "")
+                )
+                saveRecord(restored)
+            } else {
+                database.delete(dutyDate)
+            }
+            resetPresenceSessionForCurrentShift()
+            prefs.edit()
+                .remove("${keyPrefix}_entry_ms")
+                .remove("${keyPrefix}_commit_ms")
+                .remove("${keyPrefix}_had_prev")
+                .remove("${keyPrefix}_prev_json")
+                .apply()
+
+            val stayMins = ((nowMs - entryMs) / 60_000L).coerceAtLeast(1L)
+            runCatching {
+                LocalEventJournal(appContext).use { journal ->
+                    journal.append(
+                        eventId = "short-visit-revert-$dutyDate-$shift-$nowMs",
+                        eventType = "SHORT_VISIT_REVERTED",
+                        eventTimeMs = nowMs,
+                        distanceMeters = rawDistanceMeters,
+                        accuracyMeters = null,
+                        outcome = "REVERTED",
+                        detail = "Short visit (${stayMins}m < 35m) reverted after confirmed exit (${rawDistanceMeters.toInt()}m)"
+                    )
+                }
+            }
+            return@synchronized true to "Short company visit (${stayMins}m) ignored — False Hajri prevented"
+        }
+    }
+
+    /**
+     * Upgrade 1, 5 & 6: Accuracy-Weighted Indoor GPS + Retroactive Journal Self-Healing.
+     */
+    fun evaluateContinuousPresence(location: Location): Pair<Boolean, String> {
+        val age = System.currentTimeMillis() - location.time
+        val fixElapsedMs = location.elapsedRealtimeNanos / 1_000_000L
+        val elapsedAge = android.os.SystemClock.elapsedRealtime() - fixElapsedMs
+        val wifiMatched = WifiAnchorHelper.isConnectedToAnchoredWifi(appContext)
+        val maxAcc = if (wifiMatched) 220f else 150f
+
+        if (location.accuracy <= 0f || location.accuracy > maxAcc ||
+            !location.latitude.isFinite() || !location.longitude.isFinite() ||
+            location.latitude !in -90.0..90.0 || location.longitude !in -180.0..180.0) {
+            return false to "Location accuracy is insufficient for attendance verification"
+        }
+        if (age !in -120_000L..120_000L || fixElapsedMs <= 0L || elapsedAge !in 0L..120_000L) {
+            return false to "Location fix is stale; waiting for a fresh GPS sample"
+        }
+        val cfg = getConfig()
+        if (!cfg.isSet) return false to "Duty location not configured"
+
+        val rawDistance = calculateDistanceMeters(location.latitude, location.longitude, cfg.lat, cfg.lng)
+        val effDistance = ShiftPolicy.effectiveDistanceMeters(rawDistance, location.accuracy, wifiMatched)
+        val inside = ShiftPolicy.isInsideDutyZone(rawDistance, location.accuracy, cfg.radiusMeters, wifiMatched)
+
+        if (!inside) {
+            val (reverted, revMsg) = evaluateShortVisitExitReversal(rawDistance, location.time)
+            if (reverted) return false to revMsg
+            return evaluateContinuousPresence(rawDistance)
+        }
+
+        // Upgrade 6: Retroactive Journal Self-Healing
+        val (healed, healMsg) = attemptRetroactiveJournalSelfHeal(location.time, effDistance)
+        if (healed) return true to healMsg
+
+        return evaluateContinuousPresence(effDistance)
+    }
+
+    fun attemptRetroactiveJournalSelfHeal(
+        nowMs: Long = System.currentTimeMillis(),
+        currentEffectiveDistance: Float = 0f
+    ): Pair<Boolean, String> {
+        val cfg = getConfig()
+        if (!cfg.isSet || currentEffectiveDistance > cfg.radiusMeters) {
+            return false to "Not inside zone for self-healing"
+        }
+        val nowCal = Calendar.getInstance().apply { timeInMillis = nowMs }
+        val (shift, dutyDate) = resolveShiftAndDutyDate(nowCal)
+        val existing = getRecord(dutyDate)
+        val alreadyMarked = (shift == "DAY" && existing?.dayMarked == true) ||
+            (shift == "NIGHT" && existing?.nightMarked == true)
+        if (alreadyMarked) return false to "Shift already marked"
+
+        val shiftStartMs = runCatching {
+            val parsed = SimpleDateFormat("yyyy-MM-dd", Locale.US).parse(dutyDate) ?: Date(nowMs)
+            Calendar.getInstance().apply {
+                time = parsed
+                if (shift == "DAY") {
+                    set(Calendar.HOUR_OF_DAY, 7)
+                    set(Calendar.MINUTE, 15)
+                } else {
+                    set(Calendar.HOUR_OF_DAY, 20)
+                    set(Calendar.MINUTE, 0)
+                }
+                set(Calendar.SECOND, 0)
+                set(Calendar.MILLISECOND, 0)
+            }.timeInMillis
+        }.getOrDefault(nowMs - 3 * 3600_000L)
+
+        val earliestEntryMs = runCatching {
+            LocalEventJournal(appContext).use { journal ->
+                journal.findUnbrokenInZoneEntrySince(shiftStartMs, cfg.radiusMeters)
+            }
+        }.getOrNull() ?: return false to "No prior unbroken journal entry"
+
+        val continuousMins = (nowMs - earliestEntryMs) / 60_000L
+        if (continuousMins >= cfg.dwellMinutes) {
+            val entryCal = Calendar.getInstance().apply { timeInMillis = earliestEntryMs }
+            return recordAutoArrival(
+                cal = entryCal,
+                sourceTag = "Journal Self-Healed (${continuousMins}m stay)"
+            )
+        }
+        return false to "Journal continuity ${continuousMins}/${cfg.dwellMinutes}m"
+    }
+
     fun evaluateContinuousPresence(distanceMeters: Float): Pair<Boolean, String> {
         val cfg = getConfig()
         if (!cfg.isSet) return false to "Duty location not configured"
 
         val inside = distanceMeters <= cfg.radiusMeters
         saveLastRadarCheck(distanceMeters, inside)
-
         val nowMs = System.currentTimeMillis()
+        val nowElapsed = android.os.SystemClock.elapsedRealtime()
+        val (shift, dutyDate) = resolveShiftAndDutyDate()
+        val entryKey = "continuous_entry_epoch_${dutyDate}_$shift"
+        val elapsedKey = "${entryKey}_elapsed"
+        val lastSampleKey = "${entryKey}_last_sample"
         if (!inside) {
-            prefs.edit().remove("continuous_entry_epoch").apply()
+            prefs.edit().remove(entryKey).remove(elapsedKey).remove(lastSampleKey).commit()
             return false to "Outside duty zone (${distanceMeters.toInt()}m)"
         }
 
-        val (shift, dutyDate) = resolveShiftAndDutyDate()
         val existing = getRecord(dutyDate)
         val alreadyMarked = (shift == "DAY" && existing?.dayMarked == true) ||
             (shift == "NIGHT" && existing?.nightMarked == true)
+        if (alreadyMarked) return false to "Current shift ($shift) already verified"
 
-        if (alreadyMarked) {
-            return false to "Current shift ($shift) already verified"
-        }
-
-        val entryKey = "continuous_entry_epoch_${dutyDate}_$shift"
         val firstSeenMs = prefs.getLong(entryKey, 0L)
-        if (firstSeenMs == 0L) {
-            prefs.edit().putLong(entryKey, nowMs).apply()
-            return false to "Dwell verification started for $shift Shift"
+        val firstSeenElapsed = prefs.getLong(elapsedKey, 0L)
+        val lastSampleElapsed = prefs.getLong(lastSampleKey, 0L)
+
+        if (firstSeenMs == 0L || firstSeenElapsed == 0L ||
+            (lastSampleElapsed > 0L && nowElapsed - lastSampleElapsed > 45 * 60 * 1000L) ||
+            nowElapsed < firstSeenElapsed) {
+            prefs.edit()
+                .putLong(entryKey, nowMs)
+                .putLong(elapsedKey, nowElapsed)
+                .putLong(lastSampleKey, nowElapsed)
+                .apply()
+            return false to "Presence verification started for $shift Shift"
         }
 
-        val elapsedMinutes = (nowMs - firstSeenMs) / (60 * 1000)
+        if (nowElapsed <= lastSampleElapsed) return false to "Waiting for a fresh location sample"
+        prefs.edit().putLong(lastSampleKey, nowElapsed).apply()
+        val elapsedMinutes = (nowElapsed - firstSeenElapsed) / 60_000L
         if (elapsedMinutes >= cfg.dwellMinutes) {
-            return recordAutoArrival(Calendar.getInstance(), sourceTag = "Auto Shift Dwell ${cfg.dwellMinutes}m")
+            return recordAutoArrival(Calendar.getInstance(), sourceTag = "Zero-Fail Dwell ${cfg.dwellMinutes}m")
         }
-
         return false to "Dwell in progress: ${elapsedMinutes}/${cfg.dwellMinutes} min"
     }
 
-    fun markAutoAbsent(dateStr: String): Boolean {
-        if (getRecord(dateStr) != null) return false
-        saveRecord(
-            HajriRecord(
-                date = dateStr,
-                dayMarked = false,
-                dayTime = "",
-                nightMarked = false,
-                nightTime = "",
-                status = "ABSENT",
-                note = "Auto Absent (No Day/Night Duty Entry)"
-            )
+    fun primeEntrySessionFromGeofence(eventTimeMs: Long, effectiveDistanceMeters: Float) {
+        val cfg = getConfig()
+        if (!cfg.isSet || effectiveDistanceMeters > cfg.radiusMeters) return
+        val nowElapsed = android.os.SystemClock.elapsedRealtime()
+        val (shift, dutyDate) = resolveShiftAndDutyDate(
+            Calendar.getInstance().apply { timeInMillis = eventTimeMs }
         )
-        return true
+        val entryKey = "continuous_entry_epoch_${dutyDate}_$shift"
+        val elapsedKey = "${entryKey}_elapsed"
+        val lastSampleKey = "${entryKey}_last_sample"
+        if (prefs.getLong(entryKey, 0L) == 0L) {
+            prefs.edit()
+                .putLong(entryKey, eventTimeMs)
+                .putLong(elapsedKey, nowElapsed)
+                .putLong(lastSampleKey, nowElapsed)
+                .apply()
+        }
+    }
+
+    fun resetPresenceSessionForCurrentShift() {
+        val (shift, dutyDate) = resolveShiftAndDutyDate()
+        val entryKey = "continuous_entry_epoch_${dutyDate}_$shift"
+        prefs.edit()
+            .remove(entryKey)
+            .remove("${entryKey}_elapsed")
+            .remove("${entryKey}_last_sample")
+            .commit()
+    }
+
+    fun markAutoAbsent(dateStr: String): Boolean {
+        return synchronized(RECORD_LOCK) {
+            if (getRecord(dateStr) != null) return@synchronized false
+            saveRecord(
+                HajriRecord(
+                    date = dateStr,
+                    dayMarked = false,
+                    dayTime = "",
+                    nightMarked = false,
+                    nightTime = "",
+                    status = "ABSENT",
+                    note = "Auto Absent (No Day/Night Duty Entry)"
+                )
+            )
+            true
+        }
     }
 
     private fun saveRecord(rec: HajriRecord) {
-        val raw = prefs.getString("records_json", "{}") ?: "{}"
-        val root = JSONObject(raw)
-        val obj = JSONObject().apply {
-            put("dayMarked", rec.dayMarked)
-            put("dayTime", rec.dayTime)
-            put("nightMarked", rec.nightMarked)
-            put("nightTime", rec.nightTime)
-            put("status", rec.status)
-            put("note", rec.note)
-        }
-        root.put(rec.date, obj)
-        prefs.edit().putString("records_json", root.toString()).apply()
+        database.save(rec)
+        FirebaseSyncManager.get(appContext).syncRecord(rec)
     }
 
     fun getRecord(dateStr: String): HajriRecord? {
-        val raw = prefs.getString("records_json", "{}") ?: "{}"
-        val root = JSONObject(raw)
-        if (!root.has(dateStr)) return null
-        val obj = root.getJSONObject(dateStr)
-        return HajriRecord(
-            date = dateStr,
-            dayMarked = obj.optBoolean("dayMarked", false),
-            dayTime = obj.optString("dayTime", ""),
-            nightMarked = obj.optBoolean("nightMarked", false),
-            nightTime = obj.optString("nightTime", ""),
-            status = obj.optString("status", ""),
-            note = obj.optString("note", "")
-        )
+        database.get(dateStr)?.let { return it }
+        if (prefs.getBoolean("v5_sqlite_migrated", false)) return null
+        return try {
+            val root = JSONObject(prefs.getString("records_json", "{}") ?: "{}")
+            val obj = root.optJSONObject(dateStr) ?: return null
+            HajriRecord(
+                date = dateStr,
+                dayMarked = obj.optBoolean("dayMarked", false),
+                dayTime = obj.optString("dayTime", ""),
+                nightMarked = obj.optBoolean("nightMarked", false),
+                nightTime = obj.optString("nightTime", ""),
+                status = obj.optString("status", ""),
+                note = obj.optString("note", "")
+            )
+        } catch (_: Exception) {
+            null
+        }
     }
 
     fun getMonthRecords(year: Int, monthZeroBased: Int): Map<String, HajriRecord> {
         val prefix = String.format(Locale.US, "%04d-%02d-", year, monthZeroBased + 1)
-        val raw = prefs.getString("records_json", "{}") ?: "{}"
-        val root = JSONObject(raw)
-        val map = mutableMapOf<String, HajriRecord>()
-        val keys = root.keys()
-        while (keys.hasNext()) {
-            val d = keys.next()
-            if (d.startsWith(prefix)) {
-                getRecord(d)?.let { map[d] = it }
+        val map = database.getMonth(prefix).toMutableMap()
+        if (!prefs.getBoolean("v5_sqlite_migrated", false)) {
+            try {
+                val root = JSONObject(prefs.getString("records_json", "{}") ?: "{}")
+                val keys = root.keys()
+                while (keys.hasNext()) {
+                    val date = keys.next()
+                    if (date.startsWith(prefix) && !map.containsKey(date)) {
+                        getRecord(date)?.let { map[date] = it }
+                    }
+                }
+            } catch (_: Exception) {
             }
         }
         return map

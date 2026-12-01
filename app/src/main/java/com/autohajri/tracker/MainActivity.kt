@@ -2,17 +2,18 @@ package com.autohajri.tracker
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.Gravity
-import android.widget.ArrayAdapter
-import android.widget.EditText
+import android.view.View
 import android.widget.LinearLayout
-import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -33,22 +34,18 @@ class MainActivity : AppCompatActivity() {
     private var viewYear: Int = Calendar.getInstance().get(Calendar.YEAR)
     private var viewMonth: Int = Calendar.getInstance().get(Calendar.MONTH)
     private var selectedDateStr: String = ""
-    private var pendingGpsCapture: Boolean = false
+    private var afterPermissionAction: (() -> Unit)? = null
 
     private val foregroundPermsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { grants ->
-        val fineGranted = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true
+        val fineGranted = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
         if (fineGranted) {
-            requestBackgroundLocationIfNeeded()
-            if (pendingGpsCapture) {
-                pendingGpsCapture = false
-                captureAndSaveDutySpot()
-            } else {
-                reRegisterGeofenceIfConfigured()
-            }
+            continuePermissionFlow()
         } else {
-            Toast.makeText(this, "Auto-Hajri ke liye Precise GPS permission zaroori hai", Toast.LENGTH_SHORT).show()
+            afterPermissionAction = null
+            Toast.makeText(this, "Precise GPS permission is required for automatic attendance", Toast.LENGTH_LONG).show()
             refreshAll()
         }
     }
@@ -57,12 +54,16 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
-            reRegisterGeofenceIfConfigured()
-            Toast.makeText(this, "24x7 Background Auto-Hajri Guard Active!", Toast.LENGTH_SHORT).show()
+            val action = afterPermissionAction
+            afterPermissionAction = null
+            action?.invoke() ?: reRegisterGeofenceIfConfigured()
+            requestBatteryOptimizationWhitelistIfNeeded()
+            Toast.makeText(this, "24x7 Background Auto-Hajri Guard enabled", Toast.LENGTH_SHORT).show()
         } else {
+            afterPermissionAction = null
             Toast.makeText(
                 this,
-                "Background Auto-Hajri ke liye Location Settings mein 'Allow all the time' chunein",
+                "For automatic attendance, allow location access all the time in App Settings.",
                 Toast.LENGTH_LONG
             ).show()
         }
@@ -76,23 +77,31 @@ class MainActivity : AppCompatActivity() {
         store = AttendanceStore(this)
         selectedDateStr = store.todayStr()
 
+        val firebaseSync = FirebaseSyncManager.get(this)
+        if (firebaseSync.isConfigured()) {
+            firebaseSync.startRealtimeListener()
+            firebaseSync.syncAllLocalRecords()
+            val profilePrefs = getSharedPreferences("auto_hajri_profile", MODE_PRIVATE)
+            if (profilePrefs.getBoolean("profile_complete", false)) {
+                firebaseSync.syncProfile(
+                    profilePrefs.getString("display_name", "") ?: "",
+                    profilePrefs.getString("phone_number", "") ?: ""
+                )
+            }
+        }
+
         AutoAbsentWorker.schedule(this)
-        AutoAbsentWorker.checkPastDaysAbsent(this)
+        GuardianWorker.schedule(this)
+        ShiftBoundaryAlarmReceiver.scheduleNextBoundaryPulse(this)
 
         findViewById<MaterialButton>(R.id.btnSetCurrentGps).setOnClickListener {
-            pendingGpsCapture = true
             ensurePermissionsAndRun {
-                pendingGpsCapture = false
                 captureAndSaveDutySpot()
             }
         }
 
-        findViewById<MaterialButton>(R.id.btnManualLocation).setOnClickListener {
-            showManualLocationDialog()
-        }
-
-        findViewById<MaterialButton>(R.id.btnProtectionSettings).setOnClickListener {
-            showProtectionSettingsDialog()
+        findViewById<MaterialButton>(R.id.btnBatteryShield).setOnClickListener {
+            requestBatteryOptimizationWhitelistIfNeeded(forcePrompt = true)
         }
 
         findViewById<MaterialButton>(R.id.btnPrevMonth).setOnClickListener {
@@ -114,17 +123,56 @@ class MainActivity : AppCompatActivity() {
         }
 
         refreshAll()
+        window.decorView.post { UserProfilePrompt.showIfNeeded(this) }
     }
 
     override fun onResume() {
         super.onResume()
-        probeLiveDistanceRadar()
+        val firebaseSync = FirebaseSyncManager.get(this)
+        if (firebaseSync.isConfigured()) {
+            firebaseSync.syncAllLocalRecords()
+            val profilePrefs = getSharedPreferences("auto_hajri_profile", MODE_PRIVATE)
+            if (profilePrefs.getBoolean("profile_complete", false)) {
+                firebaseSync.syncProfile(
+                    profilePrefs.getString("display_name", "") ?: "",
+                    profilePrefs.getString("phone_number", "") ?: ""
+                )
+            }
+        }
+        ShiftBoundaryAlarmReceiver.scheduleNextBoundaryPulse(this)
+        if (GeofenceHelper.hasRequiredLocationPermissions(this)) {
+            reRegisterGeofenceIfConfigured()
+            probeLiveDistanceRadar()
+        }
         refreshAll()
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
+    @SuppressLint("BatteryLife")
+    private fun requestBatteryOptimizationWhitelistIfNeeded(forcePrompt: Boolean = false) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            if (!GuardianEngine.isIgnoringBatteryOptimizations(this)) {
+                try {
+                    val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                        data = Uri.parse("package:$packageName")
+                    }
+                    startActivity(intent)
+                } catch (_: Exception) {
+                    if (forcePrompt) {
+                        runCatching {
+                            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                        }
+                    }
+                }
+            } else if (forcePrompt) {
+                Toast.makeText(this, "Battery Doze Shield is already active (Unrestricted)!", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
     private fun ensurePermissionsAndRun(onReady: () -> Unit) {
+        afterPermissionAction = onReady
         val perms = mutableListOf(
             Manifest.permission.ACCESS_FINE_LOCATION,
             Manifest.permission.ACCESS_COARSE_LOCATION
@@ -132,26 +180,29 @@ class MainActivity : AppCompatActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             perms.add(Manifest.permission.POST_NOTIFICATIONS)
         }
-        val allGranted = perms.all {
-            ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
+        val missing = perms.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
-        if (allGranted) {
-            requestBackgroundLocationIfNeeded()
-            onReady()
+        if (missing.isEmpty()) {
+            continuePermissionFlow()
         } else {
-            foregroundPermsLauncher.launch(perms.toTypedArray())
+            foregroundPermsLauncher.launch(missing.toTypedArray())
         }
     }
 
-    private fun requestBackgroundLocationIfNeeded() {
+    private fun continuePermissionFlow() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val granted = ContextCompat.checkSelfPermission(
+            val backgroundGranted = ContextCompat.checkSelfPermission(
                 this, Manifest.permission.ACCESS_BACKGROUND_LOCATION
             ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) {
+            if (!backgroundGranted) {
                 backgroundPermLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+                return
             }
         }
+        val action = afterPermissionAction
+        afterPermissionAction = null
+        action?.invoke()
     }
 
     private fun reRegisterGeofenceIfConfigured() {
@@ -178,12 +229,16 @@ class MainActivity : AppCompatActivity() {
         fused.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
             .addOnSuccessListener { loc ->
                 if (loc != null) {
-                    val dist = store.calculateDistanceMeters(
-                        loc.latitude, loc.longitude, cfg.lat, cfg.lng
-                    )
-                    val (marked, msg) = store.evaluateContinuousPresence(dist)
+                    val wifiMatched = WifiAnchorHelper.isConnectedToAnchoredWifi(this)
+                    val rawDist = store.calculateDistanceMeters(loc.latitude, loc.longitude, cfg.lat, cfg.lng)
+                    val inside = ShiftPolicy.isInsideDutyZone(rawDist, loc.accuracy, cfg.radiusMeters, wifiMatched)
+                    GuardianEngine.recordValidLocationEvidence(this, loc.time, inside)
+
+                    val (marked, msg) = store.evaluateContinuousPresence(loc)
                     if (marked) {
                         NotificationHelper.show(this, "Auto Hajri Verified", msg)
+                    } else if (inside) {
+                        ActiveDwellVerificationWorker.scheduleAfterEnter(this, cfg.dwellMinutes)
                     }
                     refreshAll()
                 }
@@ -192,155 +247,83 @@ class MainActivity : AppCompatActivity() {
 
     @SuppressLint("MissingPermission")
     private fun captureAndSaveDutySpot() {
-        Toast.makeText(this, "High-accuracy Duty GPS lock kar rahe hain...", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "Locking your Work Location + Indoor Wi-Fi Anchor…", Toast.LENGTH_SHORT).show()
         val fused = LocationServices.getFusedLocationProviderClient(this)
         fused.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
             .addOnSuccessListener { loc ->
-                if (loc != null) {
+                val elapsedAge = loc?.let {
+                    if (it.elapsedRealtimeNanos > 0L) android.os.SystemClock.elapsedRealtime() - it.elapsedRealtimeNanos / 1_000_000L
+                    else Long.MAX_VALUE
+                }
+                if (loc != null && loc.accuracy > 0f && loc.accuracy <= 85f &&
+                    kotlin.math.abs(System.currentTimeMillis() - loc.time) <= 120_000L &&
+                    elapsedAge != null && elapsedAge in 0L..120_000L) {
                     val cfg = store.getConfig()
-                    store.saveDutyLocation(loc.latitude, loc.longitude, cfg.radiusMeters)
-                    store.saveLastRadarCheck(0f, true)
                     GeofenceHelper.registerDutyGeofence(
-                        this, loc.latitude, loc.longitude, cfg.radiusMeters, cfg.dwellMinutes
-                    ) {
-                        refreshAll()
+                        this, loc.latitude, loc.longitude, cfg.radiusMeters, cfg.dwellMinutes,
+                        persistNewWorkLocation = true
+                    ) { registered ->
+                        if (registered) {
+                            store.saveLastRadarCheck(0f, true)
+                            ActiveDwellVerificationWorker.scheduleAfterEnter(this, cfg.dwellMinutes)
+                            requestBatteryOptimizationWhitelistIfNeeded()
+                            refreshAll()
+                            Toast.makeText(
+                                this,
+                                "Work location & Dual-Geofence locked! Zero-Fail Guardian V8 active.",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        } else {
+                            Toast.makeText(
+                                this,
+                                "Could not activate the new location. Previous location is retained.",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
                     }
-                    refreshAll()
-                    Toast.makeText(
-                        this,
-                        "Duty Location Locked! ${cfg.dwellMinutes} min dwell guard active.",
-                        Toast.LENGTH_SHORT
-                    ).show()
                 } else {
-                    Toast.makeText(this, "GPS signal nahi mila, phone ka Location ON karein", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "GPS signal not clear. Step near a window/gate and try again.", Toast.LENGTH_SHORT).show()
                 }
             }
-    }
-
-    private fun showManualLocationDialog() {
-        val cfg = store.getConfig()
-        val layout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(22), dp(14), dp(22), dp(8))
-        }
-        val etLat = EditText(this).apply {
-            hint = "Company Latitude (e.g. 23.02250)"
-            if (cfg.isSet) setText(cfg.lat.toString())
-        }
-        val etLng = EditText(this).apply {
-            hint = "Company Longitude (e.g. 72.57140)"
-            if (cfg.isSet) setText(cfg.lng.toString())
-        }
-        layout.addView(etLat)
-        layout.addView(etLng)
-
-        AlertDialog.Builder(this)
-            .setTitle("Configure Duty Zone Coordinates")
-            .setMessage("Google Maps se apni company/plant ke exact Lat & Lng daalein:")
-            .setView(layout)
-            .setPositiveButton("Lock Coordinates") { _, _ ->
-                val lat = etLat.text.toString().trim().toDoubleOrNull()
-                val lng = etLng.text.toString().trim().toDoubleOrNull()
-                if (lat == null || lng == null || lat !in -90.0..90.0 || lng !in -180.0..180.0) {
-                    Toast.makeText(this, "Valid Latitude (-90..90) aur Longitude (-180..180) daalein", Toast.LENGTH_SHORT).show()
-                    return@setPositiveButton
-                }
-                store.saveDutyLocation(lat, lng, cfg.radiusMeters)
-                ensurePermissionsAndRun {
-                    GeofenceHelper.registerDutyGeofence(
-                        this, lat, lng, cfg.radiusMeters, cfg.dwellMinutes
-                    ) {
-                        probeLiveDistanceRadar()
-                        refreshAll()
-                    }
-                }
-                refreshAll()
-                Toast.makeText(this, "Company Duty Coordinates Locked!", Toast.LENGTH_SHORT).show()
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    private fun showProtectionSettingsDialog() {
-        val cfg = store.getConfig()
-        val layout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(22), dp(14), dp(22), dp(8))
-        }
-
-        val tvDwell = TextView(this).apply {
-            text = "Min Continuous Stay (Anti-False Hajri Filter):"
-            setTypeface(null, Typeface.BOLD)
-        }
-        val dwellOptions = listOf(10, 15, 20, 30, 45)
-        val spDwell = Spinner(this).apply {
-            adapter = ArrayAdapter(
-                this@MainActivity,
-                android.R.layout.simple_spinner_dropdown_item,
-                dwellOptions.map { "$it Minutes (Short visit ignored)" }
-            )
-            setSelection(dwellOptions.indexOf(cfg.dwellMinutes).coerceAtLeast(1))
-        }
-
-        val tvRad = TextView(this).apply {
-            text = "Company Geofence Radius:"
-            setTypeface(null, Typeface.BOLD)
-            setPadding(0, dp(12), 0, 0)
-        }
-        val radOptions = listOf(100f, 150f, 200f, 300f, 500f)
-        val spRad = Spinner(this).apply {
-            adapter = ArrayAdapter(
-                this@MainActivity,
-                android.R.layout.simple_spinner_dropdown_item,
-                radOptions.map { "${it.toInt()} Meters" }
-            )
-            setSelection(radOptions.indexOf(cfg.radiusMeters).coerceAtLeast(1))
-        }
-
-        val tvOff = TextView(this).apply {
-            text = "Weekly Off Day (No Auto-Absent):"
-            setTypeface(null, Typeface.BOLD)
-            setPadding(0, dp(12), 0, 0)
-        }
-        val days = listOf("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
-        val dayConsts = listOf(
-            Calendar.SUNDAY, Calendar.MONDAY, Calendar.TUESDAY, Calendar.WEDNESDAY,
-            Calendar.THURSDAY, Calendar.FRIDAY, Calendar.SATURDAY
-        )
-        val spOff = Spinner(this).apply {
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, days)
-            setSelection(dayConsts.indexOf(cfg.weekOffDay).coerceAtLeast(0))
-        }
-
-        layout.addView(tvDwell)
-        layout.addView(spDwell)
-        layout.addView(tvRad)
-        layout.addView(spRad)
-        layout.addView(tvOff)
-        layout.addView(spOff)
-
-        AlertDialog.Builder(this)
-            .setTitle("Anti-False Hajri & Shift Protection")
-            .setView(layout)
-            .setPositiveButton("Save Rules") { _, _ ->
-                val newDwell = dwellOptions[spDwell.selectedItemPosition]
-                val newRad = radOptions[spRad.selectedItemPosition]
-                val newOff = dayConsts[spOff.selectedItemPosition]
-                store.saveProtectionRules(newRad, newDwell, newOff)
-                if (cfg.isSet) {
-                    GeofenceHelper.registerDutyGeofence(this, cfg.lat, cfg.lng, newRad, newDwell)
-                }
-                refreshAll()
-                Toast.makeText(this, "Protection rules updated!", Toast.LENGTH_SHORT).show()
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
     }
 
     private fun refreshAll() {
         val cfg = store.getConfig()
         val hasPerms = GeofenceHelper.hasRequiredLocationPermissions(this)
+        val guardianHealth = GuardianEngine.health(this)
         val (activeShift, dutyDate) = store.resolveShiftAndDutyDate()
+
+        val btnBatteryShield = findViewById<MaterialButton>(R.id.btnBatteryShield)
+        btnBatteryShield.visibility = if (guardianHealth.batteryUnrestricted) View.GONE else View.VISIBLE
+
+        val healthText = when (guardianHealth.state) {
+            "MONITORING_READY" -> "Guardian V8 · Dual-Fence + Doze Alarms Ready"
+            "PERMISSION_REQUIRED" -> "Guardian V8 · Background location permission required"
+            "LOCATION_DISABLED" -> "Guardian V8 · Phone location is disabled"
+            "BATTERY_OPTIMIZED" -> "Guardian V8 · Tap 'Enable Doze Shield' below for 24x7 reliability"
+            "GEOFENCE_NOT_CONFIRMED" -> "Guardian V8 · Geofence registration needs attention"
+            "GUARDIAN_DELAYED" -> "Guardian V8 · Background work delayed by Android"
+            "CLOCK_REVIEW_REQUIRED" -> "Guardian V8 · Device clock changed · attendance dates need review"
+            else -> "Guardian V8 · Zero-Fail Multi-Signal Engine Active"
+        }
+        val guardianHealthView = findViewById<TextView>(R.id.tvGuardianHealth)
+        val evidenceState = GuardianEngine.presenceState(this, dutyDate, activeShift).name.replace('_', ' ')
+        guardianHealthView.text = "$healthText · Evidence: $evidenceState"
+        guardianHealthView.setOnClickListener {
+            if (guardianHealth.state == "CLOCK_REVIEW_REQUIRED") {
+                AlertDialog.Builder(this)
+                    .setTitle("Check device date and time")
+                    .setMessage("The phone clock changed unexpectedly. Check that automatic date, time and time zone are correct. The affected dates will remain marked as incomplete even after you acknowledge this warning.")
+                    .setNegativeButton("Not yet", null)
+                    .setPositiveButton("I checked the clock") { _, _ ->
+                        GuardianEngine.acknowledgeClockIntegrityReview(this)
+                        refreshAll()
+                    }
+                    .show()
+            } else if (guardianHealth.state == "BATTERY_OPTIMIZED") {
+                requestBatteryOptimizationWhitelistIfNeeded(forcePrompt = true)
+            }
+        }
 
         val shiftText = if (activeShift == "DAY") {
             "Active Shift: Day (08:00 – 20:00) · Auto-Detect"
@@ -349,7 +332,6 @@ class MainActivity : AppCompatActivity() {
         }
         findViewById<TextView>(R.id.tvActiveShiftBanner).text = shiftText
 
-        // Dynamic AUTO GUARD header badge
         val tvGuardBadge = findViewById<TextView>(R.id.tvAutoGuardBadge)
         when {
             !cfg.isSet -> {
@@ -362,19 +344,23 @@ class MainActivity : AppCompatActivity() {
                 tvGuardBadge.setBackgroundResource(R.drawable.bg_pill_rose)
                 tvGuardBadge.setTextColor(Color.parseColor("#9F1239"))
             }
+            !guardianHealth.batteryUnrestricted -> {
+                tvGuardBadge.text = "● DOZE SHIELD"
+                tvGuardBadge.setBackgroundResource(R.drawable.bg_pill_amber)
+                tvGuardBadge.setTextColor(Color.parseColor("#92400E"))
+            }
             else -> {
-                tvGuardBadge.text = "● AUTO GUARD"
+                tvGuardBadge.text = "● V8 GUARD"
                 tvGuardBadge.setBackgroundResource(R.drawable.bg_pill_emerald)
                 tvGuardBadge.setTextColor(Color.parseColor("#047857"))
             }
         }
 
-        // Live radar distance strip
         val (lastDist, insideZone, radarTime) = store.getLastRadarSummary()
         val tvRadarStrip = findViewById<TextView>(R.id.tvLiveRadarStrip)
         val tvZoneBadge = findViewById<TextView>(R.id.tvZoneDistanceBadge)
         if (cfg.isSet && lastDist >= 0f) {
-            val distText = if (lastDist < 1000f) "${lastDist.toInt()}m from Duty Center"
+            val distText = if (lastDist < 1000f) "${lastDist.toInt()}m eff. distance"
             else String.format(Locale.US, "%.1f km from Duty Center", lastDist / 1000f)
             val zoneState = if (insideZone) "INSIDE DUTY ZONE" else "OUTSIDE ZONE"
             tvRadarStrip.text = "$zoneState · $distText ($radarTime)"
@@ -382,8 +368,8 @@ class MainActivity : AppCompatActivity() {
             tvZoneBadge.setBackgroundResource(if (insideZone) R.drawable.bg_pill_emerald else R.drawable.bg_pill_slate)
             tvZoneBadge.setTextColor(Color.parseColor(if (insideZone) "#047857" else "#475569"))
         } else {
-            tvRadarStrip.text = "Zero-Touch Dwell Engine · 100% Automatic Mode"
-            tvZoneBadge.text = "GPS RADAR"
+            tvRadarStrip.text = "Zero-Fail V8 Engine · Indoor GPS + Shift Boundary Alarms"
+            tvZoneBadge.text = "V8 RADAR"
         }
 
         val displayDate = SimpleDateFormat("EEE, dd MMM yyyy", Locale.US).format(Date())
@@ -434,7 +420,7 @@ class MainActivity : AppCompatActivity() {
             else -> {
                 tvStatus.text = if (cfg.isSet) "Awaiting Duty Zone Dwell" else "Set Company GPS First"
                 tvStatus.setTextColor(Color.parseColor("#0F172A"))
-                tvDetail.text = "Company zone (${cfg.radiusMeters.toInt()}m) mein ${cfg.dwellMinutes} min rukne par hajri apne aap lagegi. Short visit aur lunch break duplicate blocked hain."
+                tvDetail.text = "Company zone (${cfg.radiusMeters.toInt()}m + Indoor Buffer) mein ${cfg.dwellMinutes} min rukne par hajri apne aap lagegi. <35m short visit aur meal break duplicate blocked hain."
                 tvBadge.text = if (activeShift == "DAY") "DAY WINDOW" else "NIGHT WINDOW"
                 tvBadge.setBackgroundResource(R.drawable.bg_pill_slate)
                 tvBadge.setTextColor(Color.parseColor("#475569"))
@@ -463,15 +449,18 @@ class MainActivity : AppCompatActivity() {
 
         val tvLoc = findViewById<TextView>(R.id.tvDutyLocation)
         tvLoc.text = if (cfg.isSet) {
+            val wifiAnchored = if (WifiAnchorHelper.isConnectedToAnchoredWifi(this)) " · Wi-Fi Anchored" else ""
             String.format(
                 Locale.US,
-                "Company GPS: %.5f, %.5f  (Zone: %dm)",
+                "Work location locked · %.5f, %.5f · %dm Core / %dm Buffer%s",
                 cfg.lat,
                 cfg.lng,
-                cfg.radiusMeters.toInt()
+                cfg.radiusMeters.toInt(),
+                (cfg.radiusMeters * 1.85f).toInt(),
+                wifiAnchored
             )
         } else {
-            "Duty GPS Location abhi set nahi hai — neeche button dabayein"
+            "Work location is not set. Tap Change Work Location while at work."
         }
 
         val dayNames = mapOf(
@@ -481,7 +470,7 @@ class MainActivity : AppCompatActivity() {
             Calendar.SATURDAY to "Saturday"
         )
         findViewById<TextView>(R.id.tvRuleSummary).text =
-            "Anti-False Hajri Dwell: ${cfg.dwellMinutes} min · Break Deduplication: ON · Week-Off: ${dayNames[cfg.weekOffDay] ?: "Sunday"}"
+            "Dwell: ${cfg.dwellMinutes}m + Active Timer · <35m Short-Visit Reversal: ON · Rollover Alarms: 08:02/20:02 · Off: ${dayNames[cfg.weekOffDay] ?: "Sunday"}"
 
         renderCalendar()
     }
@@ -508,7 +497,7 @@ class MainActivity : AppCompatActivity() {
         val grid = findViewById<LinearLayout>(R.id.calendarGridContainer)
         grid.removeAllViews()
 
-        val firstDayOfWeek = cal.get(Calendar.DAY_OF_WEEK) - 1 // 0 = Sun
+        val firstDayOfWeek = cal.get(Calendar.DAY_OF_WEEK) - 1
         val maxDays = cal.getActualMaximum(Calendar.DAY_OF_MONTH)
         val todayStr = store.todayStr()
 

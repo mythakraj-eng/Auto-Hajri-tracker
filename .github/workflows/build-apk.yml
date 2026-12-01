@@ -1,4 +1,4 @@
-name: Build Auto Hajri Pro APK
+name: Build Auto Hajri Pro V8 APK
 
 on:
   push:
@@ -29,23 +29,26 @@ jobs:
         with:
           gradle-version: '8.7'
 
+      - name: Run V8 Unit Tests
+        run: gradle testDebugUnitTest --no-daemon --stacktrace
+
       - name: Build Debug APK
         run: gradle assembleDebug --no-daemon --stacktrace
 
       - name: Copy Named APK
-        run: cp app/build/outputs/apk/debug/app-debug.apk AutoHajriPro_v3.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk AutoHajriPro_v8.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AutoHajriPro-v3-APK
-          path: AutoHajriPro_v3.apk
+          name: AutoHajriPro-v8-APK
+          path: AutoHajriPro_v8.apk
 
       - name: Publish Direct Download Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest-apk
-          name: Auto Hajri Pro v3.0 APK (Latest Build)
-          body: "100% Automatic GPS Dwell Attendance Tracker (Day 08-20 / Night 20-08, Anti-False Hajri, Break Deduplication, Shift Change & Double Hajri 2x)."
-          files: AutoHajriPro_v3.apk
+          name: Auto Hajri Pro V8.0 Zero-Fail Guardian APK (Latest Build)
+          body: "V8.0 Zero-Fail Intelligence Engine: (1) Accuracy-Weighted Indoor Tin-Shed GPS + Dual Concentric Geofence, (2) Active 15m Enter-to-Dwell Timer, (3) Shift-Boundary Doze Alarms at 08:02/08:18 & 20:02/20:18, (4) 1-Tap OEM Battery Optimization Whitelist, (5) Wi-Fi BSSID Indoor Anchor, (6) Event-Journal Retroactive Self-Healing, and (7) 35m Short-Visit Reversal Guard."
+          files: AutoHajriPro_v8.apk
           prerelease: false
