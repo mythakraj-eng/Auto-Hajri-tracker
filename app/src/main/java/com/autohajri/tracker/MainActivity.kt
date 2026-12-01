@@ -573,8 +573,7 @@ class MainActivity : AppCompatActivity() {
 
                     cellView.background = drawable
                     cellView.setTextColor(Color.parseColor(txtColor))
-                    cellView.text = "$d
-$mark"
+                    cellView.text = "$d\n$mark"
                     cellView.setOnClickListener {
                         selectedDateStr = dateStr
                         renderCalendar()
@@ -605,8 +604,7 @@ $mark"
             val dayPart = if (rec.dayMarked) "Day (08–20): ✓ ${rec.dayTime}" else "Day (08–20): —"
             val nightPart = if (rec.nightMarked) "Night (20–08): ✓ ${rec.nightTime}" else "Night (20–08): —"
             val units = "${rec.hajriUnits()} Hajri"
-            tv.text = "$dateStr  •  ${rec.note} [$units]
-$dayPart   |   $nightPart"
+            tv.text = "$dateStr  •  ${rec.note} [$units]\n$dayPart   |   $nightPart"
         }
     }
 }
