@@ -4,17 +4,18 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import java.io.Closeable
 
 /**
  * Small append-only local journal for geofence evidence and decisions.
- * Also supports V8 Retroactive Self-Healing continuity queries.
+ * Implements Closeable so Kotlin's .use { } works on all Android SDK levels (API 24-34).
  */
 class LocalEventJournal(context: Context) : SQLiteOpenHelper(
     context.applicationContext,
     "auto_hajri_events.db",
     null,
     DATABASE_VERSION
-) {
+), Closeable {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             "CREATE TABLE events (" +
