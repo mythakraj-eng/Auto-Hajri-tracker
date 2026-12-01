@@ -75,6 +75,29 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         store = AttendanceStore(this)
+
+        var devTapCount = 0
+        var lastDevTapMs = 0L
+        findViewById<TextView>(R.id.tvAppTitle).setOnClickListener {
+            val now = System.currentTimeMillis()
+            if (now - lastDevTapMs > 2000L) devTapCount = 0
+            lastDevTapMs = now
+            devTapCount++
+            if (devTapCount >= 5) {
+                devTapCount = 0
+                val devBox = findViewById<View>(R.id.devOptionsContainer)
+                val show = devBox.visibility != View.VISIBLE
+                val vis = if (show) View.VISIBLE else View.GONE
+                devBox.visibility = vis
+                findViewById<View>(R.id.llHeaderRadarStrip).visibility = vis
+                findViewById<View>(R.id.tvGuardianHealth).visibility = vis
+                Toast.makeText(
+                    this,
+                    if (show) "Developer Options Unlocked" else "Developer Options Hidden",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
         selectedDateStr = store.todayStr()
 
         val firebaseSync = FirebaseSyncManager.get(this)
