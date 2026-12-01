@@ -38,8 +38,8 @@ class ShiftPolicyTest {
     }
 
     @Test fun wifiAnchoredIndoorFixAcceptsCoarseAccuracyUpTo220m() {
-        assertTrue(ShiftPolicy.isInsideDutyZone(220f, 140f, 150f, wifiAnchorMatched = true))
-        assertFalse(ShiftPolicy.isInsideDutyZone(220f, 140f, 150f, wifiAnchorMatched = false))
+        assertTrue(ShiftPolicy.isInsideDutyZone(220f, 180f, 150f, wifiAnchorMatched = true))
+        assertFalse(ShiftPolicy.isInsideDutyZone(220f, 180f, 150f, wifiAnchorMatched = false))
     }
 
     @Test fun shortVisitUnder35MinutesWithClearExitTriggersReversal() {
