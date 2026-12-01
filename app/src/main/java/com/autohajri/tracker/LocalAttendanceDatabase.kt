@@ -6,7 +6,6 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.util.Log
 import org.json.JSONObject
-import java.io.Closeable
 
 /** Device-local attendance database. No network access or cloud dependency. */
 class LocalAttendanceDatabase(context: Context) : SQLiteOpenHelper(
@@ -14,7 +13,7 @@ class LocalAttendanceDatabase(context: Context) : SQLiteOpenHelper(
     "auto_hajri_attendance.db",
     null,
     DATABASE_VERSION
-), Closeable {
+) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             "CREATE TABLE attendance_records (" +
