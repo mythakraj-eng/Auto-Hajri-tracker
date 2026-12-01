@@ -34,6 +34,10 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
 }
 
 dependencies {
@@ -44,8 +48,8 @@ dependencies {
     implementation("androidx.work:work-runtime-ktx:2.9.1")
     implementation("com.google.android.gms:play-services-location:21.3.0")
 
-    // Firebase Auth + Cloud Firestore (BoM 33.7.0 is compatible with Kotlin 1.9.24).
-    implementation(platform("com.google.firebase:firebase-bom:33.7.0"))
+    // Firebase Auth + Cloud Firestore (BoM 32.8.1 is compiled with Kotlin 1.9 metadata, matching Kotlin 1.9.24).
+    implementation(platform("com.google.firebase:firebase-bom:32.8.1"))
     implementation("com.google.firebase:firebase-auth")
     implementation("com.google.firebase:firebase-firestore")
 
