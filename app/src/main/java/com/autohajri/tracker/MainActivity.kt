@@ -11,9 +11,14 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.text.TextUtils
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
+import android.widget.ArrayAdapter
+import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -35,6 +40,7 @@ class MainActivity : AppCompatActivity() {
     private var viewMonth: Int = Calendar.getInstance().get(Calendar.MONTH)
     private var selectedDateStr: String = ""
     private var afterPermissionAction: (() -> Unit)? = null
+    private var manualDeveloperToggle: Boolean? = null
 
     private val foregroundPermsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -75,6 +81,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         store = AttendanceStore(this)
+        selectedDateStr = store.todayStr()
 
         var devTapCount = 0
         var lastDevTapMs = 0L
@@ -85,32 +92,13 @@ class MainActivity : AppCompatActivity() {
             devTapCount++
             if (devTapCount >= 5) {
                 devTapCount = 0
-                val devBox = findViewById<View>(R.id.devOptionsContainer)
-                val show = devBox.visibility != View.VISIBLE
-                val vis = if (show) View.VISIBLE else View.GONE
-                devBox.visibility = vis
-                findViewById<View>(R.id.llHeaderRadarStrip).visibility = vis
-                findViewById<View>(R.id.tvGuardianHealth).visibility = vis
-                Toast.makeText(
-                    this,
-                    if (show) "Developer Options Unlocked" else "Developer Options Hidden",
-                    Toast.LENGTH_SHORT
-                ).show()
+                toggleDeveloperDrawer()
             }
         }
-        selectedDateStr = store.todayStr()
 
-        val firebaseSync = FirebaseSyncManager.get(this)
-        if (firebaseSync.isConfigured()) {
-            firebaseSync.startRealtimeListener()
-            firebaseSync.syncAllLocalRecords()
-            val profilePrefs = getSharedPreferences("auto_hajri_profile", MODE_PRIVATE)
-            if (profilePrefs.getBoolean("profile_complete", false)) {
-                firebaseSync.syncProfile(
-                    profilePrefs.getString("display_name", "") ?: "",
-                    profilePrefs.getString("phone_number", "") ?: ""
-                )
-            }
+        // Tapping the top status pill badge also opens/toggles setup if attention is needed
+        findViewById<TextView>(R.id.tvAutoGuardBadge).setOnClickListener {
+            toggleDeveloperDrawer()
         }
 
         AutoAbsentWorker.schedule(this)
@@ -121,6 +109,14 @@ class MainActivity : AppCompatActivity() {
             ensurePermissionsAndRun {
                 captureAndSaveDutySpot()
             }
+        }
+
+        findViewById<MaterialButton>(R.id.btnManualLocation).setOnClickListener {
+            showManualLocationDialog()
+        }
+
+        findViewById<MaterialButton>(R.id.btnProtectionSettings).setOnClickListener {
+            showProtectionSettingsDialog()
         }
 
         findViewById<MaterialButton>(R.id.btnBatteryShield).setOnClickListener {
@@ -146,28 +142,35 @@ class MainActivity : AppCompatActivity() {
         }
 
         refreshAll()
-        window.decorView.post { UserProfilePrompt.showIfNeeded(this) }
     }
 
     override fun onResume() {
         super.onResume()
-        val firebaseSync = FirebaseSyncManager.get(this)
-        if (firebaseSync.isConfigured()) {
-            firebaseSync.syncAllLocalRecords()
-            val profilePrefs = getSharedPreferences("auto_hajri_profile", MODE_PRIVATE)
-            if (profilePrefs.getBoolean("profile_complete", false)) {
-                firebaseSync.syncProfile(
-                    profilePrefs.getString("display_name", "") ?: "",
-                    profilePrefs.getString("phone_number", "") ?: ""
-                )
-            }
-        }
         ShiftBoundaryAlarmReceiver.scheduleNextBoundaryPulse(this)
         if (GeofenceHelper.hasRequiredLocationPermissions(this)) {
             reRegisterGeofenceIfConfigured()
             probeLiveDistanceRadar()
         }
         refreshAll()
+    }
+
+    private fun toggleDeveloperDrawer() {
+        val devBox = findViewById<View>(R.id.devOptionsContainer)
+        val show = devBox.visibility != View.VISIBLE
+        manualDeveloperToggle = show
+        applyDeveloperVisibility(show)
+        Toast.makeText(
+            this,
+            if (show) "Setup & Developer Console Unlocked" else "Clean Calendar Mode Active",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    private fun applyDeveloperVisibility(show: Boolean) {
+        val vis = if (show) View.VISIBLE else View.GONE
+        findViewById<View>(R.id.devOptionsContainer).visibility = vis
+        findViewById<View>(R.id.llHeaderRadarStrip).visibility = vis
+        findViewById<View>(R.id.tvGuardianHealth).visibility = vis
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
@@ -268,46 +271,190 @@ class MainActivity : AppCompatActivity() {
             }
     }
 
+    /**
+     * Fix 3: Relaxed indoor GPS accuracy limit (up to 200m) + balanced-power fallback
+     * so locking work location inside a metal factory shed or office never fails.
+     */
     @SuppressLint("MissingPermission")
     private fun captureAndSaveDutySpot() {
         Toast.makeText(this, "Locking your Work Location + Indoor Wi-Fi Anchor…", Toast.LENGTH_SHORT).show()
         val fused = LocationServices.getFusedLocationProviderClient(this)
         fused.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
             .addOnSuccessListener { loc ->
-                val elapsedAge = loc?.let {
-                    if (it.elapsedRealtimeNanos > 0L) android.os.SystemClock.elapsedRealtime() - it.elapsedRealtimeNanos / 1_000_000L
-                    else Long.MAX_VALUE
-                }
-                if (loc != null && loc.accuracy > 0f && loc.accuracy <= 85f &&
-                    kotlin.math.abs(System.currentTimeMillis() - loc.time) <= 120_000L &&
-                    elapsedAge != null && elapsedAge in 0L..120_000L) {
-                    val cfg = store.getConfig()
-                    GeofenceHelper.registerDutyGeofence(
-                        this, loc.latitude, loc.longitude, cfg.radiusMeters, cfg.dwellMinutes,
-                        persistNewWorkLocation = true
-                    ) { registered ->
-                        if (registered) {
-                            store.saveLastRadarCheck(0f, true)
-                            ActiveDwellVerificationWorker.scheduleAfterEnter(this, cfg.dwellMinutes)
-                            requestBatteryOptimizationWhitelistIfNeeded()
-                            refreshAll()
-                            Toast.makeText(
-                                this,
-                                "Work location & Dual-Geofence locked! Zero-Fail Guardian V8 active.",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        } else {
-                            Toast.makeText(
-                                this,
-                                "Could not activate the new location. Previous location is retained.",
-                                Toast.LENGTH_LONG
-                            ).show()
-                        }
-                    }
+                if (loc != null && loc.accuracy > 0f && loc.accuracy <= 200f) {
+                    commitCapturedWorkLocation(loc.latitude, loc.longitude)
                 } else {
-                    Toast.makeText(this, "GPS signal not clear. Step near a window/gate and try again.", Toast.LENGTH_SHORT).show()
+                    fused.getCurrentLocation(Priority.PRIORITY_BALANCED_POWER_ACCURACY, null)
+                        .addOnSuccessListener { fallbackLoc ->
+                            if (fallbackLoc != null && fallbackLoc.accuracy > 0f && fallbackLoc.accuracy <= 250f) {
+                                commitCapturedWorkLocation(fallbackLoc.latitude, fallbackLoc.longitude)
+                            } else {
+                                Toast.makeText(
+                                    this,
+                                    "GPS signal weak indoors. Use 'Set Lat / Lng' or step near a gate.",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
                 }
             }
+    }
+
+    private fun commitCapturedWorkLocation(lat: Double, lng: Double) {
+        val cfg = store.getConfig()
+        GeofenceHelper.registerDutyGeofence(
+            this, lat, lng, cfg.radiusMeters, cfg.dwellMinutes,
+            persistNewWorkLocation = true
+        ) { registered ->
+            if (registered) {
+                store.saveLastRadarCheck(0f, true)
+                ActiveDwellVerificationWorker.scheduleAfterEnter(this, cfg.dwellMinutes)
+                requestBatteryOptimizationWhitelistIfNeeded()
+                refreshAll()
+                Toast.makeText(
+                    this,
+                    "Work location & Dual-Geofence locked! Zero-Fail Guardian V8.1 active.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            } else {
+                store.saveDutyLocation(lat, lng, cfg.radiusMeters)
+                store.saveLastRadarCheck(0f, true)
+                refreshAll()
+                Toast.makeText(
+                    this,
+                    "Location saved! Ensure phone Location is ON for background geofencing.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    /**
+     * Fix 2A: Restored Manual Lat/Lng Coordinates Dialog.
+     */
+    private fun showManualLocationDialog() {
+        val cfg = store.getConfig()
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22), dp(14), dp(22), dp(8))
+        }
+        val etLat = EditText(this).apply {
+            hint = "Company Latitude (e.g. 21.39743)"
+            if (cfg.isSet) setText(cfg.lat.toString())
+        }
+        val etLng = EditText(this).apply {
+            hint = "Company Longitude (e.g. 72.93959)"
+            if (cfg.isSet) setText(cfg.lng.toString())
+        }
+        layout.addView(etLat)
+        layout.addView(etLng)
+
+        AlertDialog.Builder(this)
+            .setTitle("Configure Duty Zone Coordinates")
+            .setMessage("Google Maps se apni company/plant ke exact Lat & Lng daalein:")
+            .setView(layout)
+            .setPositiveButton("Lock Coordinates") { _, _ ->
+                val lat = etLat.text.toString().trim().toDoubleOrNull()
+                val lng = etLng.text.toString().trim().toDoubleOrNull()
+                if (lat == null || lng == null || !lat.isFinite() || !lng.isFinite() ||
+                    lat !in -90.0..90.0 || lng !in -180.0..180.0) {
+                    Toast.makeText(this, "Valid Latitude (-90..90) aur Longitude (-180..180) daalein", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                store.saveDutyLocation(lat, lng, cfg.radiusMeters)
+                ensurePermissionsAndRun {
+                    GeofenceHelper.registerDutyGeofence(
+                        this, lat, lng, cfg.radiusMeters, cfg.dwellMinutes,
+                        persistNewWorkLocation = true
+                    ) {
+                        probeLiveDistanceRadar()
+                        refreshAll()
+                    }
+                }
+                refreshAll()
+                Toast.makeText(this, "Company Duty Coordinates Locked!", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    /**
+     * Fix 2B: Restored Anti-False Hajri Dwell Time, Radius & Weekly Off Day Configuration Dialog.
+     */
+    private fun showProtectionSettingsDialog() {
+        val cfg = store.getConfig()
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22), dp(14), dp(22), dp(8))
+        }
+
+        val tvDwell = TextView(this).apply {
+            text = "Min Continuous Stay (Anti-False Hajri Filter):"
+            setTypeface(null, Typeface.BOLD)
+        }
+        val dwellOptions = listOf(10, 15, 20, 30, 45)
+        val spDwell = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@MainActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                dwellOptions.map { "$it Minutes (Short visit ignored)" }
+            )
+            setSelection(dwellOptions.indexOf(cfg.dwellMinutes).coerceAtLeast(1))
+        }
+
+        val tvRad = TextView(this).apply {
+            text = "Company Core Geofence Radius:"
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, dp(12), 0, 0)
+        }
+        val radOptions = listOf(100f, 150f, 200f, 300f, 500f)
+        val spRad = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@MainActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                radOptions.map { "${it.toInt()} Meters (+85% Indoor Buffer)" }
+            )
+            setSelection(radOptions.indexOf(cfg.radiusMeters).coerceAtLeast(1))
+        }
+
+        val tvOff = TextView(this).apply {
+            text = "Weekly Off Day (No Auto-Absent):"
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, dp(12), 0, 0)
+        }
+        val days = listOf("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
+        val dayConsts = listOf(
+            Calendar.SUNDAY, Calendar.MONDAY, Calendar.TUESDAY, Calendar.WEDNESDAY,
+            Calendar.THURSDAY, Calendar.FRIDAY, Calendar.SATURDAY
+        )
+        val spOff = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, days)
+            setSelection(dayConsts.indexOf(cfg.weekOffDay).coerceAtLeast(0))
+        }
+
+        layout.addView(tvDwell)
+        layout.addView(spDwell)
+        layout.addView(tvRad)
+        layout.addView(spRad)
+        layout.addView(tvOff)
+        layout.addView(spOff)
+
+        AlertDialog.Builder(this)
+            .setTitle("Anti-False Hajri & Shift Protection")
+            .setView(layout)
+            .setPositiveButton("Save Rules") { _, _ ->
+                val newDwell = dwellOptions[spDwell.selectedItemPosition]
+                val newRad = radOptions[spRad.selectedItemPosition]
+                val newOff = dayConsts[spOff.selectedItemPosition]
+                store.saveProtectionRules(newRad, newDwell, newOff)
+                if (cfg.isSet) {
+                    GeofenceHelper.registerDutyGeofence(this, cfg.lat, cfg.lng, newRad, newDwell)
+                }
+                refreshAll()
+                Toast.makeText(this, "Protection rules updated!", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun refreshAll() {
@@ -316,18 +463,24 @@ class MainActivity : AppCompatActivity() {
         val guardianHealth = GuardianEngine.health(this)
         val (activeShift, dutyDate) = store.resolveShiftAndDutyDate()
 
+        // Fix 1: Auto-show Setup & Developer Console whenever setup is incomplete (!cfg.isSet or !hasPerms),
+        // unless the user explicitly toggled it during this session.
+        val needsSetup = !cfg.isSet || !hasPerms
+        val showDev = manualDeveloperToggle ?: needsSetup
+        applyDeveloperVisibility(showDev)
+
         val btnBatteryShield = findViewById<MaterialButton>(R.id.btnBatteryShield)
         btnBatteryShield.visibility = if (guardianHealth.batteryUnrestricted) View.GONE else View.VISIBLE
 
         val healthText = when (guardianHealth.state) {
-            "MONITORING_READY" -> "Guardian V8 · Dual-Fence + Doze Alarms Ready"
-            "PERMISSION_REQUIRED" -> "Guardian V8 · Background location permission required"
-            "LOCATION_DISABLED" -> "Guardian V8 · Phone location is disabled"
-            "BATTERY_OPTIMIZED" -> "Guardian V8 · Tap 'Enable Doze Shield' below for 24x7 reliability"
-            "GEOFENCE_NOT_CONFIRMED" -> "Guardian V8 · Geofence registration needs attention"
-            "GUARDIAN_DELAYED" -> "Guardian V8 · Background work delayed by Android"
-            "CLOCK_REVIEW_REQUIRED" -> "Guardian V8 · Device clock changed · attendance dates need review"
-            else -> "Guardian V8 · Zero-Fail Multi-Signal Engine Active"
+            "MONITORING_READY" -> "Guardian V8.1 · Dual-Fence + Doze Alarms Ready"
+            "PERMISSION_REQUIRED" -> "Guardian V8.1 · Background location permission required"
+            "LOCATION_DISABLED" -> "Guardian V8.1 · Phone location is disabled"
+            "BATTERY_OPTIMIZED" -> "Guardian V8.1 · Tap 'Enable Doze Shield' below for 24x7 reliability"
+            "GEOFENCE_NOT_CONFIRMED" -> "Guardian V8.1 · Geofence registration needs attention"
+            "GUARDIAN_DELAYED" -> "Guardian V8.1 · Background work delayed by Android"
+            "CLOCK_REVIEW_REQUIRED" -> "Guardian V8.1 · Device clock changed · attendance dates need review"
+            else -> "Guardian V8.1 · Zero-Fail Multi-Signal Engine Active"
         }
         val guardianHealthView = findViewById<TextView>(R.id.tvGuardianHealth)
         val evidenceState = GuardianEngine.presenceState(this, dutyDate, activeShift).name.replace('_', ' ')
@@ -373,7 +526,7 @@ class MainActivity : AppCompatActivity() {
                 tvGuardBadge.setTextColor(Color.parseColor("#92400E"))
             }
             else -> {
-                tvGuardBadge.text = "● V8 GUARD"
+                tvGuardBadge.text = "● V8.1 GUARD"
                 tvGuardBadge.setBackgroundResource(R.drawable.bg_pill_emerald)
                 tvGuardBadge.setTextColor(Color.parseColor("#047857"))
             }
@@ -391,8 +544,8 @@ class MainActivity : AppCompatActivity() {
             tvZoneBadge.setBackgroundResource(if (insideZone) R.drawable.bg_pill_emerald else R.drawable.bg_pill_slate)
             tvZoneBadge.setTextColor(Color.parseColor(if (insideZone) "#047857" else "#475569"))
         } else {
-            tvRadarStrip.text = "Zero-Fail V8 Engine · Indoor GPS + Shift Boundary Alarms"
-            tvZoneBadge.text = "V8 RADAR"
+            tvRadarStrip.text = "Zero-Fail V8.1 Engine · Indoor GPS + Shift Boundary Alarms"
+            tvZoneBadge.text = "V8.1 RADAR"
         }
 
         val displayDate = SimpleDateFormat("EEE, dd MMM yyyy", Locale.US).format(Date())
@@ -483,7 +636,7 @@ class MainActivity : AppCompatActivity() {
                 wifiAnchored
             )
         } else {
-            "Work location is not set. Tap Change Work Location while at work."
+            "Work location is not set. Tap 'Lock Current GPS' or 'Set Lat / Lng' below."
         }
 
         val dayNames = mapOf(
@@ -498,9 +651,17 @@ class MainActivity : AppCompatActivity() {
         renderCalendar()
     }
 
+    /**
+     * Zero-Overlap 2-Layer Calendar Grid Renderer:
+     * Each date cell is a dedicated vertical LinearLayout with:
+     *  - Top TextView: Single-line Date Number (1..31) with includeFontPadding=false
+     *  - Bottom TextView: Single-line Status Mark ("✓", "2x", "⇄", "✕", "WO", "·") with includeFontPadding=false
+     * This guarantees date numbers and status ticks NEVER collide or wrap onto a 3rd overlapping line.
+     */
     private fun renderCalendar() {
         val cfg = store.getConfig()
         val cal = Calendar.getInstance().apply {
+            clear()
             set(viewYear, viewMonth, 1)
         }
         val monthTitle = SimpleDateFormat("MMMM yyyy", Locale.US).format(cal.time)
@@ -520,7 +681,7 @@ class MainActivity : AppCompatActivity() {
         val grid = findViewById<LinearLayout>(R.id.calendarGridContainer)
         grid.removeAllViews()
 
-        val firstDayOfWeek = cal.get(Calendar.DAY_OF_WEEK) - 1
+        val firstDayOfWeek = cal.get(Calendar.DAY_OF_WEEK) - 1 // 0 = Sun
         val maxDays = cal.getActualMaximum(Calendar.DAY_OF_MONTH)
         val todayStr = store.todayStr()
 
@@ -531,6 +692,7 @@ class MainActivity : AppCompatActivity() {
         for (r in 0 until rows) {
             val rowLayout = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
+                weightSum = 7f
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
@@ -539,32 +701,34 @@ class MainActivity : AppCompatActivity() {
 
             for (c in 0 until 7) {
                 val cellIndex = r * 7 + c
-                val cellView = TextView(this).apply {
-                    layoutParams = LinearLayout.LayoutParams(0, dp(48), 1f).apply {
-                        setMargins(dp(3), dp(2), dp(3), dp(2))
-                    }
+                val cellContainer = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
                     gravity = Gravity.CENTER
-                    textSize = 11.5f
-                    setTypeface(null, Typeface.BOLD)
+                    minimumHeight = dp(52)
+                    setPadding(dp(2), dp(5), dp(2), dp(5))
+                    layoutParams = LinearLayout.LayoutParams(
+                        0,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        1f
+                    ).apply {
+                        setMargins(dp(2), dp(1), dp(2), dp(1))
+                    }
                 }
 
                 if (cellIndex < firstDayOfWeek || dayNum > maxDays) {
-                    cellView.text = ""
-                    cellView.background = null
+                    cellContainer.background = null
                 } else {
                     val d = dayNum++
                     val dateStr = String.format(Locale.US, "%04d-%02d-%02d", viewYear, viewMonth + 1, d)
                     val rec = monthMap[dateStr]
 
-                    val cellCal = Calendar.getInstance().apply {
-                        set(viewYear, viewMonth, d)
-                    }
-                    val isWeekOff = cellCal.get(Calendar.DAY_OF_WEEK) == cfg.weekOffDay
+                    val dayOfWeek = ((firstDayOfWeek + d - 1) % 7) + 1 // Calendar.SUNDAY = 1 .. SATURDAY = 7
+                    val isWeekOff = dayOfWeek == cfg.weekOffDay
 
                     val (bgColor, txtColor, mark) = when (rec?.status) {
                         "PRESENT" -> Triple("#DCFCE7", "#047857", "✓")
-                        "DOUBLE" -> Triple("#E0E7FF", "#3730A3", "✓✓ 2x")
-                        "SHIFT_CHANGE" -> Triple("#FEF3C7", "#92400E", "✓ ⇄")
+                        "DOUBLE" -> Triple("#E0E7FF", "#3730A3", "2x")
+                        "SHIFT_CHANGE" -> Triple("#FEF3C7", "#92400E", "⇄")
                         "ABSENT" -> Triple("#FFE4E6", "#9F1239", "✕")
                         else -> if (isWeekOff) {
                             Triple("#F1F5F9", "#64748B", "WO")
@@ -574,7 +738,7 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     val drawable = GradientDrawable().apply {
-                        cornerRadius = dp(12).toFloat()
+                        cornerRadius = dp(11).toFloat()
                         setColor(Color.parseColor(bgColor))
                         if (dateStr == selectedDateStr) {
                             setStroke(dp(2), Color.parseColor("#0F172A"))
@@ -583,16 +747,48 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
 
-                    cellView.background = drawable
-                    cellView.setTextColor(Color.parseColor(txtColor))
-                    cellView.text = "$d\n$mark"
-                    cellView.setOnClickListener {
+                    val tvDayNum = TextView(this).apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        )
+                        gravity = Gravity.CENTER
+                        includeFontPadding = false
+                        isSingleLine = true
+                        maxLines = 1
+                        ellipsize = null
+                        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(Color.parseColor(txtColor))
+                        text = d.toString()
+                    }
+
+                    val tvMark = TextView(this).apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { topMargin = dp(2) }
+                        gravity = Gravity.CENTER
+                        includeFontPadding = false
+                        isSingleLine = true
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(Color.parseColor(txtColor))
+                        text = mark
+                    }
+
+                    cellContainer.background = drawable
+                    cellContainer.addView(tvDayNum)
+                    cellContainer.addView(tvMark)
+                    cellContainer.setOnClickListener {
                         selectedDateStr = dateStr
                         renderCalendar()
                         updateSelectedDateLog(dateStr, rec, isWeekOff)
                     }
                 }
-                rowLayout.addView(cellView)
+                rowLayout.addView(cellContainer)
             }
             grid.addView(rowLayout)
         }
@@ -600,6 +796,7 @@ class MainActivity : AppCompatActivity() {
         val selParts = selectedDateStr.split("-")
         val selIsWeekOff = if (selParts.size == 3) {
             val sc = Calendar.getInstance().apply {
+                clear()
                 set(selParts[0].toInt(), selParts[1].toInt() - 1, selParts[2].toInt())
             }
             sc.get(Calendar.DAY_OF_WEEK) == cfg.weekOffDay

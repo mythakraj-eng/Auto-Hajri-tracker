@@ -16,7 +16,7 @@ import com.google.android.gms.tasks.Tasks
 import java.util.concurrent.TimeUnit
 
 /**
- * Upgrade 2: Active Enter-to-Dwell Verification Timer.
+ * Upgrade 2 & Fix 4: Active Enter-to-Dwell Verification Timer with LocalEventJournal continuity logging.
  */
 class ActiveDwellVerificationWorker(
     context: Context,
@@ -37,21 +37,41 @@ class ActiveDwellVerificationWorker(
 
         try {
             val fused = LocationServices.getFusedLocationProviderClient(context)
-            val loc = Tasks.await(
-                fused.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null),
-                12,
-                TimeUnit.SECONDS
-            ) ?: Tasks.await(
-                fused.getCurrentLocation(Priority.PRIORITY_BALANCED_POWER_ACCURACY, null),
-                10,
-                TimeUnit.SECONDS
-            )
+            val loc = runCatching {
+                Tasks.await(
+                    fused.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null),
+                    12,
+                    TimeUnit.SECONDS
+                )
+            }.getOrNull() ?: runCatching {
+                Tasks.await(
+                    fused.getCurrentLocation(Priority.PRIORITY_BALANCED_POWER_ACCURACY, null),
+                    10,
+                    TimeUnit.SECONDS
+                )
+            }.getOrNull()
 
             if (loc != null) {
                 val wifiMatched = WifiAnchorHelper.isConnectedToAnchoredWifi(context)
                 val rawDist = store.calculateDistanceMeters(loc.latitude, loc.longitude, cfg.lat, cfg.lng)
+                val effDist = ShiftPolicy.effectiveDistanceMeters(rawDist, loc.accuracy, wifiMatched)
                 val inside = ShiftPolicy.isInsideDutyZone(rawDist, loc.accuracy, cfg.radiusMeters, wifiMatched)
                 GuardianEngine.recordValidLocationEvidence(context, loc.time, inside)
+
+                // Append to LocalEventJournal so Retroactive Journal Self-Healing sees unbroken presence
+                runCatching {
+                    LocalEventJournal(context).use { journal ->
+                        journal.append(
+                            eventId = "active-dwell-${loc.time}-${if (inside) "in" else "out"}",
+                            eventType = "ACTIVE_DWELL_CHECK",
+                            eventTimeMs = loc.time,
+                            distanceMeters = effDist,
+                            accuracyMeters = loc.accuracy,
+                            outcome = if (inside) "INSIDE_ZONE" else "OUTSIDE_ZONE",
+                            detail = "Active dwell verification sample (raw=${rawDist.toInt()}m, eff=${effDist.toInt()}m, wifi=$wifiMatched)"
+                        )
+                    }
+                }
 
                 val (marked, msg) = store.evaluateContinuousPresence(loc)
                 if (marked) {

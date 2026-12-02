@@ -384,9 +384,13 @@ class AttendanceStore(context: Context) {
         val firstSeenElapsed = prefs.getLong(elapsedKey, 0L)
         val lastSampleElapsed = prefs.getLong(lastSampleKey, 0L)
 
+        val wallGapMs = nowMs - firstSeenMs
+        val rebootedMidDwell = firstSeenMs > 0L && nowElapsed < firstSeenElapsed &&
+            wallGapMs in 1_000L..(45 * 60 * 1000L) && GuardianEngine.clockIntegrityOk(appContext)
+
         if (firstSeenMs == 0L || firstSeenElapsed == 0L ||
-            (lastSampleElapsed > 0L && nowElapsed - lastSampleElapsed > 45 * 60 * 1000L) ||
-            nowElapsed < firstSeenElapsed) {
+            (!rebootedMidDwell && lastSampleElapsed > 0L && nowElapsed - lastSampleElapsed > 45 * 60 * 1000L) ||
+            (!rebootedMidDwell && nowElapsed < firstSeenElapsed)) {
             prefs.edit()
                 .putLong(entryKey, nowMs)
                 .putLong(elapsedKey, nowElapsed)
@@ -395,9 +399,15 @@ class AttendanceStore(context: Context) {
             return false to "Presence verification started for $shift Shift"
         }
 
-        if (nowElapsed <= lastSampleElapsed) return false to "Waiting for a fresh location sample"
+        if (!rebootedMidDwell && nowElapsed <= lastSampleElapsed && wallGapMs < cfg.dwellMinutes * 60_000L) {
+            return false to "Waiting for a fresh location sample"
+        }
         prefs.edit().putLong(lastSampleKey, nowElapsed).apply()
-        val elapsedMinutes = (nowElapsed - firstSeenElapsed) / 60_000L
+        val elapsedMinutes = if (rebootedMidDwell) {
+            wallGapMs / 60_000L
+        } else {
+            maxOf((nowElapsed - firstSeenElapsed) / 60_000L, if (GuardianEngine.clockIntegrityOk(appContext)) wallGapMs / 60_000L else 0L)
+        }
         if (elapsedMinutes >= cfg.dwellMinutes) {
             return recordAutoArrival(Calendar.getInstance(), sourceTag = "Zero-Fail Dwell ${cfg.dwellMinutes}m")
         }
