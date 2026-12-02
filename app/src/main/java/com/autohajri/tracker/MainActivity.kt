@@ -314,7 +314,7 @@ class MainActivity : AppCompatActivity() {
                 refreshAll()
                 Toast.makeText(
                     this,
-                    "Work location & Dual-Geofence locked! Zero-Fail Guardian V8.1 active.",
+                    "Work location & Dual-Geofence locked! Zero-Fail Guardian V8.2 active.",
                     Toast.LENGTH_SHORT
                 ).show()
             } else {
@@ -474,14 +474,14 @@ class MainActivity : AppCompatActivity() {
         btnBatteryShield.visibility = if (guardianHealth.batteryUnrestricted) View.GONE else View.VISIBLE
 
         val healthText = when (guardianHealth.state) {
-            "MONITORING_READY" -> "Guardian V8.1 · Dual-Fence + Doze Alarms Ready"
-            "PERMISSION_REQUIRED" -> "Guardian V8.1 · Background location permission required"
-            "LOCATION_DISABLED" -> "Guardian V8.1 · Phone location is disabled"
-            "BATTERY_OPTIMIZED" -> "Guardian V8.1 · Tap 'Enable Doze Shield' below for 24x7 reliability"
-            "GEOFENCE_NOT_CONFIRMED" -> "Guardian V8.1 · Geofence registration needs attention"
-            "GUARDIAN_DELAYED" -> "Guardian V8.1 · Background work delayed by Android"
-            "CLOCK_REVIEW_REQUIRED" -> "Guardian V8.1 · Device clock changed · attendance dates need review"
-            else -> "Guardian V8.1 · Zero-Fail Multi-Signal Engine Active"
+            "MONITORING_READY" -> "Guardian V8.2 · Dual-Fence + Doze Alarms Ready"
+            "PERMISSION_REQUIRED" -> "Guardian V8.2 · Background location permission required"
+            "LOCATION_DISABLED" -> "Guardian V8.2 · Phone location is disabled"
+            "BATTERY_OPTIMIZED" -> "Guardian V8.2 · Tap 'Enable Doze Shield' below for 24x7 reliability"
+            "GEOFENCE_NOT_CONFIRMED" -> "Guardian V8.2 · Geofence registration needs attention"
+            "GUARDIAN_DELAYED" -> "Guardian V8.2 · Background work delayed by Android"
+            "CLOCK_REVIEW_REQUIRED" -> "Guardian V8.2 · Device clock changed · attendance dates need review"
+            else -> "Guardian V8.2 · Zero-Fail Multi-Signal Engine Active"
         }
         val guardianHealthView = findViewById<TextView>(R.id.tvGuardianHealth)
         val evidenceState = GuardianEngine.presenceState(this, dutyDate, activeShift).name.replace('_', ' ')
@@ -527,7 +527,7 @@ class MainActivity : AppCompatActivity() {
                 tvGuardBadge.setTextColor(Color.parseColor("#92400E"))
             }
             else -> {
-                tvGuardBadge.text = "● V8.1 GUARD"
+                tvGuardBadge.text = "● V8.2 GUARD"
                 tvGuardBadge.setBackgroundResource(R.drawable.bg_pill_emerald)
                 tvGuardBadge.setTextColor(Color.parseColor("#047857"))
             }
@@ -545,8 +545,8 @@ class MainActivity : AppCompatActivity() {
             tvZoneBadge.setBackgroundResource(if (insideZone) R.drawable.bg_pill_emerald else R.drawable.bg_pill_slate)
             tvZoneBadge.setTextColor(Color.parseColor(if (insideZone) "#047857" else "#475569"))
         } else {
-            tvRadarStrip.text = "Zero-Fail V8.1 Engine · Indoor GPS + Shift Boundary Alarms"
-            tvZoneBadge.text = "V8.1 RADAR"
+            tvRadarStrip.text = "Zero-Fail V8.2 Engine · Indoor GPS + Shift Boundary Alarms"
+            tvZoneBadge.text = "V8.2 RADAR"
         }
 
         val displayDate = SimpleDateFormat("EEE, dd MMM yyyy", Locale.US).format(Date())
