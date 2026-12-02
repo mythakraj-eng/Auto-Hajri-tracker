@@ -41,6 +41,7 @@ class MainActivity : AppCompatActivity() {
     private var selectedDateStr: String = ""
     private var afterPermissionAction: (() -> Unit)? = null
     private var manualDeveloperToggle: Boolean? = null
+    private var flipHideDatesMode: Boolean = false
 
     private val foregroundPermsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -100,6 +101,15 @@ class MainActivity : AppCompatActivity() {
         // Tapping the top status pill badge also opens/toggles setup if attention is needed
         findViewById<TextView>(R.id.tvAutoGuardBadge).setOnClickListener {
             toggleDeveloperDrawer()
+        }
+
+        findViewById<TextView>(R.id.btnFlipView).setOnClickListener {
+            flipHideDatesMode = !flipHideDatesMode
+            val btn = findViewById<TextView>(R.id.btnFlipView)
+            btn.text = if (flipHideDatesMode) "⇄ Dates" else "⇄ Flip"
+            btn.setBackgroundResource(if (flipHideDatesMode) R.drawable.bg_pill_indigo else R.drawable.bg_pill_slate)
+            btn.setTextColor(Color.parseColor(if (flipHideDatesMode) "#3730A3" else "#334155"))
+            renderCalendar()
         }
 
         AutoAbsentWorker.schedule(this)
@@ -314,7 +324,7 @@ class MainActivity : AppCompatActivity() {
                 refreshAll()
                 Toast.makeText(
                     this,
-                    "Work location & Dual-Geofence locked! Zero-Fail Guardian V8.2 active.",
+                    "Work location & Dual-Geofence locked! Zero-Fail Guardian V8.3 active.",
                     Toast.LENGTH_SHORT
                 ).show()
             } else {
@@ -466,22 +476,21 @@ class MainActivity : AppCompatActivity() {
 
         // Fix 1: Auto-show Setup & Developer Console whenever setup is incomplete (!cfg.isSet or !hasPerms),
         // unless the user explicitly toggled it during this session.
-        val needsSetup = !cfg.isSet || !hasPerms
-        val showDev = manualDeveloperToggle ?: needsSetup
+        val showDev = manualDeveloperToggle ?: false
         applyDeveloperVisibility(showDev)
 
         val btnBatteryShield = findViewById<MaterialButton>(R.id.btnBatteryShield)
         btnBatteryShield.visibility = if (guardianHealth.batteryUnrestricted) View.GONE else View.VISIBLE
 
         val healthText = when (guardianHealth.state) {
-            "MONITORING_READY" -> "Guardian V8.2 · Dual-Fence + Doze Alarms Ready"
-            "PERMISSION_REQUIRED" -> "Guardian V8.2 · Background location permission required"
-            "LOCATION_DISABLED" -> "Guardian V8.2 · Phone location is disabled"
-            "BATTERY_OPTIMIZED" -> "Guardian V8.2 · Tap 'Enable Doze Shield' below for 24x7 reliability"
-            "GEOFENCE_NOT_CONFIRMED" -> "Guardian V8.2 · Geofence registration needs attention"
-            "GUARDIAN_DELAYED" -> "Guardian V8.2 · Background work delayed by Android"
-            "CLOCK_REVIEW_REQUIRED" -> "Guardian V8.2 · Device clock changed · attendance dates need review"
-            else -> "Guardian V8.2 · Zero-Fail Multi-Signal Engine Active"
+            "MONITORING_READY" -> "Guardian V8.3 · Dual-Fence + Doze Alarms Ready"
+            "PERMISSION_REQUIRED" -> "Guardian V8.3 · Background location permission required"
+            "LOCATION_DISABLED" -> "Guardian V8.3 · Phone location is disabled"
+            "BATTERY_OPTIMIZED" -> "Guardian V8.3 · Tap 'Enable Doze Shield' below for 24x7 reliability"
+            "GEOFENCE_NOT_CONFIRMED" -> "Guardian V8.3 · Geofence registration needs attention"
+            "GUARDIAN_DELAYED" -> "Guardian V8.3 · Background work delayed by Android"
+            "CLOCK_REVIEW_REQUIRED" -> "Guardian V8.3 · Device clock changed · attendance dates need review"
+            else -> "Guardian V8.3 · Zero-Fail Multi-Signal Engine Active"
         }
         val guardianHealthView = findViewById<TextView>(R.id.tvGuardianHealth)
         val evidenceState = GuardianEngine.presenceState(this, dutyDate, activeShift).name.replace('_', ' ')
@@ -527,7 +536,7 @@ class MainActivity : AppCompatActivity() {
                 tvGuardBadge.setTextColor(Color.parseColor("#92400E"))
             }
             else -> {
-                tvGuardBadge.text = "● V8.2 GUARD"
+                tvGuardBadge.text = "● V8.3 GUARD"
                 tvGuardBadge.setBackgroundResource(R.drawable.bg_pill_emerald)
                 tvGuardBadge.setTextColor(Color.parseColor("#047857"))
             }
@@ -545,8 +554,8 @@ class MainActivity : AppCompatActivity() {
             tvZoneBadge.setBackgroundResource(if (insideZone) R.drawable.bg_pill_emerald else R.drawable.bg_pill_slate)
             tvZoneBadge.setTextColor(Color.parseColor(if (insideZone) "#047857" else "#475569"))
         } else {
-            tvRadarStrip.text = "Zero-Fail V8.2 Engine · Indoor GPS + Shift Boundary Alarms"
-            tvZoneBadge.text = "V8.2 RADAR"
+            tvRadarStrip.text = "Zero-Fail V8.3 Engine · Indoor GPS + Shift Boundary Alarms"
+            tvZoneBadge.text = "V8.3 RADAR"
         }
 
         val displayDate = SimpleDateFormat("EEE, dd MMM yyyy", Locale.US).format(Date())
@@ -748,39 +757,58 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
 
-                    val tvDayNum = TextView(this).apply {
-                        layoutParams = LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.MATCH_PARENT,
-                            LinearLayout.LayoutParams.WRAP_CONTENT
-                        )
-                        gravity = Gravity.CENTER
-                        includeFontPadding = false
-                        isSingleLine = true
-                        maxLines = 1
-                        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
-                        setTypeface(null, Typeface.BOLD)
-                        setTextColor(Color.parseColor("#0F172A"))
-                        text = d.toString()
-                    }
-
-                    val tvMark = TextView(this).apply {
-                        layoutParams = LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.MATCH_PARENT,
-                            LinearLayout.LayoutParams.WRAP_CONTENT
-                        )
-                        gravity = Gravity.CENTER
-                        includeFontPadding = false
-                        isSingleLine = true
-                        maxLines = 1
-                        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9.5f)
-                        setTypeface(null, Typeface.BOLD)
-                        setTextColor(Color.parseColor(txtColor))
-                        text = mark
-                    }
-
                     cellContainer.background = drawable
-                    cellContainer.addView(tvDayNum)
-                    cellContainer.addView(tvMark)
+                    if (flipHideDatesMode) {
+                        val isRevealed = (dateStr == selectedDateStr)
+                        val tvFlip = TextView(this).apply {
+                            layoutParams = LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT
+                            )
+                            gravity = Gravity.CENTER
+                            includeFontPadding = false
+                            isSingleLine = true
+                            maxLines = 1
+                            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+                            setTypeface(null, Typeface.BOLD)
+                            setTextColor(Color.parseColor(if (isRevealed) "#0F172A" else txtColor))
+                            text = if (isRevealed) d.toString() else mark
+                        }
+                        cellContainer.addView(tvFlip)
+                    } else {
+                        val tvDayNum = TextView(this).apply {
+                            layoutParams = LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT
+                            )
+                            gravity = Gravity.CENTER
+                            includeFontPadding = false
+                            isSingleLine = true
+                            maxLines = 1
+                            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+                            setTypeface(null, Typeface.BOLD)
+                            setTextColor(Color.parseColor("#0F172A"))
+                            text = d.toString()
+                        }
+
+                        val tvMark = TextView(this).apply {
+                            layoutParams = LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT
+                            )
+                            gravity = Gravity.CENTER
+                            includeFontPadding = false
+                            isSingleLine = true
+                            maxLines = 1
+                            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9.5f)
+                            setTypeface(null, Typeface.BOLD)
+                            setTextColor(Color.parseColor(txtColor))
+                            text = mark
+                        }
+
+                        cellContainer.addView(tvDayNum)
+                        cellContainer.addView(tvMark)
+                    }
                     cellContainer.setOnClickListener {
                         selectedDateStr = dateStr
                         renderCalendar()

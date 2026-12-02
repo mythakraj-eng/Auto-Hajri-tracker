@@ -1,4 +1,4 @@
-name: Build Auto Hajri Pro V8.2 APK
+name: Build Auto Hajri Pro V8.3 APK
 
 on:
   push:
@@ -26,10 +26,10 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Build V8.2 Debug APK
+      - name: Build V8.3 Debug APK
         run: gradle assembleDebug --no-daemon
 
-      - name: Run V8.2 Unit Tests
+      - name: Run V8.3 Unit Tests
         run: gradle testDebugUnitTest --no-daemon
 
       - name: Copy Named APK
@@ -45,7 +45,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest-apk
-          name: Auto Hajri Pro V8.2 Zero-Fail Guardian APK (Latest Build)
-          body: "V8.2 Clean Edition: Fixed 2-layer zero-overlap calendar cells, restored Set Lat/Lng & Dwell/Radius/Week-Off configuration dialogs, auto-setup visibility when GPS/permissions are missing, indoor GPS lock fallback (up to 200m), ActiveDwellVerificationWorker journal continuity logging, and zero startup profile popup."
+          name: Auto Hajri Pro V8.3 Zero-Fail Guardian APK (Latest Build)
+          body: "V8.3 Clean Edition: Fixed 2-layer zero-overlap calendar cells, restored Set Lat/Lng & Dwell/Radius/Week-Off configuration dialogs, auto-setup visibility when GPS/permissions are missing, indoor GPS lock fallback (up to 200m), ActiveDwellVerificationWorker journal continuity logging, and zero startup profile popup."
           files: AutoHajriPro_v8.apk
           prerelease: false

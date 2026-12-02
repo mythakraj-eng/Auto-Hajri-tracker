@@ -11,8 +11,8 @@ android {
         applicationId = "com.autohajri.tracker"
         minSdk = 24
         targetSdk = 34
-        versionCode = 11
-        versionName = "8.2"
+        versionCode = 12
+        versionName = "8.3"
     }
 
     buildTypes {
