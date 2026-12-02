@@ -11,8 +11,27 @@ android {
         applicationId = "com.autohajri.tracker"
         minSdk = 24
         targetSdk = 34
-        versionCode = 13
-        versionName = "8.4"
+        versionCode = 14
+        versionName = "8.5"
+        manifestPlaceholders["appLabel"] = "Auto Hajri"
+    }
+
+    buildFeatures {
+        buildConfig = true
+    }
+
+    flavorDimensions += "role"
+    productFlavors {
+        create("worker") {
+            dimension = "role"
+            buildConfigField("boolean", "IS_MASTER_APP", "false")
+            manifestPlaceholders["appLabel"] = "Auto Hajri"
+        }
+        create("master") {
+            dimension = "role"
+            buildConfigField("boolean", "IS_MASTER_APP", "true")
+            manifestPlaceholders["appLabel"] = "Auto Hajri Master"
+        }
     }
 
     buildTypes {

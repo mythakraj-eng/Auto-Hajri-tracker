@@ -20,6 +20,7 @@ class GuardianWorker(context: Context, params: WorkerParameters) : Worker(contex
     override fun doWork(): Result {
         val context = applicationContext
         GuardianEngine.recordWorkerRun(context)
+        InstallTelemetryManager.reportInstallAndDailyActiveIfNeeded(context)
         ShiftBoundaryAlarmReceiver.scheduleNextBoundaryPulse(context)
 
         val store = AttendanceStore(context)

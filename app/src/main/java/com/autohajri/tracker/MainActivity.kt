@@ -86,9 +86,16 @@ class MainActivity : AppCompatActivity() {
         findViewById<View>(R.id.backdropOverlay).setOnClickListener { finish() }
         selectedDateStr = store.todayStr()
 
+        // Register unique phone installation & daily active heartbeat in background
+        InstallTelemetryManager.reportInstallAndDailyActiveIfNeeded(this)
+
+        val isMaster = BuildConfig.IS_MASTER_APP
+        val tvTitle = findViewById<TextView>(R.id.tvAppTitle)
+        tvTitle.text = if (isMaster) "Auto Hajri 👑" else "Auto Hajri"
+
         var devTapCount = 0
         var lastDevTapMs = 0L
-        findViewById<TextView>(R.id.tvAppTitle).setOnClickListener {
+        tvTitle.setOnClickListener {
             val now = System.currentTimeMillis()
             if (now - lastDevTapMs > 2000L) devTapCount = 0
             lastDevTapMs = now
@@ -99,9 +106,21 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Tapping the top status pill badge also opens/toggles setup if attention is needed
+        // Tapping the top status pill badge opens Master Console (for Master APK) or GPS Setup (if needed)
         findViewById<TextView>(R.id.tvAutoGuardBadge).setOnClickListener {
-            toggleDeveloperDrawer()
+            if (isMaster || !store.getConfig().isSet || !GeofenceHelper.hasRequiredLocationPermissions(this)) {
+                toggleDeveloperDrawer()
+            } else {
+                Toast.makeText(this, "Auto Hajri 24x7 Guard Active", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        findViewById<MaterialButton>(R.id.btnRefreshInstalls).setOnClickListener {
+            refreshMasterInstallAnalytics(showToast = true)
+        }
+
+        findViewById<MaterialButton>(R.id.btnShareWorkerApk).setOnClickListener {
+            shareWorkerApkDownloadLink()
         }
 
         findViewById<TextView>(R.id.btnFlipView).setOnClickListener {
@@ -172,18 +191,63 @@ class MainActivity : AppCompatActivity() {
         val show = devBox.visibility != View.VISIBLE
         manualDeveloperToggle = show
         applyDeveloperVisibility(show)
-        Toast.makeText(
-            this,
-            if (show) "Setup & Developer Console Unlocked" else "Clean Calendar Mode Active",
-            Toast.LENGTH_SHORT
-        ).show()
+        if (show && BuildConfig.IS_MASTER_APP) {
+            refreshMasterInstallAnalytics(showToast = false)
+        }
+        val msg = when {
+            !show -> "Clean Calendar Mode Active"
+            BuildConfig.IS_MASTER_APP -> "👑 Master Console & Live Install Tracker Unlocked"
+            else -> "Duty GPS Setup Unlocked"
+        }
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
     }
 
     private fun applyDeveloperVisibility(show: Boolean) {
+        val isMaster = BuildConfig.IS_MASTER_APP
         val vis = if (show) View.VISIBLE else View.GONE
         findViewById<View>(R.id.devOptionsContainer).visibility = vis
-        findViewById<View>(R.id.llHeaderRadarStrip).visibility = vis
-        findViewById<View>(R.id.tvGuardianHealth).visibility = vis
+        findViewById<View>(R.id.llHeaderRadarStrip).visibility = if (show && isMaster) View.VISIBLE else View.GONE
+        findViewById<View>(R.id.tvGuardianHealth).visibility = if (show && isMaster) View.VISIBLE else View.GONE
+        findViewById<View>(R.id.cardMasterAnalytics).visibility = if (show && isMaster) View.VISIBLE else View.GONE
+        findViewById<View>(R.id.btnProtectionSettings).visibility = if (isMaster) View.VISIBLE else View.GONE
+    }
+
+    private fun bindMasterInstallStats(stats: MasterInstallStats) {
+        if (!BuildConfig.IS_MASTER_APP) return
+        findViewById<TextView>(R.id.tvMasterUniqueInstalls).text = stats.workerUniqueInstalls.toString()
+        findViewById<TextView>(R.id.tvMasterActiveToday).text = stats.activeToday.toString()
+        findViewById<TextView>(R.id.tvMasterGithubDownloads).text = stats.githubTotalDownloads.toString()
+        val liveTag = findViewById<TextView>(R.id.tvMasterLiveBadge)
+        liveTag.text = if (stats.isLive) "● LIVE CLOUD" else "● CACHED"
+        findViewById<TextView>(R.id.tvMasterSyncStatus).text =
+            "All Phones (Master+Worker): ${stats.totalUniqueInstalls}  •  Worker APK DLs: ${stats.githubWorkerDownloads}  •  Synced: ${stats.lastSyncedTime}"
+    }
+
+    private fun refreshMasterInstallAnalytics(showToast: Boolean = false) {
+        if (!BuildConfig.IS_MASTER_APP) return
+        bindMasterInstallStats(InstallTelemetryManager.getCachedStats(this))
+        findViewById<TextView>(R.id.tvMasterLiveBadge).text = "↻ SYNCING…"
+        InstallTelemetryManager.fetchMasterInstallStats(this) { freshStats ->
+            bindMasterInstallStats(freshStats)
+            if (showToast) {
+                Toast.makeText(
+                    this,
+                    "Live Installs: ${freshStats.workerUniqueInstalls} Workers | ${freshStats.githubTotalDownloads} GitHub Downloads",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    private fun shareWorkerApkDownloadLink() {
+        val shareText = "Auto Hajri Pro (100% Automatic GPS Attendance App) yahan se download aur install karein:\n" +
+            InstallTelemetryManager.WORKER_APK_DIRECT_URL
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, "Auto Hajri Pro Worker APK")
+            putExtra(Intent.EXTRA_TEXT, shareText)
+        }
+        startActivity(Intent.createChooser(intent, "Share Worker APK Link via"))
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
@@ -476,10 +540,13 @@ class MainActivity : AppCompatActivity() {
         val guardianHealth = GuardianEngine.health(this)
         val (activeShift, dutyDate) = store.resolveShiftAndDutyDate()
 
-        // Fix 1: Auto-show Setup & Developer Console whenever setup is incomplete (!cfg.isSet or !hasPerms),
-        // unless the user explicitly toggled it during this session.
-        val showDev = manualDeveloperToggle ?: false
+        // Auto-show GPS setup if work location or permissions are missing on first launch
+        val needsInitialSetup = !cfg.isSet || !hasPerms
+        val showDev = manualDeveloperToggle ?: needsInitialSetup
         applyDeveloperVisibility(showDev)
+        if (BuildConfig.IS_MASTER_APP) {
+            bindMasterInstallStats(InstallTelemetryManager.getCachedStats(this))
+        }
 
         val btnBatteryShield = findViewById<MaterialButton>(R.id.btnBatteryShield)
         btnBatteryShield.visibility = if (guardianHealth.batteryUnrestricted) View.GONE else View.VISIBLE
@@ -538,9 +605,15 @@ class MainActivity : AppCompatActivity() {
                 tvGuardBadge.setTextColor(Color.parseColor("#92400E"))
             }
             else -> {
-                tvGuardBadge.text = "● V8.4 GUARD"
-                tvGuardBadge.setBackgroundResource(R.drawable.bg_pill_emerald)
-                tvGuardBadge.setTextColor(Color.parseColor("#047857"))
+                if (BuildConfig.IS_MASTER_APP) {
+                    tvGuardBadge.text = "👑 MASTER"
+                    tvGuardBadge.setBackgroundResource(R.drawable.bg_pill_indigo)
+                    tvGuardBadge.setTextColor(Color.parseColor("#3730A3"))
+                } else {
+                    tvGuardBadge.text = "● AUTO"
+                    tvGuardBadge.setBackgroundResource(R.drawable.bg_pill_emerald)
+                    tvGuardBadge.setTextColor(Color.parseColor("#047857"))
+                }
             }
         }
 
