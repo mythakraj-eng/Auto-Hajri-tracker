@@ -1,4 +1,4 @@
-name: Build Auto Hajri Pro V8.5 Master & Worker APKs
+name: Build Auto Hajri Pro V8.6 Master & Worker APKs + OTA Manifest
 
 on:
   push:
@@ -29,7 +29,7 @@ jobs:
       - name: Build Worker & Master APKs
         run: gradle assembleWorkerDebug assembleMasterDebug --no-daemon
 
-      - name: Run V8.5 Unit Tests
+      - name: Run V8.6 Unit Tests
         run: gradle testWorkerDebugUnitTest --no-daemon
 
       - name: Copy Named Master & Worker APKs
@@ -41,24 +41,29 @@ jobs:
       - name: Upload Master & Worker APK Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: AutoHajriPro-v8.5-Master-And-Worker-APKs
+          name: AutoHajriPro-v8.6-Master-And-Worker-APKs
           path: |
             AutoHajriPro_Worker.apk
             AutoHajriPro_Master.apk
+            version.json
 
-      - name: Publish Direct Download Release (Worker + Master APKs)
+      - name: Publish Direct Download Release (Worker + Master APKs + OTA version.json)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest-apk
-          name: Auto Hajri Pro V8.5 (Master Admin APK + Worker Everyone APK)
+          name: Auto Hajri Pro V8.6 (Master Admin APK + Worker Everyone APK + OTA Auto-Update)
           body: |
+            ### 🔄 Over-The-Air (OTA) Auto-Update Enabled
+            All installed Worker & Master apps automatically check `version.json` on this release and download/install new updates automatically.
+
             ### 👷 For Everyone (Workers):
-            - **`AutoHajriPro_Worker.apk`**: Clean 3-row pop-up attendance card (`P`, `PP`, `⇄`, `A`, `-`) with automatic 12-hour shift detection and background install check-in. Master controls & install numbers are hidden.
+            - **`AutoHajriPro_Worker.apk`**: Compact floating 3-row pop-up attendance card (`P`, `PP`, `⇄`, `A`, `-`) — never opens full-screen drawer, auto-locks GPS, and auto-updates OTA.
 
             ### 👑 Only For You (Owner / Master):
-            - **`AutoHajriPro_Master.apk`**: Includes the **`👑 MASTER`** Live Installation & Worker Tracker console (tracks total unique Worker phones installed even via WhatsApp, Active Phones Today, and GitHub APK Downloads) + full Geofence/Dwell/Radius settings and 1-tap Worker APK Share button.
+            - **`AutoHajriPro_Master.apk`**: Includes the **`👑 MASTER`** Live Installation & Worker Tracker console + full Geofence/Dwell/Radius settings and 1-tap Worker APK Share button.
           files: |
             AutoHajriPro_Worker.apk
             AutoHajriPro_Master.apk
             AutoHajriPro_v8.apk
+            version.json
           prerelease: false

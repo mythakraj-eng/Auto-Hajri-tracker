@@ -21,6 +21,7 @@ class GuardianWorker(context: Context, params: WorkerParameters) : Worker(contex
         val context = applicationContext
         GuardianEngine.recordWorkerRun(context)
         InstallTelemetryManager.reportInstallAndDailyActiveIfNeeded(context)
+        AutoUpdateManager.checkAndNotifyInBackground(context)
         ShiftBoundaryAlarmReceiver.scheduleNextBoundaryPulse(context)
 
         val store = AttendanceStore(context)

@@ -43,6 +43,9 @@ class MainActivity : AppCompatActivity() {
     private var manualDeveloperToggle: Boolean? = null
     private var flipHideDatesMode: Boolean = true
     private var revealedFlipDateStr: String? = null
+    private var hasPromptedOtaThisSession: Boolean = false
+    private var hasTriggeredWorkerAutoSetup: Boolean = false
+    private var pendingOtaInfo: OtaVersionInfo? = null
 
     private val foregroundPermsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -102,16 +105,26 @@ class MainActivity : AppCompatActivity() {
             devTapCount++
             if (devTapCount >= 5) {
                 devTapCount = 0
-                toggleDeveloperDrawer()
+                if (isMaster) {
+                    toggleDeveloperDrawer()
+                } else {
+                    showWorkerQuickSetupDialog()
+                }
             }
         }
 
-        // Tapping the top status pill badge opens Master Console (for Master APK) or GPS Setup (if needed)
+        // Tapping the top status pill badge:
+        // - If an OTA update is ready, launches the update dialog immediately.
+        // - In Master APK: toggles the Master Console & Live Install Tracker.
+        // - In Worker APK: opens a compact popup menu (NEVER expands full-screen dev drawer!).
         findViewById<TextView>(R.id.tvAutoGuardBadge).setOnClickListener {
-            if (isMaster || !store.getConfig().isSet || !GeofenceHelper.hasRequiredLocationPermissions(this)) {
+            val ota = pendingOtaInfo
+            if (ota != null && !isMaster) {
+                AutoUpdateManager.showUpdateDialog(this, ota)
+            } else if (isMaster) {
                 toggleDeveloperDrawer()
             } else {
-                Toast.makeText(this, "Auto Hajri 24x7 Guard Active", Toast.LENGTH_SHORT).show()
+                showWorkerQuickSetupDialog()
             }
         }
 
@@ -182,8 +195,70 @@ class MainActivity : AppCompatActivity() {
         if (GeofenceHelper.hasRequiredLocationPermissions(this)) {
             reRegisterGeofenceIfConfigured()
             probeLiveDistanceRadar()
+        } else if (!BuildConfig.IS_MASTER_APP && !hasTriggeredWorkerAutoSetup) {
+            // Automatically request permissions & lock GPS on first Worker App launch without full-screen UI
+            hasTriggeredWorkerAutoSetup = true
+            ensurePermissionsAndRun {
+                if (!store.getConfig().isSet) {
+                    captureAndSaveDutySpot()
+                }
+            }
         }
+        checkForOtaUpdateAutomatically()
         refreshAll()
+    }
+
+    private fun checkForOtaUpdateAutomatically(manualCheck: Boolean = false) {
+        AutoUpdateManager.checkForUpdate(
+            this,
+            onUpdateAvailable = { info ->
+                pendingOtaInfo = info
+                refreshAll()
+                if (manualCheck || !hasPromptedOtaThisSession) {
+                    hasPromptedOtaThisSession = true
+                    AutoUpdateManager.showUpdateDialog(this, info)
+                }
+            },
+            onNoUpdate = {
+                if (manualCheck) {
+                    Toast.makeText(
+                        this,
+                        "App is up to date (v${BuildConfig.VERSION_NAME})",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        )
+    }
+
+    /**
+     * Compact popup menu for Worker App so the Worker App NEVER expands into a full-screen interface.
+     */
+    private fun showWorkerQuickSetupDialog() {
+        val cfg = store.getConfig()
+        val locStatus = if (cfg.isSet) {
+            String.format(Locale.US, "Locked (%.5f, %.5f)", cfg.lat, cfg.lng)
+        } else {
+            "Not Set Yet"
+        }
+        val items = arrayOf(
+            "📍 Auto-Lock Current Work GPS ($locStatus)",
+            "🧭 Enter Company Lat / Lng Coordinates",
+            "🛡 Enable 24x7 Battery Doze Shield",
+            "⬇ Check for App Update (v${BuildConfig.VERSION_NAME})"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("Auto Hajri Quick Setup")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> ensurePermissionsAndRun { captureAndSaveDutySpot() }
+                    1 -> showManualLocationDialog()
+                    2 -> requestBatteryOptimizationWhitelistIfNeeded(forcePrompt = true)
+                    3 -> checkForOtaUpdateAutomatically(manualCheck = true)
+                }
+            }
+            .setNegativeButton("Close", null)
+            .show()
     }
 
     private fun toggleDeveloperDrawer() {
@@ -204,12 +279,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun applyDeveloperVisibility(show: Boolean) {
         val isMaster = BuildConfig.IS_MASTER_APP
-        val vis = if (show) View.VISIBLE else View.GONE
+        // Worker App NEVER shows devOptionsContainer so it ALWAYS remains a compact floating 3-row pop-up card
+        val vis = if (show && isMaster) View.VISIBLE else View.GONE
         findViewById<View>(R.id.devOptionsContainer).visibility = vis
-        findViewById<View>(R.id.llHeaderRadarStrip).visibility = if (show && isMaster) View.VISIBLE else View.GONE
-        findViewById<View>(R.id.tvGuardianHealth).visibility = if (show && isMaster) View.VISIBLE else View.GONE
-        findViewById<View>(R.id.cardMasterAnalytics).visibility = if (show && isMaster) View.VISIBLE else View.GONE
-        findViewById<View>(R.id.btnProtectionSettings).visibility = if (isMaster) View.VISIBLE else View.GONE
+        findViewById<View>(R.id.llHeaderRadarStrip).visibility = vis
+        findViewById<View>(R.id.tvGuardianHealth).visibility = vis
+        findViewById<View>(R.id.cardMasterAnalytics).visibility = vis
+        findViewById<View>(R.id.btnProtectionSettings).visibility = vis
     }
 
     private fun bindMasterInstallStats(stats: MasterInstallStats) {
@@ -540,9 +616,8 @@ class MainActivity : AppCompatActivity() {
         val guardianHealth = GuardianEngine.health(this)
         val (activeShift, dutyDate) = store.resolveShiftAndDutyDate()
 
-        // Auto-show GPS setup if work location or permissions are missing on first launch
-        val needsInitialSetup = !cfg.isSet || !hasPerms
-        val showDev = manualDeveloperToggle ?: needsInitialSetup
+        // Always open as compact floating 3-row pop-up card by default (never auto-expand full screen!)
+        val showDev = if (BuildConfig.IS_MASTER_APP) (manualDeveloperToggle ?: false) else false
         applyDeveloperVisibility(showDev)
         if (BuildConfig.IS_MASTER_APP) {
             bindMasterInstallStats(InstallTelemetryManager.getCachedStats(this))
@@ -588,7 +663,13 @@ class MainActivity : AppCompatActivity() {
         findViewById<TextView>(R.id.tvActiveShiftBanner).text = shiftText
 
         val tvGuardBadge = findViewById<TextView>(R.id.tvAutoGuardBadge)
+        val ota = pendingOtaInfo
         when {
+            ota != null && !BuildConfig.IS_MASTER_APP -> {
+                tvGuardBadge.text = "⬇ UPDATE v${ota.versionName}"
+                tvGuardBadge.setBackgroundResource(R.drawable.bg_pill_indigo)
+                tvGuardBadge.setTextColor(Color.parseColor("#3730A3"))
+            }
             !cfg.isSet -> {
                 tvGuardBadge.text = "○ SETUP GPS"
                 tvGuardBadge.setBackgroundResource(R.drawable.bg_pill_amber)
