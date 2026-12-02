@@ -81,6 +81,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         store = AttendanceStore(this)
+        findViewById<View>(R.id.backdropOverlay).setOnClickListener { finish() }
         selectedDateStr = store.todayStr()
 
         var devTapCount = 0
@@ -681,64 +682,64 @@ class MainActivity : AppCompatActivity() {
         val grid = findViewById<LinearLayout>(R.id.calendarGridContainer)
         grid.removeAllViews()
 
-        val firstDayOfWeek = cal.get(Calendar.DAY_OF_WEEK) - 1 // 0 = Sun
         val maxDays = cal.getActualMaximum(Calendar.DAY_OF_MONTH)
         val todayStr = store.todayStr()
 
         var dayNum = 1
-        val totalCells = firstDayOfWeek + maxDays
-        val rows = (totalCells + 6) / 7
+        val cols = 11
+        val rows = (maxDays + cols - 1) / cols
 
         for (r in 0 until rows) {
             val rowLayout = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
-                weightSum = 7f
+                weightSum = cols.toFloat()
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { setMargins(0, dp(3), 0, dp(3)) }
+                ).apply { setMargins(0, dp(2), 0, dp(2)) }
             }
 
-            for (c in 0 until 7) {
-                val cellIndex = r * 7 + c
+            for (c in 0 until cols) {
                 val cellContainer = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
                     gravity = Gravity.CENTER
-                    minimumHeight = dp(52)
-                    setPadding(dp(2), dp(5), dp(2), dp(5))
+                    minimumHeight = dp(38)
+                    setPadding(dp(1), dp(3), dp(1), dp(3))
                     layoutParams = LinearLayout.LayoutParams(
                         0,
                         LinearLayout.LayoutParams.WRAP_CONTENT,
                         1f
                     ).apply {
-                        setMargins(dp(2), dp(1), dp(2), dp(1))
+                        setMargins(dp(1), dp(1), dp(1), dp(1))
                     }
                 }
 
-                if (cellIndex < firstDayOfWeek || dayNum > maxDays) {
+                if (dayNum > maxDays) {
                     cellContainer.background = null
                 } else {
                     val d = dayNum++
                     val dateStr = String.format(Locale.US, "%04d-%02d-%02d", viewYear, viewMonth + 1, d)
                     val rec = monthMap[dateStr]
 
-                    val dayOfWeek = ((firstDayOfWeek + d - 1) % 7) + 1 // Calendar.SUNDAY = 1 .. SATURDAY = 7
-                    val isWeekOff = dayOfWeek == cfg.weekOffDay
+                    val cellCal = Calendar.getInstance().apply {
+                        set(viewYear, viewMonth, d)
+                    }
+                    val isWeekOff = cellCal.get(Calendar.DAY_OF_WEEK) == cfg.weekOffDay
 
                     val (bgColor, txtColor, mark) = when (rec?.status) {
-                        "PRESENT" -> Triple("#DCFCE7", "#047857", "✓")
-                        "DOUBLE" -> Triple("#E0E7FF", "#3730A3", "2x")
+                        "PRESENT" -> Triple("#ECFDF5", "#047857", "P")
+                        "DOUBLE" -> Triple("#EEF2FF", "#3730A3", "2x")
                         "SHIFT_CHANGE" -> Triple("#FEF3C7", "#92400E", "⇄")
-                        "ABSENT" -> Triple("#FFE4E6", "#9F1239", "✕")
+                        "ABSENT" -> Triple("#FFE4E6", "#9F1239", "A")
                         else -> if (isWeekOff) {
-                            Triple("#F1F5F9", "#64748B", "WO")
+                            Triple("#F1F5F9", "#94A3B8", "-")
                         } else {
                             Triple("#F8FAFC", "#475569", "·")
                         }
                     }
 
                     val drawable = GradientDrawable().apply {
-                        cornerRadius = dp(11).toFloat()
+                        cornerRadius = dp(8).toFloat()
                         setColor(Color.parseColor(bgColor))
                         if (dateStr == selectedDateStr) {
                             setStroke(dp(2), Color.parseColor("#0F172A"))
@@ -756,10 +757,9 @@ class MainActivity : AppCompatActivity() {
                         includeFontPadding = false
                         isSingleLine = true
                         maxLines = 1
-                        ellipsize = null
-                        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
+                        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
                         setTypeface(null, Typeface.BOLD)
-                        setTextColor(Color.parseColor(txtColor))
+                        setTextColor(Color.parseColor("#0F172A"))
                         text = d.toString()
                     }
 
@@ -767,13 +767,12 @@ class MainActivity : AppCompatActivity() {
                         layoutParams = LinearLayout.LayoutParams(
                             LinearLayout.LayoutParams.MATCH_PARENT,
                             LinearLayout.LayoutParams.WRAP_CONTENT
-                        ).apply { topMargin = dp(2) }
+                        )
                         gravity = Gravity.CENTER
                         includeFontPadding = false
                         isSingleLine = true
                         maxLines = 1
-                        ellipsize = TextUtils.TruncateAt.END
-                        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+                        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9.5f)
                         setTypeface(null, Typeface.BOLD)
                         setTextColor(Color.parseColor(txtColor))
                         text = mark
