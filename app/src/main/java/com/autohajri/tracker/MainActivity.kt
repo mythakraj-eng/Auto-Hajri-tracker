@@ -241,8 +241,10 @@ class MainActivity : AppCompatActivity() {
         } else {
             "Not Set Yet"
         }
+        val roomMode = CompanyRoomGuard.modeDisplayName(this)
         val items = arrayOf(
-            "📍 Auto-Lock Current Work GPS ($locStatus)",
+            "📍 Lock Work Floor GPS ($locStatus)",
+            "🏠 Living in Company Room? ($roomMode)",
             "🧭 Enter Company Lat / Lng Coordinates",
             "🛡 Enable 24x7 Battery Doze Shield",
             "⬇ Check for App Update (v${BuildConfig.VERSION_NAME})"
@@ -252,13 +254,134 @@ class MainActivity : AppCompatActivity() {
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> ensurePermissionsAndRun { captureAndSaveDutySpot() }
-                    1 -> showManualLocationDialog()
-                    2 -> requestBatteryOptimizationWhitelistIfNeeded(forcePrompt = true)
-                    3 -> checkForOtaUpdateAutomatically(manualCheck = true)
+                    1 -> showCompanyRoomResidentDialog()
+                    2 -> showManualLocationDialog()
+                    3 -> requestBatteryOptimizationWhitelistIfNeeded(forcePrompt = true)
+                    4 -> checkForOtaUpdateAutomatically(manualCheck = true)
                 }
             }
             .setNegativeButton("Close", null)
             .show()
+    }
+
+    /**
+     * Solves false hajri / false Double PP for workers who live inside the company room/quarters.
+     */
+    @SuppressLint("MissingPermission")
+    private fun showCompanyRoomResidentDialog() {
+        val roomCfg = CompanyRoomGuard.getConfig(this)
+        val roomPinText = if (roomCfg.hasRoomPin) {
+            String.format(Locale.US, "Locked (%.5f, %.5f)", roomCfg.roomLat, roomCfg.roomLng)
+        } else {
+            "Not Set"
+        }
+        val options = arrayOf(
+            "🎙 Smart AI Mode: 3s Mic Machine-Noise FFT + 4 Physics Sensors (Auto Both Shifts)",
+            "☀ Company Room Resident: Day Shift Only + AI Mic Guard (Ignore Night Sleep)",
+            "☾ Company Room Resident: Night Shift Only + AI Mic Guard (Ignore Day Sleep)",
+            "🏠 Lock Current GPS as My Company Room (Rest Ignore Spot: $roomPinText)",
+            "🔬 Run Live 3-Second Machine Noise & Room Physics Test Now",
+            "🚶 Outside Commuter (Standard GPS Only — No Room Filter)"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("🏠 Company Room & Machine-Noise AI Shield")
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> {
+                        ensurePermissionsAndRun {
+                            CompanyRoomGuard.setResidentMode(this, CompanyRoomGuard.MODE_RESIDENT_SMART_AI)
+                            Toast.makeText(this, "🎙 Smart AI Machine-Noise FFT + Physics Room Guard Activated!", Toast.LENGTH_LONG).show()
+                            refreshAll()
+                        }
+                    }
+                    1 -> {
+                        ensurePermissionsAndRun {
+                            CompanyRoomGuard.setResidentMode(this, CompanyRoomGuard.MODE_RESIDENT_DAY_ONLY)
+                            Toast.makeText(this, "☀ Day-Only + AI Mic Guard Active: Night sleep in room ignored!", Toast.LENGTH_LONG).show()
+                            refreshAll()
+                        }
+                    }
+                    2 -> {
+                        ensurePermissionsAndRun {
+                            CompanyRoomGuard.setResidentMode(this, CompanyRoomGuard.MODE_RESIDENT_NIGHT_ONLY)
+                            Toast.makeText(this, "☾ Night-Only + AI Mic Guard Active: Day sleep in room ignored!", Toast.LENGTH_LONG).show()
+                            refreshAll()
+                        }
+                    }
+                    3 -> {
+                        ensurePermissionsAndRun {
+                            val fused = LocationServices.getFusedLocationProviderClient(this)
+                            fused.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
+                                .addOnSuccessListener { loc ->
+                                    if (loc != null) {
+                                        CompanyRoomGuard.saveRoomExclusionSpot(this, loc.latitude, loc.longitude, 28f)
+                                        if (CompanyRoomGuard.getConfig(this).mode == CompanyRoomGuard.MODE_NORMAL_COMMUTER) {
+                                            CompanyRoomGuard.setResidentMode(this, CompanyRoomGuard.MODE_RESIDENT_SMART_AI)
+                                        }
+                                        Toast.makeText(
+                                            this,
+                                            "🏠 Company Room Rest Spot Locked + AI Mic Guard enabled!",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                        refreshAll()
+                                    } else {
+                                        Toast.makeText(this, "Could not read Room GPS. Step near room window and retry.", Toast.LENGTH_LONG).show()
+                                    }
+                                }
+                        }
+                    }
+                    4 -> {
+                        ensurePermissionsAndRun {
+                            runLiveEnvironmentDiagnosticTest()
+                        }
+                    }
+                    5 -> {
+                        CompanyRoomGuard.setResidentMode(this, CompanyRoomGuard.MODE_NORMAL_COMMUTER)
+                        CompanyRoomGuard.clearRoomExclusionSpot(this)
+                        Toast.makeText(this, "Standard Outside Commuter Mode active", Toast.LENGTH_SHORT).show()
+                        refreshAll()
+                    }
+                }
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun runLiveEnvironmentDiagnosticTest() {
+        Toast.makeText(this, "🎙 Sampling 3s Machine Noise FFT + 4 Physics Sensors…", Toast.LENGTH_SHORT).show()
+        java.util.concurrent.Executors.newSingleThreadExecutor().execute {
+            val (shift, _) = store.resolveShiftAndDutyDate()
+            val steps = CompanyRoomGuard.recordAndGetDwellStepDelta(this, shift)
+            val res = WorkEnvironmentClassifier.analyzeEnvironment(this, steps)
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                val verdict = if (res.isWorkFloorConfirmed) "✅ FACTORY WORK FLOOR CONFIRMED" else "🛌 QUIET ROOM / REST DETECTED (Blocked)"
+                val micLine = if (res.micAvailable) {
+                    String.format(
+                        Locale.US,
+                        "• Mic Machine FFT: %.1f dB | Motor Band: %.0f%% | Steady Drone: %s",
+                        res.ambientDb,
+                        res.motorHarmonicRatio * 100.0,
+                        if (res.isSteadyMachineDrone) "YES" else "NO"
+                    )
+                } else {
+                    "• Mic: Permission not granted (using 4-Physics normalized score)"
+                }
+                val msg = "$verdict\n" +
+                    "Work Confidence Score: ${res.score} / 100 (Pass >= ${WorkEnvironmentClassifier.PASS_THRESHOLD})\n\n" +
+                    "$micLine\n" +
+                    String.format(Locale.US, "• Pocket Tilt Angle: %.1f° (Flat bed/table < 16°)\n", res.tiltDegrees) +
+                    String.format(Locale.US, "• Mechanical Vibration RMS: %.3f m/s²\n", res.vibrationRms) +
+                    String.format(Locale.US, "• Ambient Light: %.0f lux | In-Pocket Proximity: %s\n", res.lightLux, if (res.isInPocketProximity) "NEAR" else "FAR") +
+                    String.format(Locale.US, "• Motor EM Magnetic Field: %.1f µT", res.magneticMicroTesla)
+
+                AlertDialog.Builder(this)
+                    .setTitle("🔬 5-Sensor AI Environment Report")
+                    .setMessage(msg)
+                    .setPositiveButton("OK", null)
+                    .show()
+            }
+        }
     }
 
     private fun toggleDeveloperDrawer() {
@@ -354,8 +477,12 @@ class MainActivity : AppCompatActivity() {
         afterPermissionAction = onReady
         val perms = mutableListOf(
             Manifest.permission.ACCESS_FINE_LOCATION,
-            Manifest.permission.ACCESS_COARSE_LOCATION
+            Manifest.permission.ACCESS_COARSE_LOCATION,
+            Manifest.permission.RECORD_AUDIO
         )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            perms.add(Manifest.permission.ACTIVITY_RECOGNITION)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             perms.add(Manifest.permission.POST_NOTIFICATIONS)
         }
@@ -526,6 +653,9 @@ class MainActivity : AppCompatActivity() {
                 }
                 refreshAll()
                 Toast.makeText(this, "Company Duty Coordinates Locked!", Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton("🏠 Company Room Mode") { _, _ ->
+                showCompanyRoomResidentDialog()
             }
             .setNegativeButton("Cancel", null)
             .show()

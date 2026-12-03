@@ -81,6 +81,10 @@ class GuardianWorker(context: Context, params: WorkerParameters) : Worker(contex
             val wifiMatched = WifiAnchorHelper.isConnectedToAnchoredWifi(context)
             val maxAcc = if (wifiMatched) 220f else 150f
 
+            if (store.isMockLocation(location)) {
+                journalCheckpoint(context, "MOCK_LOCATION_BLOCKED", "Fake GPS / mock provider detected")
+                return false
+            }
             if (!location.accuracy.isFinite() || location.accuracy <= 0f || location.accuracy > maxAcc ||
                 wallAge !in -120_000L..120_000L || elapsedAge !in 0L..120_000L ||
                 !location.latitude.isFinite() || !location.longitude.isFinite() ||

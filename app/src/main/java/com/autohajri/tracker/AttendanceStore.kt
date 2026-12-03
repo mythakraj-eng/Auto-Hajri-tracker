@@ -275,7 +275,33 @@ class AttendanceStore(context: Context) {
     /**
      * Upgrade 1, 5 & 6: Accuracy-Weighted Indoor GPS + Retroactive Journal Self-Healing.
      */
+
+    /** V8 Enterprise Anti-Spoofing: Detects Fake GPS / Mock Location apps on Android API 24..34 */
+    fun isMockLocation(location: Location): Boolean {
+        return try {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                location.isMock
+            } else {
+                @Suppress("DEPRECATION")
+                location.isFromMockProvider
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     fun evaluateContinuousPresence(location: Location): Pair<Boolean, String> {
+        if (isMockLocation(location)) {
+            return false to "Mock/Fake GPS location detected — attendance blocked"
+        }
+        val (curShiftForRoom, _) = resolveShiftAndDutyDate()
+        val (roomBlocked, roomReason) = CompanyRoomGuard.shouldBlockAsCompanyRoomRest(
+            appContext, this, location, curShiftForRoom
+        )
+        if (roomBlocked) {
+            resetPresenceSessionForCurrentShift()
+            return false to roomReason
+        }
         val age = System.currentTimeMillis() - location.time
         val fixElapsedMs = location.elapsedRealtimeNanos / 1_000_000L
         val elapsedAge = android.os.SystemClock.elapsedRealtime() - fixElapsedMs
