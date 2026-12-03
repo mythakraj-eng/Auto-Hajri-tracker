@@ -66,6 +66,7 @@ class AttendanceStore(context: Context) {
             .putLong("duty_set_epoch", System.currentTimeMillis())
             .commit().also { check(it) { "Unable to save work location" } }
         WifiAnchorHelper.learnCurrentWifiAnchor(appContext, clearExisting = true)
+        PermanentHajriVault.backupAsync(appContext)
     }
 
     fun saveProtectionRules(radiusMeters: Float, dwellMinutes: Int, weekOffDay: Int) {
@@ -489,6 +490,7 @@ class AttendanceStore(context: Context) {
 
     private fun saveRecord(rec: HajriRecord) {
         database.save(rec)
+        PermanentHajriVault.backupAsync(appContext)
         FirebaseSyncManager.get(appContext).syncRecord(rec)
     }
 

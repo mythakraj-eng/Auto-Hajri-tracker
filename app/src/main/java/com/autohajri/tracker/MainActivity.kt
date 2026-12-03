@@ -25,7 +25,13 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import android.content.Context
+import android.location.LocationManager
+import androidx.activity.result.IntentSenderRequest
+import com.google.android.gms.common.api.ResolvableApiException
+import com.google.android.gms.location.LocationRequest
 import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.LocationSettingsRequest
 import com.google.android.gms.location.Priority
 import com.google.android.material.button.MaterialButton
 import java.text.SimpleDateFormat
@@ -61,6 +67,22 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val gpsEnableLauncher = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK) {
+            Toast.makeText(this, "GPS Chalu ho gaya! Ab duty location lock ho rahi hai…", Toast.LENGTH_SHORT).show()
+            if (!store.getConfig().isSet && GeofenceHelper.hasRequiredLocationPermissions(this)) {
+                captureAndSaveDutySpot()
+            } else {
+                probeLiveDistanceRadar()
+            }
+        } else {
+            Toast.makeText(this, "Auto Hajri ke liye phone ka GPS chalu karna zaroori hai", Toast.LENGTH_LONG).show()
+        }
+        refreshAll()
+    }
+
     private val backgroundPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -86,6 +108,10 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         store = AttendanceStore(this)
+        val restoredCount = PermanentHajriVault.restoreIfNeeded(this)
+        if (restoredCount > 0) {
+            Toast.makeText(this, "Purani $restoredCount Hajri & GPS auto-restore ho gayi!", Toast.LENGTH_LONG).show()
+        }
         findViewById<View>(R.id.backdropOverlay).setOnClickListener { finish() }
         selectedDateStr = store.todayStr()
 
@@ -105,11 +131,7 @@ class MainActivity : AppCompatActivity() {
             devTapCount++
             if (devTapCount >= 5) {
                 devTapCount = 0
-                if (isMaster) {
-                    toggleDeveloperDrawer()
-                } else {
-                    showWorkerQuickSetupDialog()
-                }
+                toggleDeveloperDrawer()
             }
         }
 
@@ -193,14 +215,26 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         ShiftBoundaryAlarmReceiver.scheduleNextBoundaryPulse(this)
         if (GeofenceHelper.hasRequiredLocationPermissions(this)) {
-            reRegisterGeofenceIfConfigured()
-            probeLiveDistanceRadar()
+            if (!isDeviceLocationEnabled()) {
+                if (!hasTriggeredWorkerAutoSetup) {
+                    hasTriggeredWorkerAutoSetup = true
+                    promptEnableDeviceGpsSwitch()
+                }
+            } else {
+                reRegisterGeofenceIfConfigured()
+                probeLiveDistanceRadar()
+                if (!BuildConfig.IS_MASTER_APP && !store.getConfig().isSet && !hasTriggeredWorkerAutoSetup) {
+                    hasTriggeredWorkerAutoSetup = true
+                    captureAndSaveDutySpot()
+                }
+            }
         } else if (!BuildConfig.IS_MASTER_APP && !hasTriggeredWorkerAutoSetup) {
-            // Automatically request permissions & lock GPS on first Worker App launch without full-screen UI
             hasTriggeredWorkerAutoSetup = true
             ensurePermissionsAndRun {
-                if (!store.getConfig().isSet) {
-                    captureAndSaveDutySpot()
+                promptEnableDeviceGpsSwitch {
+                    if (!store.getConfig().isSet) {
+                        captureAndSaveDutySpot()
+                    }
                 }
             }
         }
@@ -402,13 +436,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun applyDeveloperVisibility(show: Boolean) {
         val isMaster = BuildConfig.IS_MASTER_APP
-        // Worker App NEVER shows devOptionsContainer so it ALWAYS remains a compact floating 3-row pop-up card
-        val vis = if (show && isMaster) View.VISIBLE else View.GONE
+        // Worker App NEVER opens full screen automatically; ONLY opens when "Auto Hajri" is tapped 5 times
+        val vis = if (show) View.VISIBLE else View.GONE
+        val masterVis = if (show && isMaster) View.VISIBLE else View.GONE
         findViewById<View>(R.id.devOptionsContainer).visibility = vis
         findViewById<View>(R.id.llHeaderRadarStrip).visibility = vis
         findViewById<View>(R.id.tvGuardianHealth).visibility = vis
-        findViewById<View>(R.id.cardMasterAnalytics).visibility = vis
-        findViewById<View>(R.id.btnProtectionSettings).visibility = vis
+        findViewById<View>(R.id.cardMasterAnalytics).visibility = masterVis
+        findViewById<View>(R.id.btnProtectionSettings).visibility = masterVis
     }
 
     private fun bindMasterInstallStats(stats: MasterInstallStats) {
@@ -473,16 +508,44 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun isDeviceLocationEnabled(): Boolean {
+        val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return false
+        return runCatching {
+            lm.isProviderEnabled(LocationManager.GPS_PROVIDER) ||
+                lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+        }.getOrDefault(false)
+    }
+
+    private fun promptEnableDeviceGpsSwitch(onAlreadyOn: (() -> Unit)? = null) {
+        val req = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 10_000L).build()
+        val settingsReq = LocationSettingsRequest.Builder()
+            .addLocationRequest(req)
+            .setAlwaysShow(true)
+            .build()
+        LocationServices.getSettingsClient(this)
+            .checkLocationSettings(settingsReq)
+            .addOnSuccessListener {
+                onAlreadyOn?.invoke()
+            }
+            .addOnFailureListener { ex ->
+                if (ex is ResolvableApiException) {
+                    runCatching {
+                        gpsEnableLauncher.launch(IntentSenderRequest.Builder(ex.resolution).build())
+                    }
+                } else {
+                    runCatching {
+                        startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+                    }
+                }
+            }
+    }
+
     private fun ensurePermissionsAndRun(onReady: () -> Unit) {
         afterPermissionAction = onReady
         val perms = mutableListOf(
             Manifest.permission.ACCESS_FINE_LOCATION,
-            Manifest.permission.ACCESS_COARSE_LOCATION,
-            Manifest.permission.RECORD_AUDIO
+            Manifest.permission.ACCESS_COARSE_LOCATION
         )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            perms.add(Manifest.permission.ACTIVITY_RECOGNITION)
-        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             perms.add(Manifest.permission.POST_NOTIFICATIONS)
         }
@@ -792,6 +855,7 @@ class MainActivity : AppCompatActivity() {
         }
         findViewById<TextView>(R.id.tvActiveShiftBanner).text = shiftText
 
+        val gpsOn = isDeviceLocationEnabled()
         val tvGuardBadge = findViewById<TextView>(R.id.tvAutoGuardBadge)
         val ota = pendingOtaInfo
         when {
@@ -800,18 +864,23 @@ class MainActivity : AppCompatActivity() {
                 tvGuardBadge.setBackgroundResource(R.drawable.bg_pill_indigo)
                 tvGuardBadge.setTextColor(Color.parseColor("#3730A3"))
             }
-            !cfg.isSet -> {
-                tvGuardBadge.text = "○ SETUP GPS"
-                tvGuardBadge.setBackgroundResource(R.drawable.bg_pill_amber)
-                tvGuardBadge.setTextColor(Color.parseColor("#92400E"))
-            }
-            !hasPerms -> {
-                tvGuardBadge.text = "● PERM NEEDED"
+            !gpsOn -> {
+                tvGuardBadge.text = "⚠ GPS OFF"
                 tvGuardBadge.setBackgroundResource(R.drawable.bg_pill_rose)
                 tvGuardBadge.setTextColor(Color.parseColor("#9F1239"))
             }
+            !hasPerms -> {
+                tvGuardBadge.text = "⚠ ALLOW GPS"
+                tvGuardBadge.setBackgroundResource(R.drawable.bg_pill_rose)
+                tvGuardBadge.setTextColor(Color.parseColor("#9F1239"))
+            }
+            !cfg.isSet -> {
+                tvGuardBadge.text = "📍 SET COMPANY"
+                tvGuardBadge.setBackgroundResource(R.drawable.bg_pill_amber)
+                tvGuardBadge.setTextColor(Color.parseColor("#92400E"))
+            }
             !guardianHealth.batteryUnrestricted -> {
-                tvGuardBadge.text = "● DOZE SHIELD"
+                tvGuardBadge.text = "⚡ BATTERY"
                 tvGuardBadge.setBackgroundResource(R.drawable.bg_pill_amber)
                 tvGuardBadge.setTextColor(Color.parseColor("#92400E"))
             }
@@ -1122,8 +1191,38 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateSelectedDateLog(dateStr: String, rec: HajriRecord?, isWeekOff: Boolean) {
         val tv = findViewById<TextView>(R.id.tvSelectedDateLog)
+        val cfg = store.getConfig()
+        val hasPerms = GeofenceHelper.hasRequiredLocationPermissions(this)
+        val gpsOn = isDeviceLocationEnabled()
+
+        if (!gpsOn) {
+            tv.setBackgroundColor(Color.parseColor("#FFE4E6"))
+            tv.setTextColor(Color.parseColor("#9F1239"))
+            tv.text = "⚠ Phone ka GPS band hai! Auto Hajri ke liye yahan 1 baar tap karke GPS chalu karein."
+            tv.setOnClickListener { promptEnableDeviceGpsSwitch() }
+            return
+        }
+        if (!hasPerms) {
+            tv.setBackgroundColor(Color.parseColor("#FFE4E6"))
+            tv.setTextColor(Color.parseColor("#9F1239"))
+            tv.text = "⚠ Location permission 'Allow all the time' chahiye — Yahan tap karke allow karein."
+            tv.setOnClickListener { ensurePermissionsAndRun { refreshAll() } }
+            return
+        }
+        if (!cfg.isSet) {
+            tv.setBackgroundColor(Color.parseColor("#FEF3C7"))
+            tv.setTextColor(Color.parseColor("#92400E"))
+            tv.text = "📍 Company location set nahi hai! Company ke andar aakar yahan tap karein."
+            tv.setOnClickListener { ensurePermissionsAndRun { captureAndSaveDutySpot() } }
+            return
+        }
+
+        tv.setBackgroundColor(Color.parseColor("#F8FAFC"))
+        tv.setTextColor(Color.parseColor("#334155"))
+        tv.setOnClickListener(null)
+
         if (rec == null) {
-            val suffix = if (isWeekOff) "Weekly Off Day (No Auto-Absent)" else "Koi automatic shift entry record nahi hai."
+            val suffix = if (isWeekOff) "Weekly Off Day (Chutti)" else "Auto Hajri Chalu Hai — Duty par aate hi hajri lagegi"
             tv.text = "$dateStr  •  $suffix"
         } else {
             val dayPart = if (rec.dayMarked) "Day (08–20): ✓ ${rec.dayTime}" else "Day (08–20): —"

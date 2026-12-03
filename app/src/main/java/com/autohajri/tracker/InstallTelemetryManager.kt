@@ -1,9 +1,11 @@
 package com.autohajri.tracker
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -27,27 +29,30 @@ data class MasterInstallStats(
 )
 
 /**
- * Zero-Config Cloud Install & Active Device Telemetry:
- * - Every Worker APK (even shared via WhatsApp/Bluetooth) registers a 1-time anonymous install ping
- *   on first launch and a 1-per-day active heartbeat.
- * - Only the Master APK (BuildConfig.IS_MASTER_APP == true) can view the Master Analytics Console
- *   showing Total Worker Installs, Active Phones Today, and GitHub Release APK Downloads.
+ * V9.0 Fixed Worker Install & Daily Active Telemetry:
+ * - Master App (IS_MASTER_APP == true) ONLY reads stats and NEVER increments worker_unique_installs or active_today!
+ * - Uses persistent ANDROID_ID so uninstalling/reinstalling on the same phone doesn't create fake duplicate counts.
+ * - Enforces activeToday <= workerUniqueInstalls so Active Today can never exceed Installed Worker Phones.
  */
 object InstallTelemetryManager {
 
-    private const val PREFS_NAME = "auto_hajri_install_telemetry_v85"
-    private const val NAMESPACE = "mythakraj_autohajri_pro_v85"
+    private const val PREFS_NAME = "auto_hajri_install_telemetry_v90"
+    private const val NAMESPACE = "mythakraj_autohajri_pro_v90"
     private const val GITHUB_RELEASES_API = "https://api.github.com/repos/mythakraj-eng/Auto-Hajri-tracker/releases"
     const val WORKER_APK_DIRECT_URL = "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Worker.apk"
 
     private val executor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    @SuppressLint("HardwareIds")
     fun getOrCreateInstallId(context: Context): String {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         var id = prefs.getString("install_uuid", null)
         if (id.isNullOrBlank()) {
-            id = UUID.randomUUID().toString()
+            val androidId = runCatching {
+                Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
+            }.getOrNull().orEmpty()
+            id = if (androidId.isNotBlank()) "aid_$androidId" else UUID.randomUUID().toString()
             prefs.edit()
                 .putString("install_uuid", id)
                 .putString("device_model", "${Build.MANUFACTURER} ${Build.MODEL}")
@@ -59,38 +64,48 @@ object InstallTelemetryManager {
 
     /**
      * Called automatically in background from MainActivity and GuardianWorker.
-     * Ensures each physical phone installation is counted once (and retries automatically if offline).
+     * ONLY Worker APKs register into worker_unique_installs & active_<today>.
      */
     fun reportInstallAndDailyActiveIfNeeded(context: Context) {
+        if (BuildConfig.IS_MASTER_APP) return // Master app NEVER inflates Worker install or active counts!
         val appCtx = context.applicationContext
-        getOrCreateInstallId(appCtx)
+        val deviceKey = getOrCreateInstallId(appCtx)
         executor.execute {
             runCatching {
                 val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                val isMaster = BuildConfig.IS_MASTER_APP
 
-                // 1. One-time unique install registration per physical phone install
+                // 1. One-time unique worker install registration (deduplicated per deviceKey via cloud key check)
                 if (!prefs.getBoolean("install_ping_recorded", false)) {
-                    val totalCount = incrementCloudKey("total_unique_installs")
-                    val roleKey = if (isMaster) "master_unique_installs" else "worker_unique_installs"
-                    val roleCount = incrementCloudKey(roleKey)
-                    if (totalCount > 0 || roleCount > 0) {
-                        val editor = prefs.edit().putBoolean("install_ping_recorded", true)
-                        if (totalCount > 0) editor.putInt("cached_total_installs", totalCount)
-                        if (!isMaster && roleCount > 0) editor.putInt("cached_worker_installs", roleCount)
-                        editor.apply()
+                    val alreadyRegistered = fetchCloudKey("dev_$deviceKey")
+                    if (alreadyRegistered > 0) {
+                        prefs.edit().putBoolean("install_ping_recorded", true).apply()
+                    } else {
+                        incrementCloudKey("dev_$deviceKey")
+                        val workerCount = incrementCloudKey("worker_unique_installs")
+                        if (workerCount > 0) {
+                            prefs.edit()
+                                .putBoolean("install_ping_recorded", true)
+                                .putInt("cached_worker_installs", workerCount)
+                                .apply()
+                        }
                     }
                 }
 
-                // 2. Daily active phone heartbeat (counted at most once per calendar date per phone)
+                // 2. Daily active worker phone heartbeat (deduplicated per deviceKey + date)
                 val todayKey = SimpleDateFormat("yyyy_MM_dd", Locale.US).format(Date())
                 if (prefs.getString("last_active_day_ping", "") != todayKey) {
-                    val activeCount = incrementCloudKey("active_$todayKey")
-                    if (activeCount > 0) {
-                        prefs.edit()
-                            .putString("last_active_day_ping", todayKey)
-                            .putInt("cached_active_today", activeCount)
-                            .apply()
+                    val seenToday = fetchCloudKey("seen_${todayKey}_$deviceKey")
+                    if (seenToday > 0) {
+                        prefs.edit().putString("last_active_day_ping", todayKey).apply()
+                    } else {
+                        incrementCloudKey("seen_${todayKey}_$deviceKey")
+                        val activeCount = incrementCloudKey("worker_active_$todayKey")
+                        if (activeCount > 0) {
+                            prefs.edit()
+                                .putString("last_active_day_ping", todayKey)
+                                .putInt("cached_active_today", activeCount)
+                                .apply()
+                        }
                     }
                 }
             }
@@ -100,14 +115,13 @@ object InstallTelemetryManager {
     fun getCachedStats(context: Context): MasterInstallStats {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val workerInstalls = prefs.getInt("cached_worker_installs", 0)
-        val totalInstalls = prefs.getInt("cached_total_installs", maxOf(1, workerInstalls))
-        val activeToday = prefs.getInt("cached_active_today", 1)
+        val activeToday = prefs.getInt("cached_active_today", 0).coerceAtMost(workerInstalls)
         val ghTotal = prefs.getInt("cached_gh_total_downloads", 0)
         val ghWorker = prefs.getInt("cached_gh_worker_downloads", 0)
         val lastSync = prefs.getString("cached_last_sync_time", "Tap Refresh") ?: "Tap Refresh"
         return MasterInstallStats(
             workerUniqueInstalls = workerInstalls,
-            totalUniqueInstalls = totalInstalls,
+            totalUniqueInstalls = workerInstalls + 1,
             activeToday = activeToday,
             githubTotalDownloads = ghTotal,
             githubWorkerDownloads = ghWorker,
@@ -116,9 +130,6 @@ object InstallTelemetryManager {
         )
     }
 
-    /**
-     * Master-only live telemetry fetch: queries cloud install counters + GitHub Releases API.
-     */
     fun fetchMasterInstallStats(context: Context, onResult: (MasterInstallStats) -> Unit) {
         val appCtx = context.applicationContext
         executor.execute {
@@ -126,20 +137,19 @@ object InstallTelemetryManager {
             val todayKey = SimpleDateFormat("yyyy_MM_dd", Locale.US).format(Date())
 
             val workerRemote = fetchCloudKey("worker_unique_installs")
-            val totalRemote = fetchCloudKey("total_unique_installs")
-            val activeRemote = fetchCloudKey("active_$todayKey")
+            val activeRemote = fetchCloudKey("worker_active_$todayKey")
             val (ghTotal, ghWorker) = fetchGitHubReleaseDownloads()
 
             val workerFinal = if (workerRemote >= 0) workerRemote else prefs.getInt("cached_worker_installs", 0)
-            val totalFinal = if (totalRemote >= 0) maxOf(totalRemote, workerFinal) else maxOf(prefs.getInt("cached_total_installs", 1), workerFinal)
-            val activeFinal = if (activeRemote >= 0) maxOf(1, activeRemote) else prefs.getInt("cached_active_today", 1)
+            val rawActive = if (activeRemote >= 0) activeRemote else prefs.getInt("cached_active_today", 0)
+            // Guarantee Active Today NEVER exceeds Total Worker Phones Installed
+            val activeFinal = rawActive.coerceIn(0, workerFinal)
             val ghTotalFinal = if (ghTotal >= 0) ghTotal else prefs.getInt("cached_gh_total_downloads", 0)
             val ghWorkerFinal = if (ghWorker >= 0) ghWorker else prefs.getInt("cached_gh_worker_downloads", 0)
             val nowStr = SimpleDateFormat("hh:mm:ss a", Locale.US).format(Date())
 
             prefs.edit()
                 .putInt("cached_worker_installs", workerFinal)
-                .putInt("cached_total_installs", totalFinal)
                 .putInt("cached_active_today", activeFinal)
                 .putInt("cached_gh_total_downloads", ghTotalFinal)
                 .putInt("cached_gh_worker_downloads", ghWorkerFinal)
@@ -148,12 +158,12 @@ object InstallTelemetryManager {
 
             val stats = MasterInstallStats(
                 workerUniqueInstalls = workerFinal,
-                totalUniqueInstalls = totalFinal,
+                totalUniqueInstalls = workerFinal + 1,
                 activeToday = activeFinal,
                 githubTotalDownloads = ghTotalFinal,
                 githubWorkerDownloads = ghWorkerFinal,
                 lastSyncedTime = nowStr,
-                isLive = (workerRemote >= 0 || totalRemote >= 0 || ghTotal >= 0)
+                isLive = (workerRemote >= 0 || ghTotal >= 0)
             )
             mainHandler.post { onResult(stats) }
         }
@@ -191,7 +201,7 @@ object InstallTelemetryManager {
                 connectTimeout = 6000
                 readTimeout = 6000
                 setRequestProperty("Accept", "application/json")
-                setRequestProperty("User-Agent", "AutoHajriPro-V8.5")
+                setRequestProperty("User-Agent", "AutoHajriPro-V9.0")
             }
             val code = conn.responseCode
             if (code in 200..299) {
@@ -222,7 +232,7 @@ object InstallTelemetryManager {
                 connectTimeout = 7000
                 readTimeout = 7000
                 setRequestProperty("Accept", "application/vnd.github+json")
-                setRequestProperty("User-Agent", "AutoHajriPro-Master-V8.5")
+                setRequestProperty("User-Agent", "AutoHajriPro-Master-V9.0")
             }
             if (conn.responseCode !in 200..299) return Pair(-1, -1)
             val body = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }
