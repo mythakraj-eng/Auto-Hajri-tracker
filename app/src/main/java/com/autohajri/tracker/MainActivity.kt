@@ -382,35 +382,23 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun runLiveEnvironmentDiagnosticTest() {
-        Toast.makeText(this, "🎙 Sampling 3s Machine Noise FFT + 4 Physics Sensors…", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "🧠 Analyzing 10-Sensor Personal Habit & Work Cluster…", Toast.LENGTH_SHORT).show()
         java.util.concurrent.Executors.newSingleThreadExecutor().execute {
-            val (shift, _) = store.resolveShiftAndDutyDate()
-            val steps = CompanyRoomGuard.recordAndGetDwellStepDelta(this, shift)
-            val res = WorkEnvironmentClassifier.analyzeEnvironment(this, steps)
+            val res = WorkEnvironmentClassifier.analyzeEnvironment(this, store, null)
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                val verdict = if (res.isWorkFloorConfirmed) "✅ FACTORY WORK FLOOR CONFIRMED" else "🛌 QUIET ROOM / REST DETECTED (Blocked)"
-                val micLine = if (res.micAvailable) {
-                    String.format(
-                        Locale.US,
-                        "• Mic Machine FFT: %.1f dB | Motor Band: %.0f%% | Steady Drone: %s",
-                        res.ambientDb,
-                        res.motorHarmonicRatio * 100.0,
-                        if (res.isSteadyMachineDrone) "YES" else "NO"
-                    )
-                } else {
-                    "• Mic: Permission not granted (using 4-Physics normalized score)"
-                }
+                val verdict = if (res.isWorkFloorConfirmed) "✅ PERSONAL WORK CLUSTER CONFIRMED" else "🛌 PERSONAL ROOM / REST CLUSTER DETECTED"
                 val msg = "$verdict\n" +
-                    "Work Confidence Score: ${res.score} / 100 (Pass >= ${WorkEnvironmentClassifier.PASS_THRESHOLD})\n\n" +
-                    "$micLine\n" +
-                    String.format(Locale.US, "• Pocket Tilt Angle: %.1f° (Flat bed/table < 16°)\n", res.tiltDegrees) +
-                    String.format(Locale.US, "• Mechanical Vibration RMS: %.3f m/s²\n", res.vibrationRms) +
-                    String.format(Locale.US, "• Ambient Light: %.0f lux | In-Pocket Proximity: %s\n", res.lightLux, if (res.isInPocketProximity) "NEAR" else "FAR") +
-                    String.format(Locale.US, "• Motor EM Magnetic Field: %.1f µT", res.magneticMicroTesla)
+                    "Contrastive Score: ${res.score} / 100 (Pass >= ${WorkEnvironmentClassifier.PASS_THRESHOLD})\n" +
+                    String.format(Locale.US, "• Work Cluster Match: %.0f%% | Room Cluster Match: %.0f%%\n", res.workClusterSimilarity * 100.0, res.restClusterSimilarity * 100.0) +
+                    "• Top Auto-Learned Sensor Weights: ${res.topDiscriminantSensors}\n" +
+                    "• Relocation Spike: ${if (res.relocationSpikeDetected) "YES (Entered Floor)" else "Steady"}\n" +
+                    String.format(Locale.US, "• Motor EM Field: %.1f µT (Jitter %.2f µT)\n", res.magneticMicroTesla, res.magneticJitter) +
+                    String.format(Locale.US, "• Posture Tilt: %.1f° | Floor Vib RMS: %.3f m/s²\n", res.tiltDegrees, res.vibrationRms) +
+                    String.format(Locale.US, "• Light: %.0f lux | Pocket: %s | Temp: %.1f°C (%s)", res.lightLux, if (res.isInPocketProximity) "IN POCKET" else "OPEN", res.batteryTempC, if (res.isCharging) "Charging" else "Battery")
 
                 AlertDialog.Builder(this)
-                    .setTitle("🔬 5-Sensor AI Environment Report")
+                    .setTitle("🧠 Per-Worker Adaptive Habit AI Report")
                     .setMessage(msg)
                     .setPositiveButton("OK", null)
                     .show()
@@ -546,9 +534,6 @@ class MainActivity : AppCompatActivity() {
             Manifest.permission.ACCESS_FINE_LOCATION,
             Manifest.permission.ACCESS_COARSE_LOCATION
         )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            perms.add(Manifest.permission.POST_NOTIFICATIONS)
-        }
         val missing = perms.filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }

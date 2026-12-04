@@ -1,19 +1,9 @@
 package com.autohajri.tracker
 
 import android.content.Context
-import android.hardware.Sensor
-import android.hardware.SensorEvent
-import android.hardware.SensorEventListener
-import android.hardware.SensorManager
 import android.location.Location
 import java.util.Locale
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 
-/**
- * Option B Multi-Sensor + 3-Second Acoustic Machine-Noise FFT Company Room Guard:
- * Protects workers who live inside company rooms/quarters from false Night/Day or false "PP" Double Hajri.
- */
 object CompanyRoomGuard {
 
     private const val PREFS_NAME = "auto_hajri_company_room_guard"
@@ -32,12 +22,13 @@ object CompanyRoomGuard {
 
     fun getConfig(context: Context): RoomConfig {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val mode = prefs.getString("resident_mode", MODE_RESIDENT_SMART_AI) ?: MODE_RESIDENT_SMART_AI
         return RoomConfig(
-            mode = prefs.getString("resident_mode", MODE_NORMAL_COMMUTER) ?: MODE_NORMAL_COMMUTER,
+            mode = mode,
             hasRoomPin = prefs.getBoolean("has_room_pin", false),
             roomLat = prefs.getString("room_lat", "0.0")?.toDoubleOrNull() ?: 0.0,
             roomLng = prefs.getString("room_lng", "0.0")?.toDoubleOrNull() ?: 0.0,
-            roomRadiusMeters = prefs.getFloat("room_radius_m", 28f)
+            roomRadiusMeters = prefs.getFloat("room_radius_m", 26f)
         )
     }
 
@@ -47,7 +38,7 @@ object CompanyRoomGuard {
             .apply()
     }
 
-    fun saveRoomExclusionSpot(context: Context, lat: Double, lng: Double, radiusMeters: Float = 28f) {
+    fun saveRoomExclusionSpot(context: Context, lat: Double, lng: Double, radiusMeters: Float = 26f) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putBoolean("has_room_pin", true)
             .putString("room_lat", lat.toString())
@@ -66,10 +57,10 @@ object CompanyRoomGuard {
         val cfg = getConfig(context)
         val pinSuffix = if (cfg.hasRoomPin) " + Room Pin" else ""
         return when (cfg.mode) {
-            MODE_RESIDENT_DAY_ONLY -> "🏠 Room Resident: Day Only + AI Mic$pinSuffix"
-            MODE_RESIDENT_NIGHT_ONLY -> "🏠 Room Resident: Night Only + AI Mic$pinSuffix"
-            MODE_RESIDENT_SMART_AI -> "🎙 Smart AI Mic FFT + Physics Room Guard$pinSuffix"
-            else -> if (cfg.hasRoomPin) "🏠 Room Pin + AI Mic Active" else "🚶 Normal Commuter (Auto Day+Night)"
+            MODE_RESIDENT_DAY_ONLY -> "🏠 Room Resident: Day Only$pinSuffix"
+            MODE_RESIDENT_NIGHT_ONLY -> "🏠 Room Resident: Night Only$pinSuffix"
+            MODE_RESIDENT_SMART_AI -> "🧠 Self-Learning Personal Habit AI$pinSuffix"
+            else -> "🚶 Standard GPS Commuter"
         }
     }
 
@@ -82,15 +73,15 @@ object CompanyRoomGuard {
         val roomCfg = getConfig(context)
         val dutyCfg = store.getConfig()
 
-        // 1. Explicit Resident Shift Lock
         if (roomCfg.mode == MODE_RESIDENT_DAY_ONLY && activeShift == "NIGHT") {
+            WorkEnvironmentClassifier.observeOutsideOrRestSample(context, store, location)
             return true to "Company Room Resident (Day Shift Only) — Night sleep hours ignored"
         }
         if (roomCfg.mode == MODE_RESIDENT_NIGHT_ONLY && activeShift == "DAY") {
+            WorkEnvironmentClassifier.observeOutsideOrRestSample(context, store, location)
             return true to "Company Room Resident (Night Shift Only) — Day sleep hours ignored"
         }
 
-        // 2. Room Exclusion GPS Pin check
         if (roomCfg.hasRoomPin && dutyCfg.isSet) {
             val distToRoom = store.calculateDistanceMeters(
                 location.latitude, location.longitude, roomCfg.roomLat, roomCfg.roomLng
@@ -99,71 +90,27 @@ object CompanyRoomGuard {
                 location.latitude, location.longitude, dutyCfg.lat, dutyCfg.lng
             )
             if (distToRoom <= roomCfg.roomRadiusMeters && distToRoom + 5f < distToWork) {
+                WorkEnvironmentClassifier.observeOutsideOrRestSample(context, store, location)
                 return true to String.format(
                     Locale.US,
-                    "Inside Company Room Rest Zone (%dm from room) — attendance paused",
+                    "In Company Room (%dm) — Food/Rest break paused until return to work floor",
                     distToRoom.toInt()
                 )
             }
         }
 
-        // 3. Option B Multi-Sensor Physics + 3-Second Acoustic Machine-Noise FFT Evaluation
-        if (roomCfg.mode != MODE_NORMAL_COMMUTER || roomCfg.hasRoomPin) {
-            val stepsDelta = recordAndGetDwellStepDelta(context, activeShift)
-            val audit = WorkEnvironmentClassifier.analyzeEnvironment(context, stepsDelta)
+        val isResident = roomCfg.mode == MODE_RESIDENT_SMART_AI ||
+            roomCfg.hasRoomPin ||
+            WorkEnvironmentClassifier.isAutoDetectedCompanyResident(context)
+
+        if (isResident) {
+            val audit = WorkEnvironmentClassifier.analyzeEnvironment(context, store, location)
             if (!audit.isWorkFloorConfirmed) {
-                return true to "Quiet Room / Rest Detected: ${audit.summary}"
+                return true to "Personal Room/Rest State Detected: ${audit.summary}"
             }
         }
 
+        WorkEnvironmentClassifier.observeVerifiedWorkSample(context, store, location)
         return false to ""
-    }
-
-    fun recordAndGetDwellStepDelta(context: Context, activeShift: String): Int {
-        return try {
-            val sm = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager ?: return -1
-            val stepSensor = sm.getDefaultSensor(Sensor.TYPE_STEP_COUNTER) ?: return -1
-            val latch = CountDownLatch(1)
-            var currentSteps = -1f
-
-            val listener = object : SensorEventListener {
-                override fun onSensorChanged(event: SensorEvent?) {
-                    if (event != null && event.values.isNotEmpty()) {
-                        currentSteps = event.values[0]
-                        latch.countDown()
-                    }
-                }
-                override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
-            }
-
-            sm.registerListener(listener, stepSensor, SensorManager.SENSOR_DELAY_NORMAL)
-            latch.await(800, TimeUnit.MILLISECONDS)
-            sm.unregisterListener(listener)
-
-            if (currentSteps < 0f) return -1
-
-            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val now = System.currentTimeMillis()
-            val baseTime = prefs.getLong("step_base_time_$activeShift", 0L)
-            val baseSteps = prefs.getFloat("step_base_val_$activeShift", -1f)
-
-            if (baseTime == 0L || baseSteps < 0f || currentSteps < baseSteps || (now - baseTime) > 3 * 3600_000L) {
-                prefs.edit()
-                    .putLong("step_base_time_$activeShift", now)
-                    .putFloat("step_base_val_$activeShift", currentSteps)
-                    .apply()
-                return -1
-            }
-
-            val elapsedMinutes = (now - baseTime) / 60_000L
-            val delta = (currentSteps - baseSteps).toInt()
-            if (elapsedMinutes >= 12L && delta < 8) {
-                0
-            } else {
-                maxOf(1, delta)
-            }
-        } catch (_: Exception) {
-            -1
-        }
     }
 }

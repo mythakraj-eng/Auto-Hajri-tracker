@@ -66,6 +66,7 @@ class AttendanceStore(context: Context) {
             .putLong("duty_set_epoch", System.currentTimeMillis())
             .commit().also { check(it) { "Unable to save work location" } }
         WifiAnchorHelper.learnCurrentWifiAnchor(appContext, clearExisting = true)
+        WorkEnvironmentClassifier.captureDayOneWorkAnchor(appContext, this)
         PermanentHajriVault.backupAsync(appContext)
     }
 
@@ -217,10 +218,18 @@ class AttendanceStore(context: Context) {
         return synchronized(RECORD_LOCK) {
             val cfg = getConfig()
             if (!cfg.isSet) return@synchronized false to "Not configured"
+            WorkEnvironmentClassifier.observeOutsideOrRestSample(appContext, this)
             val (shift, dutyDate) = resolveShiftAndDutyDate(
                 Calendar.getInstance().apply { timeInMillis = nowMs }
             )
             val current = getRecord(dutyDate) ?: return@synchronized false to "No record"
+            // Protect Double-Duty (PP) workers who go home/room to prepare food & freshen up between shifts!
+            if (current.status == "DOUBLE" || (current.dayMarked && current.nightMarked)) {
+                return@synchronized false to "Double duty food/freshen-up break protected"
+            }
+            if (shift == "NIGHT" && current.dayMarked) {
+                return@synchronized false to "Double duty transition (Day -> Night food/freshen-up break) protected"
+            }
             val shiftMarked = if (shift == "DAY") current.dayMarked else current.nightMarked
             if (!shiftMarked) return@synchronized false to "Shift not marked"
 

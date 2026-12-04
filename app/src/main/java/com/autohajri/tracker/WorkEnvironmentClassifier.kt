@@ -1,68 +1,241 @@
 package com.autohajri.tracker
 
-import android.Manifest
-import android.annotation.SuppressLint
 import android.content.Context
-import android.content.pm.PackageManager
+import android.content.Intent
+import android.content.IntentFilter
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
-import android.media.AudioFormat
-import android.media.AudioRecord
-import android.media.MediaRecorder
-import androidx.core.content.ContextCompat
+import android.location.Location
+import android.os.BatteryManager
+import android.os.PowerManager
+import org.json.JSONArray
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.acos
-import kotlin.math.cos
-import kotlin.math.log10
+import kotlin.math.exp
 import kotlin.math.sqrt
 
 data class EnvironmentAuditResult(
     val score: Int,
     val isWorkFloorConfirmed: Boolean,
     val darkRoomVeto: Boolean,
-    val micAvailable: Boolean,
-    val ambientDb: Double,
-    val motorHarmonicRatio: Double,
-    val isSteadyMachineDrone: Boolean,
+    val workClusterSimilarity: Double,
+    val restClusterSimilarity: Double,
+    val relocationSpikeDetected: Boolean,
     val tiltDegrees: Double,
     val vibrationRms: Double,
     val lightLux: Float,
     val isInPocketProximity: Boolean,
     val magneticMicroTesla: Double,
-    val stepDelta: Int,
+    val magneticJitter: Double,
+    val batteryTempC: Double,
+    val isCharging: Boolean,
+    val isScreenInteractive: Boolean,
+    val topDiscriminantSensors: String,
     val summary: String
 )
 
-/**
- * Option B Smart Multi-Sensor + Acoustic FFT Classifier:
- * Distinguishes an active Factory/Machine Working Area from a Quiet Company Sleeping Room.
- *
- * Combines 5 physical signals in RAM (never saves audio or sensor files):
- *  1. Hard Veto: Dark Room Bed/Table Detector (Light <= 4 lux + Proximity FAR + 0 Steps -> Score 0)
- *  2. 3-Second Acoustic Machine-Noise FFT (16kHz PCM -> dB SPL + Goertzel 80-600Hz Motor Harmonics + Drone Stability -> up to 35 pts)
- *  3. Pocket Tilt & Mechanical Floor Micro-Vibration (Accelerometer 25-sample burst -> up to 30 pts)
- *  4. Physical Step Cadence (Hardware Step Counter -> up to 20 pts)
- *  5. Industrial Motor Electromagnetic Field (Magnetometer µT -> up to 15 pts)
- */
 object WorkEnvironmentClassifier {
 
-    private const val PREFS_NAME = "auto_hajri_env_classifier"
-    const val PASS_THRESHOLD = 55
+    private const val PREFS_NAME = "auto_hajri_personal_habit_ai_v91"
+    private const val NUM_FEATURES = 10
+    const val PASS_THRESHOLD = 52
 
-    fun analyzeEnvironment(context: Context, stepDelta: Int): EnvironmentAuditResult {
+    private val FEATURE_NAMES = arrayOf(
+        "Micro-GPS", "Motor-EM(µT)", "EM-Jitter", "Tilt(°)", "Floor-Vib",
+        "Light(lx)", "Pocket-Prox", "Screen-Use", "Charger", "Temp(°C)"
+    )
+
+    data class RawSensorVector(
+        val features: DoubleArray,
+        val distFromWorkMeters: Double,
+        val magMean: Double,
+        val magJitter: Double,
+        val tiltDegrees: Double,
+        val vibrationRms: Double,
+        val lightLux: Float,
+        val proximityNear: Boolean,
+        val screenInteractive: Boolean,
+        val isCharging: Boolean,
+        val batteryTempC: Double
+    )
+
+    fun captureDayOneWorkAnchor(context: Context, store: AttendanceStore, location: Location? = null) {
         val appCtx = context.applicationContext
-        val sm = appCtx.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+        val raw = sampleAllZeroPermSensors(appCtx, store, location)
+        val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val workMean = raw.features
+        val defaultVars = doubleArrayOf(400.0, 64.0, 2.5, 400.0, 0.04, 2.0, 0.25, 0.25, 0.25, 9.0)
+        prefs.edit()
+            .putString("work_mean_json", toJsonArray(workMean))
+            .putString("work_var_json", toJsonArray(defaultVars))
+            .putInt("work_samples_count", maxOf(1, prefs.getInt("work_samples_count", 0)))
+            .putString("last_vector_json", toJsonArray(workMean))
+            .putLong("last_relocation_work_ms", System.currentTimeMillis())
+            .apply()
+    }
 
-        // 1. Sample Light, Proximity, Accelerometer (20 samples), and Magnetometer (10 samples) over ~1.1s
-        var lightLux = -1f
+    fun observeOutsideOrRestSample(context: Context, store: AttendanceStore, location: Location? = null) {
+        val appCtx = context.applicationContext
+        val raw = sampleAllZeroPermSensors(appCtx, store, location)
+        updateClusterEma(appCtx, isWorkCluster = false, vector = raw.features)
+    }
+
+    fun observeVerifiedWorkSample(context: Context, store: AttendanceStore, location: Location? = null) {
+        val appCtx = context.applicationContext
+        val raw = sampleAllZeroPermSensors(appCtx, store, location)
+        updateClusterEma(appCtx, isWorkCluster = true, vector = raw.features)
+    }
+
+    fun analyzeEnvironment(
+        context: Context,
+        store: AttendanceStore? = null,
+        location: Location? = null
+    ): EnvironmentAuditResult {
+        val appCtx = context.applicationContext
+        val attStore = store ?: AttendanceStore(appCtx)
+        val raw = sampleAllZeroPermSensors(appCtx, attStore, location)
+        val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+        recordZoneResidencyObservation(prefs, raw.distFromWorkMeters <= attStore.getConfig().radiusMeters * 1.5)
+        val relocationSpike = detectAndRecordRelocationSpike(prefs, raw)
+
+        val workCount = prefs.getInt("work_samples_count", 0)
+        val restCount = prefs.getInt("rest_samples_count", 0)
+
+        val workMean = fromJsonArray(prefs.getString("work_mean_json", null), NUM_FEATURES)
+            ?: raw.features.clone()
+        val workVar = fromJsonArray(prefs.getString("work_var_json", null), NUM_FEATURES)
+            ?: doubleArrayOf(400.0, 64.0, 2.5, 400.0, 0.04, 2.0, 0.25, 0.25, 0.25, 9.0)
+
+        val defaultRestMean = doubleArrayOf(
+            maxOf(45.0, raw.distFromWorkMeters + 25.0),
+            44.0, 0.15, 6.0, 0.005, 1.1, 0.0, 0.0, 0.5, 27.0
+        )
+        val restMean = fromJsonArray(prefs.getString("rest_mean_json", null), NUM_FEATURES)
+            ?: defaultRestMean
+        val restVar = fromJsonArray(prefs.getString("rest_var_json", null), NUM_FEATURES)
+            ?: doubleArrayOf(600.0, 49.0, 1.5, 225.0, 0.02, 2.0, 0.25, 0.25, 0.25, 9.0)
+
+        val weights = DoubleArray(NUM_FEATURES)
+        var weightSum = 0.0
+        for (k in 0 until NUM_FEATURES) {
+            val diff = workMean[k] - restMean[k]
+            val denom = (workVar[k] + restVar[k]).coerceAtLeast(1e-4)
+            val fisher = (diff * diff) / denom
+            val coldStartPrior = when (k) {
+                0 -> 1.4
+                1 -> 1.1
+                2 -> 1.3
+                4 -> 1.4
+                else -> 0.5
+            }
+            weights[k] = if (workCount >= 3 && restCount >= 3) {
+                (0.3 * coldStartPrior + 0.7 * fisher).coerceIn(0.05, 12.0)
+            } else {
+                coldStartPrior
+            }
+            weightSum += weights[k]
+        }
+        for (k in 0 until NUM_FEATURES) {
+            weights[k] = weights[k] / weightSum.coerceAtLeast(1e-6)
+        }
+
+        var distToWorkSq = 0.0
+        var distToRestSq = 0.0
+        for (k in 0 until NUM_FEATURES) {
+            val xk = raw.features[k]
+            val dw = xk - workMean[k]
+            val dr = xk - restMean[k]
+            distToWorkSq += weights[k] * ((dw * dw) / workVar[k].coerceAtLeast(1e-4))
+            distToRestSq += weights[k] * ((dr * dr) / restVar[k].coerceAtLeast(1e-4))
+        }
+
+        val workSim = exp(-0.35 * distToWorkSq).coerceIn(0.01, 0.99)
+        val restSim = exp(-0.35 * distToRestSq).coerceIn(0.01, 0.99)
+
+        var contrastiveScore = ((workSim / (workSim + restSim).coerceAtLeast(1e-6)) * 100.0).toInt()
+
+        if (raw.vibrationRms >= 0.09 || raw.magJitter >= 1.5 || raw.magMean >= 55.0 || raw.magMean <= 34.0) {
+            contrastiveScore = maxOf(contrastiveScore, 68)
+        }
+
+        val sinceWorkRelocationMin = (System.currentTimeMillis() - prefs.getLong("last_relocation_work_ms", 0L)) / 60_000L
+        if (relocationSpike && raw.distFromWorkMeters <= 80.0) {
+            contrastiveScore = maxOf(contrastiveScore, 74)
+        } else if (sinceWorkRelocationMin in 0..180 && raw.distFromWorkMeters <= 60.0) {
+            contrastiveScore = maxOf(contrastiveScore, 62)
+        }
+
+        val lastScreenOnMs = prefs.getLong("last_screen_interactive_ms", System.currentTimeMillis())
+        val screenOffHours = (System.currentTimeMillis() - lastScreenOnMs) / 3600_000.0
+        val isDeepBedroomSleep = (raw.lightLux in 0f..3.5f) &&
+            (!raw.proximityNear) &&
+            (raw.tiltDegrees < 14.0) &&
+            (raw.vibrationRms < 0.03) &&
+            (raw.magJitter < 0.8) &&
+            (!raw.screenInteractive) &&
+            (screenOffHours >= 3.5)
+
+        if (isDeepBedroomSleep) {
+            contrastiveScore = 15
+            updateClusterEma(appCtx, isWorkCluster = false, vector = raw.features)
+        }
+
+        val finalScore = contrastiveScore.coerceIn(0, 100)
+        val confirmed = finalScore >= PASS_THRESHOLD && !isDeepBedroomSleep
+
+        val topIndices = (0 until NUM_FEATURES).sortedByDescending { weights[it] }.take(3)
+        val topSensorsStr = topIndices.joinToString("+") { idx ->
+            String.format(Locale.US, "%s(%.0f%%)", FEATURE_NAMES[idx], weights[idx] * 100.0)
+        }
+
+        val summary = String.format(
+            Locale.US,
+            "%s (%d/100) · WorkSim %.0f%% vs RoomSim %.0f%% · Top AI Weights: %s",
+            if (confirmed) "WORK CLUSTER" else "ROOM/REST CLUSTER",
+            finalScore,
+            workSim * 100.0,
+            restSim * 100.0,
+            topSensorsStr
+        )
+
+        val res = EnvironmentAuditResult(
+            score = finalScore,
+            isWorkFloorConfirmed = confirmed,
+            darkRoomVeto = isDeepBedroomSleep,
+            workClusterSimilarity = workSim,
+            restClusterSimilarity = restSim,
+            relocationSpikeDetected = relocationSpike,
+            tiltDegrees = raw.tiltDegrees,
+            vibrationRms = raw.vibrationRms,
+            lightLux = raw.lightLux,
+            isInPocketProximity = raw.proximityNear,
+            magneticMicroTesla = raw.magMean,
+            magneticJitter = raw.magJitter,
+            batteryTempC = raw.batteryTempC,
+            isCharging = raw.isCharging,
+            isScreenInteractive = raw.screenInteractive,
+            topDiscriminantSensors = topSensorsStr,
+            summary = summary
+        )
+        saveLastAudit(appCtx, res)
+        return res
+    }
+
+    private fun sampleAllZeroPermSensors(
+        context: Context,
+        store: AttendanceStore,
+        location: Location?
+    ): RawSensorVector {
+        val sm = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+        var lightLux = 50f
         var proximityNear = false
-        var hasProximity = false
         val accelMagnitudes = mutableListOf<Double>()
         var lastAx = 0.0
         var lastAy = 0.0
@@ -76,42 +249,29 @@ object WorkEnvironmentClassifier {
             val magSensor = sm.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD)
 
             val latch = CountDownLatch(1)
-            val maxPropRange = proxSensor?.maximumRange ?: 5f
+            val maxProx = proxSensor?.maximumRange ?: 5f
 
             val listener = object : SensorEventListener {
                 override fun onSensorChanged(event: SensorEvent?) {
                     if (event == null) return
                     when (event.sensor.type) {
-                        Sensor.TYPE_LIGHT -> {
-                            if (event.values.isNotEmpty()) lightLux = event.values[0]
+                        Sensor.TYPE_LIGHT -> if (event.values.isNotEmpty()) lightLux = event.values[0]
+                        Sensor.TYPE_PROXIMITY -> if (event.values.isNotEmpty()) {
+                            proximityNear = event.values[0] < maxProx && event.values[0] < 3.0f
                         }
-                        Sensor.TYPE_PROXIMITY -> {
-                            if (event.values.isNotEmpty()) {
-                                hasProximity = true
-                                proximityNear = event.values[0] < maxPropRange && event.values[0] < 3.0f
-                            }
+                        Sensor.TYPE_ACCELEROMETER -> if (event.values.size >= 3) {
+                            val x = event.values[0].toDouble()
+                            val y = event.values[1].toDouble()
+                            val z = event.values[2].toDouble()
+                            lastAx = x; lastAy = y; lastAz = z
+                            accelMagnitudes.add(sqrt(x * x + y * y + z * z))
+                            if (accelMagnitudes.size >= 18) latch.countDown()
                         }
-                        Sensor.TYPE_ACCELEROMETER -> {
-                            if (event.values.size >= 3) {
-                                val x = event.values[0].toDouble()
-                                val y = event.values[1].toDouble()
-                                val z = event.values[2].toDouble()
-                                lastAx = x
-                                lastAy = y
-                                lastAz = z
-                                accelMagnitudes.add(sqrt(x * x + y * y + z * z))
-                                if (accelMagnitudes.size >= 22) {
-                                    latch.countDown()
-                                }
-                            }
-                        }
-                        Sensor.TYPE_MAGNETIC_FIELD -> {
-                            if (event.values.size >= 3) {
-                                val bx = event.values[0].toDouble()
-                                val by = event.values[1].toDouble()
-                                val bz = event.values[2].toDouble()
-                                magMagnitudes.add(sqrt(bx * bx + by * by + bz * bz))
-                            }
+                        Sensor.TYPE_MAGNETIC_FIELD -> if (event.values.size >= 3) {
+                            val bx = event.values[0].toDouble()
+                            val by = event.values[1].toDouble()
+                            val bz = event.values[2].toDouble()
+                            magMagnitudes.add(sqrt(bx * bx + by * by + bz * bz))
                         }
                     }
                 }
@@ -123,279 +283,160 @@ object WorkEnvironmentClassifier {
             accelSensor?.let { sm.registerListener(listener, it, SensorManager.SENSOR_DELAY_GAME) }
             magSensor?.let { sm.registerListener(listener, it, SensorManager.SENSOR_DELAY_GAME) }
 
-            runCatching { latch.await(1100, TimeUnit.MILLISECONDS) }
+            runCatching { latch.await(850, TimeUnit.MILLISECONDS) }
             sm.unregisterListener(listener)
         }
 
-        // Compute Tilt Angle (0 deg = lying flat on table/bed, 60-90 deg = upright in pocket/hand)
         val gNorm = sqrt(lastAx * lastAx + lastAy * lastAy + lastAz * lastAz).coerceAtLeast(0.001)
-        val cosTheta = (abs(lastAz) / gNorm).coerceIn(0.0, 1.0)
-        val tiltDegrees = acos(cosTheta) * (180.0 / PI)
+        val tiltDegrees = acos((abs(lastAz) / gNorm).coerceIn(0.0, 1.0)) * (180.0 / PI)
 
-        // Compute Mechanical Vibration & Motion RMS from Accelerometer
         val vibrationRms = if (accelMagnitudes.size >= 3) {
             val mean = accelMagnitudes.average()
             sqrt(accelMagnitudes.map { (it - mean) * (it - mean) }.average())
         } else 0.0
 
-        // Compute Magnetic Field Strength & Jitter (µT)
         val magMean = if (magMagnitudes.isNotEmpty()) magMagnitudes.average() else 45.0
-        val magStd = if (magMagnitudes.size >= 2) {
+        val magJitter = if (magMagnitudes.size >= 2) {
             sqrt(magMagnitudes.map { (it - magMean) * (it - magMean) }.average())
         } else 0.0
 
-        // HARD VETO: Dark Bedroom Table/Bed Detector
-        // Pitch dark (0..4 lux) + Phone NOT in pocket (Proximity FAR) + Flat tilt (< 15 deg) + No steps / no vibration
-        val isDarkOutOnTable = (lightLux in 0f..4.0f) &&
-            (!hasProximity || !proximityNear) &&
-            (tiltDegrees < 16.0) &&
-            (vibrationRms < 0.08) &&
-            (stepDelta == 0)
-
-        if (isDarkOutOnTable) {
-            val vetoRes = EnvironmentAuditResult(
-                score = 0,
-                isWorkFloorConfirmed = false,
-                darkRoomVeto = true,
-                micAvailable = false,
-                ambientDb = 0.0,
-                motorHarmonicRatio = 0.0,
-                isSteadyMachineDrone = false,
-                tiltDegrees = tiltDegrees,
-                vibrationRms = vibrationRms,
-                lightLux = lightLux,
-                isInPocketProximity = proximityNear,
-                magneticMicroTesla = magMean,
-                stepDelta = stepDelta,
-                summary = "Dark Room Sleep Veto (0/100): Dark (${lightLux.toInt()} lx) + Flat on Table/Bed (${tiltDegrees.toInt()}°)"
-            )
-            saveLastAudit(appCtx, vetoRes)
-            return vetoRes
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val screenInteractive = runCatching { pm?.isInteractive == true }.getOrDefault(true)
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (screenInteractive) {
+            prefs.edit().putLong("last_screen_interactive_ms", System.currentTimeMillis()).apply()
         }
 
-        // 2. Score Accelerometer Posture & Vibration (0..30 pts)
-        var accelPoints = 0
-        // Upright pocket tilt or in-pocket proximity
-        if (tiltDegrees >= 35.0 || proximityNear) {
-            accelPoints += 15
-        } else if (tiltDegrees >= 18.0) {
-            accelPoints += 8
-        }
-        // Mechanical floor / body micro-vibration
-        when {
-            vibrationRms >= 0.35 -> accelPoints += 15
-            vibrationRms >= 0.12 -> accelPoints += 11
-            vibrationRms >= 0.04 -> accelPoints += 6
-        }
+        val battIntent = runCatching {
+            context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        }.getOrNull()
+        val plugged = battIntent?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
+        val isCharging = plugged != 0
+        val tempTenths = battIntent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 300) ?: 300
+        val batteryTempC = tempTenths / 10.0
 
-        // 3. Score Step Counter Activity (0..20 pts)
-        val stepPoints = when {
-            stepDelta >= 12 -> 20
-            stepDelta in 4..11 -> 12
-            stepDelta < 0 -> 10 // Sensor not present or initializing: neutral credit
-            else -> 0           // 0..3 steps over 12+ mins
-        }
-
-        // 4. Score Industrial Motor Electromagnetic Field (0..15 pts)
-        // Standard quiet brick room is ~42-48 µT static. Heavy steel/3-phase motors shift B > 56 µT or < 33 µT or jitter > 1.8 µT
-        val magPoints = when {
-            magStd >= 2.2 || magMean >= 58.0 || magMean <= 32.0 -> 15
-            magStd >= 1.0 || magMean >= 52.0 || magMean <= 36.0 -> 9
-            else -> 4
-        }
-
-        val physicsScore65 = (accelPoints + stepPoints + magPoints).coerceIn(0, 65)
-
-        // 5. Sample 2.4-Second Acoustic Machine-Noise FFT in RAM (0..35 pts)
-        val micSample = sampleMachineAcousticsInRam(appCtx)
-        val finalScore = if (micSample.available) {
-            (physicsScore65 + micSample.points35).coerceIn(0, 100)
+        val cfg = store.getConfig()
+        val distFromWork = if (location != null && cfg.isSet) {
+            store.calculateDistanceMeters(location.latitude, location.longitude, cfg.lat, cfg.lng).toDouble()
         } else {
-            // Normalize 65-point physics score to 100 if mic is unavailable in background
-            ((physicsScore65 * 100.0) / 65.0).toInt().coerceIn(0, 100)
+            val (lastDist, _, _) = store.getLastRadarSummary()
+            if (lastDist >= 0f) lastDist.toDouble() else 0.0
         }
 
-        val confirmed = finalScore >= PASS_THRESHOLD
-        val micLabel = if (micSample.available) {
-            String.format(
-                Locale.US,
-                "Mic %.0fdB (%s, %.0f%% motor band)",
-                micSample.dbSpl,
-                if (micSample.isSteadyDrone) "Machine Drone" else "Room/Variable",
-                micSample.motorBandRatio * 100.0
-            )
-        } else {
-            "Physics-Only Mode"
-        }
-
-        val summary = String.format(
-            Locale.US,
-            "%s (%d/100) · %s · Tilt %.0f° · Vib %.2f · EM %.0fµT",
-            if (confirmed) "FACTORY FLOOR" else "QUIET ROOM",
-            finalScore,
-            micLabel,
+        val logLux = kotlin.math.ln(1.0 + lightLux.coerceAtLeast(0f).toDouble())
+        val features = doubleArrayOf(
+            distFromWork,
+            magMean,
+            magJitter,
             tiltDegrees,
             vibrationRms,
-            magMean
+            logLux,
+            if (proximityNear) 1.0 else 0.0,
+            if (screenInteractive) 1.0 else 0.0,
+            if (isCharging) 1.0 else 0.0,
+            batteryTempC
         )
 
-        val res = EnvironmentAuditResult(
-            score = finalScore,
-            isWorkFloorConfirmed = confirmed,
-            darkRoomVeto = false,
-            micAvailable = micSample.available,
-            ambientDb = micSample.dbSpl,
-            motorHarmonicRatio = micSample.motorBandRatio,
-            isSteadyMachineDrone = micSample.isSteadyDrone,
+        return RawSensorVector(
+            features = features,
+            distFromWorkMeters = distFromWork,
+            magMean = magMean,
+            magJitter = magJitter,
             tiltDegrees = tiltDegrees,
             vibrationRms = vibrationRms,
             lightLux = lightLux,
-            isInPocketProximity = proximityNear,
-            magneticMicroTesla = magMean,
-            stepDelta = stepDelta,
-            summary = summary
+            proximityNear = proximityNear,
+            screenInteractive = screenInteractive,
+            isCharging = isCharging,
+            batteryTempC = batteryTempC
         )
-        saveLastAudit(appCtx, res)
-        return res
     }
 
-    private data class MicAnalysis(
-        val available: Boolean,
-        val dbSpl: Double,
-        val motorBandRatio: Double,
-        val isSteadyDrone: Boolean,
-        val points35: Int
-    )
+    private fun detectAndRecordRelocationSpike(
+        prefs: android.content.SharedPreferences,
+        raw: RawSensorVector
+    ): Boolean {
+        val prevVec = fromJsonArray(prefs.getString("last_vector_json", null), NUM_FEATURES)
+        prefs.edit().putString("last_vector_json", toJsonArray(raw.features)).apply()
+        if (prevVec == null) return false
 
-    /**
-     * Captures ~2.2 seconds of 16kHz PCM audio strictly in volatile RAM (zero files written)
-     * and runs a Goertzel spectral filter bank across 80-600 Hz industrial machine harmonics.
-     */
-    @SuppressLint("MissingPermission")
-    private fun sampleMachineAcousticsInRam(context: Context): MicAnalysis {
-        val hasAudioPerm = ContextCompat.checkSelfPermission(
-            context, Manifest.permission.RECORD_AUDIO
-        ) == PackageManager.PERMISSION_GRANTED
-        if (!hasAudioPerm) {
-            return MicAnalysis(false, 0.0, 0.0, false, 0)
+        val gpsJump = abs(raw.features[0] - prevVec[0]) >= 12.0
+        val magJump = abs(raw.features[1] - prevVec[1]) >= 5.0
+        val tiltOrMotion = raw.vibrationRms >= 0.15 || abs(raw.features[3] - prevVec[3]) >= 20.0
+
+        val spike = (gpsJump && magJump) || (gpsJump && tiltOrMotion) || (magJump && raw.vibrationRms >= 0.22)
+        if (spike && raw.distFromWorkMeters <= 90.0) {
+            prefs.edit().putLong("last_relocation_work_ms", System.currentTimeMillis()).apply()
+        }
+        return spike
+    }
+
+    private fun recordZoneResidencyObservation(
+        prefs: android.content.SharedPreferences,
+        insideCompound: Boolean
+    ) {
+        val oldRate = prefs.getFloat("compound_residency_ema", 0.5f)
+        val sample = if (insideCompound) 1.0f else 0.0f
+        val newRate = (0.92f * oldRate + 0.08f * sample).coerceIn(0f, 1f)
+        prefs.edit().putFloat("compound_residency_ema", newRate).apply()
+    }
+
+    fun isAutoDetectedCompanyResident(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getFloat("compound_residency_ema", 0.5f) >= 0.78f
+    }
+
+    private fun updateClusterEma(context: Context, isWorkCluster: Boolean, vector: DoubleArray) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val meanKey = if (isWorkCluster) "work_mean_json" else "rest_mean_json"
+        val varKey = if (isWorkCluster) "work_var_json" else "rest_var_json"
+        val countKey = if (isWorkCluster) "work_samples_count" else "rest_samples_count"
+
+        val count = prefs.getInt(countKey, 0)
+        val curMean = fromJsonArray(prefs.getString(meanKey, null), NUM_FEATURES)
+        val curVar = fromJsonArray(prefs.getString(varKey, null), NUM_FEATURES)
+
+        if (curMean == null || curVar == null || count == 0) {
+            val initVar = doubleArrayOf(400.0, 64.0, 2.5, 400.0, 0.04, 2.0, 0.25, 0.25, 0.25, 9.0)
+            prefs.edit()
+                .putString(meanKey, toJsonArray(vector))
+                .putString(varKey, toJsonArray(initVar))
+                .putInt(countKey, 1)
+                .apply()
+            return
         }
 
-        val sampleRate = 16000
-        val minBuf = AudioRecord.getMinBufferSize(
-            sampleRate,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        )
-        if (minBuf <= 0) return MicAnalysis(false, 0.0, 0.0, false, 0)
+        val alpha = if (count < 10) 0.22 else 0.10
+        val newMean = DoubleArray(NUM_FEATURES)
+        val newVar = DoubleArray(NUM_FEATURES)
+        for (k in 0 until NUM_FEATURES) {
+            val delta = vector[k] - curMean[k]
+            newMean[k] = curMean[k] + alpha * delta
+            newVar[k] = ((1.0 - alpha) * (curVar[k] + alpha * delta * delta)).coerceAtLeast(1e-4)
+        }
 
-        var recorder: AudioRecord? = null
+        prefs.edit()
+            .putString(meanKey, toJsonArray(newMean))
+            .putString(varKey, toJsonArray(newVar))
+            .putInt(countKey, count + 1)
+            .apply()
+    }
+
+    private fun toJsonArray(arr: DoubleArray): String {
+        val ja = JSONArray()
+        for (v in arr) ja.put(if (v.isFinite()) v else 0.0)
+        return ja.toString()
+    }
+
+    private fun fromJsonArray(raw: String?, expectedSize: Int): DoubleArray? {
+        if (raw.isNullOrBlank()) return null
         return try {
-            val frameSize = 1024 // 64ms per frame @ 16kHz
-            val totalFrames = 32 // ~2.05 seconds total burst
-            recorder = AudioRecord(
-                MediaRecorder.AudioSource.MIC,
-                sampleRate,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                maxOf(minBuf * 2, frameSize * 4)
-            )
-            if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-                return MicAnalysis(false, 0.0, 0.0, false, 0)
-            }
-
-            recorder.startRecording()
-            if (recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-                return MicAnalysis(false, 0.0, 0.0, false, 0)
-            }
-
-            val buf = ShortArray(frameSize)
-            val frameRmsList = mutableListOf<Double>()
-            var motorHarmonicEnergySum = 0.0
-            var totalSpectralEnergySum = 0.0
-
-            // Industrial motor & machinery fundamental + harmonic frequencies (Hz)
-            val motorFreqs = doubleArrayOf(100.0, 150.0, 200.0, 250.0, 300.0, 400.0, 500.0)
-            // High voice/speech sibilance reference frequencies (Hz)
-            val highFreqs = doubleArrayOf(1200.0, 2000.0, 3200.0)
-
-            for (f in 0 until totalFrames) {
-                val read = recorder.read(buf, 0, frameSize)
-                if (read <= 256) continue
-
-                var sqSum = 0.0
-                for (i in 0 until read) {
-                    val norm = buf[i] / 32768.0
-                    sqSum += norm * norm
-                }
-                val rms = sqrt(sqSum / read)
-                // Ignore first warm-up frame
-                if (f >= 2 && rms > 0.00001) {
-                    frameRmsList.add(rms)
-                    var motorE = 0.0
-                    for (freq in motorFreqs) {
-                        motorE += goertzelPower(buf, read, freq, sampleRate)
-                    }
-                    var highE = 0.0
-                    for (freq in highFreqs) {
-                        highE += goertzelPower(buf, read, freq, sampleRate)
-                    }
-                    motorHarmonicEnergySum += motorE
-                    totalSpectralEnergySum += (motorE + highE + 1e-9)
-                }
-            }
-
-            if (frameRmsList.size < 4) {
-                return MicAnalysis(false, 0.0, 0.0, false, 0)
-            }
-
-            val avgRms = frameRmsList.average()
-            // Convert normalized RMS to calibrated dB SPL (30 dB floor .. 95 dB ceiling)
-            val dbSpl = (20.0 * log10(avgRms.coerceAtLeast(1e-5)) + 92.0).coerceIn(28.0, 96.0)
-
-            // Steady Machine Drone vs Choppy Room Speech/Silence:
-            // Machine floor has low frame-to-frame RMS coefficient of variation (steady continuous hum)
-            val rmsStd = sqrt(frameRmsList.map { (it - avgRms) * (it - avgRms) }.average())
-            val coeffVar = rmsStd / avgRms.coerceAtLeast(1e-6)
-            val isSteadyDrone = (coeffVar <= 0.42 && dbSpl >= 52.0)
-
-            val motorRatio = (motorHarmonicEnergySum / totalSpectralEnergySum.coerceAtLeast(1e-9)).coerceIn(0.0, 1.0)
-
-            var pts = 0
-            when {
-                dbSpl >= 62.0 && isSteadyDrone && motorRatio >= 0.45 -> pts = 35
-                dbSpl >= 60.0 && (isSteadyDrone || motorRatio >= 0.45) -> pts = 30
-                dbSpl >= 53.0 && (isSteadyDrone || motorRatio >= 0.40) -> pts = 22
-                dbSpl >= 48.0 -> pts = 12
-                else -> pts = 0 // Quiet room (< 48 dB)
-            }
-
-            MicAnalysis(true, dbSpl, motorRatio, isSteadyDrone, pts)
+            val ja = JSONArray(raw)
+            if (ja.length() < expectedSize) return null
+            DoubleArray(expectedSize) { i -> ja.optDouble(i, 0.0) }
         } catch (_: Exception) {
-            MicAnalysis(false, 0.0, 0.0, false, 0)
-        } finally {
-            runCatching {
-                recorder?.stop()
-                recorder?.release()
-            }
+            null
         }
-    }
-
-    /**
-     * Fast Goertzel single-bin DFT power evaluator for target frequency (Hz).
-     */
-    private fun goertzelPower(samples: ShortArray, length: Int, targetFreqHz: Double, sampleRate: Int): Double {
-        val k = ((length * targetFreqHz) / sampleRate).toInt()
-        val omega = (2.0 * PI * k) / length
-        val coeff = 2.0 * cos(omega)
-        var q1 = 0.0
-        var q2 = 0.0
-        for (i in 0 until length) {
-            val x = samples[i] / 32768.0
-            val q0 = coeff * q1 - q2 + x
-            q2 = q1
-            q1 = q0
-        }
-        return (q1 * q1 + q2 * q2 - q1 * q2 * coeff).coerceAtLeast(0.0)
     }
 
     private fun saveLastAudit(context: Context, res: EnvironmentAuditResult) {
@@ -409,7 +450,7 @@ object WorkEnvironmentClassifier {
 
     fun getLastAuditSummary(context: Context): String {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return prefs.getString("last_summary", "Not sampled yet — tap 'Test Machine Noise & Room AI' to inspect")
-            ?: "Not sampled yet"
+        return prefs.getString("last_summary", "Self-Learning 10-Sensor Engine Ready")
+            ?: "Self-Learning 10-Sensor Engine Ready"
     }
 }
