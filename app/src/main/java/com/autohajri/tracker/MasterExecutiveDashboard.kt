@@ -851,8 +851,7 @@ class MasterExecutiveDashboard(
             setTypeface(null, Typeface.BOLD)
         })
         aiCard.addView(TextView(activity).apply {
-            text = "${w.aiMode}
-• Today In: ${w.inTime} | Night: ${w.nightTime.ifBlank { "—" }} | Dist: ${w.distanceMeters.toInt()}m"
+            text = "${w.aiMode}\n• Today In: ${w.inTime} | Night: ${w.nightTime.ifBlank { "—" }} | Dist: ${w.distanceMeters.toInt()}m"
             setTextColor(Color.parseColor("#475569"))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
             setPadding(0, dp(4), 0, 0)

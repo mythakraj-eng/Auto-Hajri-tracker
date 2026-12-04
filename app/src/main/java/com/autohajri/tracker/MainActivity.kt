@@ -82,52 +82,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             Toast.makeText(this, "Auto Hajri ke liye phone ka GPS chalu karna zaroori hai", Toast.LENGTH_LONG).show()
         }
-        if (BuildConfig.IS_MASTER_APP) {
-            setupMasterExecutiveOverlay()
-        }
         refreshAll()
-    }
-
-    private fun setupMasterExecutiveOverlay() {
-        val backdrop = findViewById<android.widget.FrameLayout>(R.id.backdropOverlay)
-        val popupCard = backdrop.getChildAt(0)
-        val dash = MasterExecutiveDashboard(
-            activity = this,
-            store = store,
-            onSwitchToCalendarPopup = {
-                masterExecutiveModeActive = false
-                applyMasterModeLayout(backdrop, popupCard)
-            },
-            onOpenGeofenceRules = { showProtectionSettingsDialog() },
-            onLockGps = { ensurePermissionsAndRun { captureAndSaveDutySpot() } },
-            onSetLatLng = { showManualLocationDialog() },
-            onOpenRoomGuard = { showCompanyRoomResidentDialog() },
-            onRunHabitAiDiag = { runLiveEnvironmentDiagnosticTest() },
-            onCheckOtaUpdate = { checkForOtaUpdateAutomatically(manualCheck = true) }
-        )
-        masterDashboard = dash
-        val dashView = dash.buildRootView().apply {
-            tag = "MASTER_EXEC_VIEW"
-        }
-        backdrop.addView(dashView)
-        applyMasterModeLayout(backdrop, popupCard)
-    }
-
-    private fun applyMasterModeLayout(backdrop: android.widget.FrameLayout, popupCard: View?) {
-        val dashView = backdrop.findViewWithTag<View>("MASTER_EXEC_VIEW")
-        if (BuildConfig.IS_MASTER_APP && masterExecutiveModeActive && dashView != null) {
-            backdrop.setPadding(0, 0, 0, 0)
-            backdrop.setBackgroundColor(Color.parseColor("#F4F6FB"))
-            popupCard?.visibility = View.GONE
-            dashView.visibility = View.VISIBLE
-            masterDashboard?.renderCurrentTab()
-        } else {
-            val p = dp(14)
-            backdrop.setPadding(p, p, p, p)
-            backdrop.setBackgroundColor(Color.parseColor("#66090D16"))
-            dashView?.visibility = View.GONE
-            popupCard?.visibility = View.VISIBLE
-        }
     }
 
     private val backgroundPermLauncher = registerForActivityResult(
@@ -271,7 +226,52 @@ class MainActivity : AppCompatActivity() {
             renderCalendar()
         }
 
+        if (BuildConfig.IS_MASTER_APP) {
+            setupMasterExecutiveOverlay()
+        }
         refreshAll()
+    }
+
+    private fun setupMasterExecutiveOverlay() {
+        val backdrop = findViewById<android.widget.FrameLayout>(R.id.backdropOverlay)
+        val popupCard = backdrop.getChildAt(0)
+        val dash = MasterExecutiveDashboard(
+            activity = this,
+            store = store,
+            onSwitchToCalendarPopup = {
+                masterExecutiveModeActive = false
+                applyMasterModeLayout(backdrop, popupCard)
+            },
+            onOpenGeofenceRules = { showProtectionSettingsDialog() },
+            onLockGps = { ensurePermissionsAndRun { captureAndSaveDutySpot() } },
+            onSetLatLng = { showManualLocationDialog() },
+            onOpenRoomGuard = { showCompanyRoomResidentDialog() },
+            onRunHabitAiDiag = { runLiveEnvironmentDiagnosticTest() },
+            onCheckOtaUpdate = { checkForOtaUpdateAutomatically(manualCheck = true) }
+        )
+        masterDashboard = dash
+        val dashView = dash.buildRootView().apply {
+            tag = "MASTER_EXEC_VIEW"
+        }
+        backdrop.addView(dashView)
+        applyMasterModeLayout(backdrop, popupCard)
+    }
+
+    private fun applyMasterModeLayout(backdrop: android.widget.FrameLayout, popupCard: View?) {
+        val dashView = backdrop.findViewWithTag<View>("MASTER_EXEC_VIEW")
+        if (BuildConfig.IS_MASTER_APP && masterExecutiveModeActive && dashView != null) {
+            backdrop.setPadding(0, 0, 0, 0)
+            backdrop.setBackgroundColor(Color.parseColor("#F4F6FB"))
+            popupCard?.visibility = View.GONE
+            dashView.visibility = View.VISIBLE
+            masterDashboard?.renderCurrentTab()
+        } else {
+            val p = dp(14)
+            backdrop.setPadding(p, p, p, p)
+            backdrop.setBackgroundColor(Color.parseColor("#66090D16"))
+            dashView?.visibility = View.GONE
+            popupCard?.visibility = View.VISIBLE
+        }
     }
 
     override fun onResume() {
