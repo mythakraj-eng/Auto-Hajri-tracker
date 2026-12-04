@@ -52,6 +52,8 @@ class MainActivity : AppCompatActivity() {
     private var hasPromptedOtaThisSession: Boolean = false
     private var hasTriggeredWorkerAutoSetup: Boolean = false
     private var pendingOtaInfo: OtaVersionInfo? = null
+    private var masterDashboard: MasterExecutiveDashboard? = null
+    private var masterExecutiveModeActive: Boolean = true
 
     private val foregroundPermsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -80,7 +82,52 @@ class MainActivity : AppCompatActivity() {
         } else {
             Toast.makeText(this, "Auto Hajri ke liye phone ka GPS chalu karna zaroori hai", Toast.LENGTH_LONG).show()
         }
+        if (BuildConfig.IS_MASTER_APP) {
+            setupMasterExecutiveOverlay()
+        }
         refreshAll()
+    }
+
+    private fun setupMasterExecutiveOverlay() {
+        val backdrop = findViewById<android.widget.FrameLayout>(R.id.backdropOverlay)
+        val popupCard = backdrop.getChildAt(0)
+        val dash = MasterExecutiveDashboard(
+            activity = this,
+            store = store,
+            onSwitchToCalendarPopup = {
+                masterExecutiveModeActive = false
+                applyMasterModeLayout(backdrop, popupCard)
+            },
+            onOpenGeofenceRules = { showProtectionSettingsDialog() },
+            onLockGps = { ensurePermissionsAndRun { captureAndSaveDutySpot() } },
+            onSetLatLng = { showManualLocationDialog() },
+            onOpenRoomGuard = { showCompanyRoomResidentDialog() },
+            onRunHabitAiDiag = { runLiveEnvironmentDiagnosticTest() },
+            onCheckOtaUpdate = { checkForOtaUpdateAutomatically(manualCheck = true) }
+        )
+        masterDashboard = dash
+        val dashView = dash.buildRootView().apply {
+            tag = "MASTER_EXEC_VIEW"
+        }
+        backdrop.addView(dashView)
+        applyMasterModeLayout(backdrop, popupCard)
+    }
+
+    private fun applyMasterModeLayout(backdrop: android.widget.FrameLayout, popupCard: View?) {
+        val dashView = backdrop.findViewWithTag<View>("MASTER_EXEC_VIEW")
+        if (BuildConfig.IS_MASTER_APP && masterExecutiveModeActive && dashView != null) {
+            backdrop.setPadding(0, 0, 0, 0)
+            backdrop.setBackgroundColor(Color.parseColor("#F4F6FB"))
+            popupCard?.visibility = View.GONE
+            dashView.visibility = View.VISIBLE
+            masterDashboard?.renderCurrentTab()
+        } else {
+            val p = dp(14)
+            backdrop.setPadding(p, p, p, p)
+            backdrop.setBackgroundColor(Color.parseColor("#66090D16"))
+            dashView?.visibility = View.GONE
+            popupCard?.visibility = View.VISIBLE
+        }
     }
 
     private val backgroundPermLauncher = registerForActivityResult(
@@ -112,7 +159,21 @@ class MainActivity : AppCompatActivity() {
         if (restoredCount > 0) {
             Toast.makeText(this, "Purani $restoredCount Hajri & GPS auto-restore ho gayi!", Toast.LENGTH_LONG).show()
         }
-        findViewById<View>(R.id.backdropOverlay).setOnClickListener { finish() }
+        FirebaseSyncManager.get(this).restoreFromCloudIfNeeded { cloudRecs, _ ->
+            if (cloudRecs > 0) {
+                Toast.makeText(this, "Firebase Cloud se $cloudRecs purani Hajri auto-restore ho gayi!", Toast.LENGTH_LONG).show()
+                refreshAll()
+            }
+            MasterExecutiveDashboard.showSmartProfileOnboardingIfNeeded(this, store) {
+                refreshAll()
+            }
+        }
+        val backdrop = findViewById<android.widget.FrameLayout>(R.id.backdropOverlay)
+        backdrop.setOnClickListener {
+            if (!BuildConfig.IS_MASTER_APP || !masterExecutiveModeActive) {
+                finish()
+            }
+        }
         selectedDateStr = store.todayStr()
 
         // Register unique phone installation & daily active heartbeat in background
@@ -144,7 +205,9 @@ class MainActivity : AppCompatActivity() {
             if (ota != null && !isMaster) {
                 AutoUpdateManager.showUpdateDialog(this, ota)
             } else if (isMaster) {
-                toggleDeveloperDrawer()
+                masterExecutiveModeActive = true
+                val backdrop = findViewById<android.widget.FrameLayout>(R.id.backdropOverlay)
+                applyMasterModeLayout(backdrop, backdrop.getChildAt(0))
             } else {
                 showWorkerQuickSetupDialog()
             }
@@ -276,8 +339,10 @@ class MainActivity : AppCompatActivity() {
             "Not Set Yet"
         }
         val roomMode = CompanyRoomGuard.modeDisplayName(this)
+        val prof = FirebaseSyncManager.get(this).getLocalProfile()
         val items = arrayOf(
             "📍 Lock Work Floor GPS ($locStatus)",
+            "👤 Profile: ${prof.name} (${prof.companyName.ifBlank { "Set Company" }})",
             "🏠 Living in Company Room? ($roomMode)",
             "🧭 Enter Company Lat / Lng Coordinates",
             "🛡 Enable 24x7 Battery Doze Shield",
@@ -288,10 +353,11 @@ class MainActivity : AppCompatActivity() {
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> ensurePermissionsAndRun { captureAndSaveDutySpot() }
-                    1 -> showCompanyRoomResidentDialog()
-                    2 -> showManualLocationDialog()
-                    3 -> requestBatteryOptimizationWhitelistIfNeeded(forcePrompt = true)
-                    4 -> checkForOtaUpdateAutomatically(manualCheck = true)
+                    1 -> MasterExecutiveDashboard.showSmartProfileOnboardingIfNeeded(this, store, forceEdit = true) { refreshAll() }
+                    2 -> showCompanyRoomResidentDialog()
+                    3 -> showManualLocationDialog()
+                    4 -> requestBatteryOptimizationWhitelistIfNeeded(forcePrompt = true)
+                    5 -> checkForOtaUpdateAutomatically(manualCheck = true)
                 }
             }
             .setNegativeButton("Close", null)
@@ -999,6 +1065,7 @@ class MainActivity : AppCompatActivity() {
             "Dwell: ${cfg.dwellMinutes}m + Active Timer · <35m Short-Visit Reversal: ON · Rollover Alarms: 08:02/20:02 · Off: ${dayNames[cfg.weekOffDay] ?: "Sunday"}"
 
         renderCalendar()
+        masterDashboard?.renderCurrentTab()
     }
 
     /**

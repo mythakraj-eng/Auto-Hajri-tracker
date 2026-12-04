@@ -4,12 +4,22 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
+import androidx.core.content.FileProvider
 import org.json.JSONObject
+import java.io.BufferedInputStream
 import java.io.BufferedReader
+import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
@@ -79,7 +89,7 @@ object AutoUpdateManager {
                     readTimeout = 7000
                     setRequestProperty("Accept", "application/json")
                     setRequestProperty("Cache-Control", "no-cache")
-                    setRequestProperty("User-Agent", "AutoHajriPro-OTA-V9.1")
+                    setRequestProperty("User-Agent", "AutoHajriPro-OTA-V10.0")
                 }
                 if (conn.responseCode in 200..299) {
                     val body = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }
@@ -117,7 +127,7 @@ object AutoUpdateManager {
             .setMessage(
                 "Naya automatic update available hai (v${BuildConfig.VERSION_NAME} ➔ v${info.versionName}).\n\n" +
                     "• ${info.releaseNotes}\n" +
-                    "• Aapki purani hajri aur GPS setting 100% safe rahegi."
+                    "• Aapki purani hajri, Firebase backup aur GPS setting 100% safe rahegi."
             )
             .setCancelable(!info.forceUpdate)
             .setPositiveButton("Update Now") { _, _ ->
@@ -131,16 +141,135 @@ object AutoUpdateManager {
 
     fun startDownloadAndInstall(activity: Activity, info: OtaVersionInfo) {
         PermanentHajriVault.backupAsync(activity)
-        Toast.makeText(
-            activity,
-            "Downloading v${info.versionName} update via trusted browser installer…",
-            Toast.LENGTH_LONG
-        ).show()
-        runCatching {
-            val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse("${info.apkUrl}?v=${info.versionCode}")).apply {
+        FirebaseSyncManager.get(activity).syncAllLocalRecords()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (!activity.packageManager.canRequestPackageInstalls()) {
+                Toast.makeText(
+                    activity,
+                    "Allow 'Install unknown apps' once for automatic updates, then tap Update again.",
+                    Toast.LENGTH_LONG
+                ).show()
+                runCatching {
+                    val intent = Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:${activity.packageName}")
+                    )
+                    activity.startActivity(intent)
+                }
+                return
+            }
+        }
+
+        val dp = { v: Int -> (v * activity.resources.displayMetrics.density).toInt() }
+        val layout = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22), dp(18), dp(22), dp(14))
+        }
+        val tvProgress = TextView(activity).apply {
+            text = "Downloading v${info.versionName} APK… 0%"
+            textSize = 13f
+        }
+        val progressBar = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = false
+            max = 100
+            progress = 0
+            setPadding(0, dp(10), 0, 0)
+        }
+        layout.addView(tvProgress)
+        layout.addView(progressBar)
+
+        val progressDialog = AlertDialog.Builder(activity)
+            .setTitle("Updating Auto Hajri…")
+            .setView(layout)
+            .setCancelable(false)
+            .create()
+        progressDialog.show()
+
+        executor.execute {
+            var conn: HttpURLConnection? = null
+            try {
+                val outDir = activity.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: activity.filesDir
+                if (!outDir.exists()) outDir.mkdirs()
+                outDir.listFiles()?.forEach { f ->
+                    if (f.name.endsWith(".apk", ignoreCase = true)) runCatching { f.delete() }
+                }
+                val prefix = if (BuildConfig.IS_MASTER_APP) "AutoHajriMaster" else "AutoHajriWorker"
+                val apkFile = File(outDir, "${prefix}_v${info.versionCode}.apk")
+
+                conn = (URL("${info.apkUrl}?t=${System.currentTimeMillis()}").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    instanceFollowRedirects = true
+                    connectTimeout = 15000
+                    readTimeout = 30000
+                    setRequestProperty("Cache-Control", "no-cache")
+                    setRequestProperty("User-Agent", "AutoHajriPro-OTA-V10.0")
+                }
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    throw IllegalStateException("HTTP $code while downloading update")
+                }
+                val totalBytes = conn.contentLength.coerceAtLeast(1)
+                var downloadedBytes = 0
+
+                BufferedInputStream(conn.inputStream).use { input ->
+                    FileOutputStream(apkFile).use { output ->
+                        val buffer = ByteArray(8192)
+                        var read: Int
+                        while (input.read(buffer).also { read = it } != -1) {
+                            output.write(buffer, 0, read)
+                            downloadedBytes += read
+                            val pct = ((downloadedBytes * 100L) / totalBytes).toInt().coerceIn(0, 100)
+                            mainHandler.post {
+                                progressBar.progress = pct
+                                tvProgress.text = "Downloading v${info.versionName} APK… $pct%"
+                            }
+                        }
+                        output.flush()
+                    }
+                }
+
+                mainHandler.post {
+                    runCatching { progressDialog.dismiss() }
+                    launchPackageInstaller(activity, apkFile)
+                }
+            } catch (e: Exception) {
+                mainHandler.post {
+                    runCatching { progressDialog.dismiss() }
+                    Toast.makeText(
+                        activity,
+                        "Opening direct download in browser (${e.message})",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    runCatching {
+                        activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("${info.apkUrl}?v=${info.versionCode}")))
+                    }
+                }
+            } finally {
+                runCatching { conn?.disconnect() }
+            }
+        }
+    }
+
+    private fun launchPackageInstaller(activity: Activity, apkFile: File) {
+        try {
+            val apkUri: Uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                FileProvider.getUriForFile(
+                    activity,
+                    "${activity.packageName}.fileprovider",
+                    apkFile
+                )
+            } else {
+                Uri.fromFile(apkFile)
+            }
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(apkUri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            activity.startActivity(browserIntent)
+            activity.startActivity(installIntent)
+        } catch (e: Exception) {
+            Toast.makeText(activity, "Installer error: ${e.message}", Toast.LENGTH_LONG).show()
         }
     }
 }

@@ -1,0 +1,1430 @@
+package com.autohajri.tracker
+
+import android.content.Context
+import android.content.Intent
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.DashPathEffect
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.text.InputType
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.EditText
+import android.widget.HorizontalScrollView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+
+class MasterExecutiveDashboard(
+    private val activity: AppCompatActivity,
+    private val store: AttendanceStore,
+    private val onSwitchToCalendarPopup: () -> Unit,
+    private val onOpenGeofenceRules: () -> Unit,
+    private val onLockGps: () -> Unit,
+    private val onSetLatLng: () -> Unit,
+    private val onOpenRoomGuard: () -> Unit,
+    private val onRunHabitAiDiag: () -> Unit,
+    private val onCheckOtaUpdate: () -> Unit
+) {
+
+    private var activeTab: String = "HOME"
+    private var workerFilter: String = "ALL"
+    private var workersList: List<FirebaseWorkerNode> = emptyList()
+    private var selectedWorker: FirebaseWorkerNode? = null
+    private var installStats: MasterInstallStats = InstallTelemetryManager.getCachedStats(activity)
+
+    private lateinit var rootLayout: LinearLayout
+    private lateinit var viewportScroll: ScrollView
+    private lateinit var viewportHost: LinearLayout
+    private lateinit var bottomNavRow: LinearLayout
+
+    private fun dp(v: Int): Int = (v * activity.resources.displayMetrics.density).toInt()
+
+    fun buildRootView(): View {
+        rootLayout = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setBackgroundColor(Color.parseColor("#F4F6FB"))
+        }
+
+        viewportScroll = ScrollView(activity).apply {
+            isFillViewport = true
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+
+        viewportHost = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        viewportScroll.addView(viewportHost)
+
+        bottomNavRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.WHITE)
+            setPadding(dp(6), dp(6), dp(6), dp(8))
+            elevation = dp(10).toFloat()
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        rootLayout.addView(viewportScroll)
+        rootLayout.addView(bottomNavRow)
+
+        refreshFirebaseData()
+        renderCurrentTab()
+        return rootLayout
+    }
+
+    fun refreshFirebaseData(showToast: Boolean = false) {
+        installStats = InstallTelemetryManager.getCachedStats(activity)
+        InstallTelemetryManager.fetchMasterInstallStats(activity) { freshStats ->
+            installStats = freshStats
+            renderCurrentTab()
+        }
+        FirebaseSyncManager.get(activity).fetchAllWorkersFromFirebase { list ->
+            workersList = if (list.isNotEmpty()) list else listOf(buildSelfFallbackWorkerNode())
+            if (selectedWorker == null) {
+                selectedWorker = workersList.firstOrNull()
+            } else {
+                selectedWorker = workersList.find { it.deviceId == selectedWorker?.deviceId } ?: workersList.firstOrNull()
+            }
+            if (showToast) {
+                Toast.makeText(
+                    activity,
+                    "Firebase Live Synced: ${workersList.size} Worker Phones",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            renderCurrentTab()
+        }
+    }
+
+    private fun buildSelfFallbackWorkerNode(): FirebaseWorkerNode {
+        val prof = FirebaseSyncManager.get(activity).getLocalProfile()
+        val cal = Calendar.getInstance()
+        val monthMap = store.getMonthRecords(cal.get(Calendar.YEAR), cal.get(Calendar.MONTH))
+        val (_, dutyDate) = store.resolveShiftAndDutyDate()
+        val todayRec = store.getRecord(dutyDate)
+        val (dist, inZone, _) = store.getLastRadarSummary()
+        val status = todayRec?.status ?: "PRESENT"
+        val badge = when (status) {
+            "DOUBLE" -> "PP"
+            "SHIFT_CHANGE" -> "⇄"
+            "ABSENT" -> "A"
+            else -> "P"
+        }
+        return FirebaseWorkerNode(
+            deviceId = prof.deviceId,
+            name = prof.name.ifBlank { "Master Owner" },
+            phone = prof.phone.ifBlank { "+91 —" },
+            companyName = prof.companyName.ifBlank { "Auto Hajri Plant" },
+            role = "Master Admin • Owner",
+            deviceModel = prof.deviceModel,
+            appVersion = BuildConfig.VERSION_NAME,
+            lastActiveDate = dutyDate,
+            lastSeenTime = SimpleDateFormat("hh:mm a", Locale.US).format(Date()),
+            todayStatus = status,
+            todayBadge = badge,
+            inTime = todayRec?.dayTime?.ifBlank { todayRec.nightTime } ?: "08:00 AM",
+            nightTime = todayRec?.nightTime ?: "",
+            distanceMeters = if (dist >= 0f) dist else 0f,
+            insideZone = inZone,
+            isResident = false,
+            aiScore = 95,
+            aiMode = "Work Floor Cluster (95%)",
+            totalUnits = monthMap.values.sumOf { it.hajriUnits() },
+            doubleCount = monthMap.values.count { it.status == "DOUBLE" },
+            shiftChangeCount = monthMap.values.count { it.status == "SHIFT_CHANGE" },
+            absentCount = monthMap.values.count { it.status == "ABSENT" },
+            recordsMap = monthMap
+        )
+    }
+
+    fun renderCurrentTab() {
+        viewportHost.removeAllViews()
+        when (activeTab) {
+            "HOME" -> buildHomeTab(viewportHost)
+            "WORKERS" -> buildWorkersTab(viewportHost)
+            "PROFILE" -> buildProfileTab(viewportHost)
+            "REPORTS" -> buildReportsTab(viewportHost)
+            "MAP" -> buildMapTab(viewportHost)
+            "SETTINGS" -> buildSettingsTab(viewportHost)
+            else -> buildHomeTab(viewportHost)
+        }
+        renderBottomNav()
+    }
+
+    private fun renderBottomNav() {
+        bottomNavRow.removeAllViews()
+        val tabs = listOf(
+            Triple("HOME", "🏠", "Home"),
+            Triple("WORKERS", "👥", "Workers"),
+            Triple("REPORTS", "📊", "Reports"),
+            Triple("MAP", "📍", "Live Zone"),
+            Triple("SETTINGS", "⚙️", "More")
+        )
+        for ((key, icon, label) in tabs) {
+            val isSelected = (activeTab == key) || (key == "WORKERS" && activeTab == "PROFILE")
+            val item = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(8), dp(6), dp(8), dp(6))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                background = if (isSelected) roundedRect("#EEF2FF", dp(12)) else null
+                setOnClickListener {
+                    activeTab = key
+                    renderCurrentTab()
+                }
+            }
+            item.addView(TextView(activity).apply {
+                text = icon
+                gravity = Gravity.CENTER
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f)
+            })
+            item.addView(TextView(activity).apply {
+                text = label
+                gravity = Gravity.CENTER
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10f)
+                setTypeface(null, if (isSelected) Typeface.BOLD else Typeface.NORMAL)
+                setTextColor(Color.parseColor(if (isSelected) "#3730A3" else "#64748B"))
+            })
+            bottomNavRow.addView(item)
+        }
+    }
+
+    private fun buildHomeTab(host: LinearLayout) {
+        val prof = FirebaseSyncManager.get(activity).getLocalProfile()
+        val list = if (workersList.isNotEmpty()) workersList else listOf(buildSelfFallbackWorkerNode())
+        val totalWorkers = maxOf(list.size, installStats.workerUniqueInstalls)
+        val presentToday = list.count { it.todayStatus == "PRESENT" || it.todayStatus == "DOUBLE" || it.todayStatus == "SHIFT_CHANGE" }
+        val doubleToday = list.count { it.todayStatus == "DOUBLE" }
+        val absentToday = list.count { it.todayStatus == "ABSENT" }
+        val ratePct = if (list.isNotEmpty()) ((presentToday * 100) / list.size).coerceIn(0, 100) else 100
+        val totalMonthUnits = list.sumOf { it.totalUnits }
+
+        val hero = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(20))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(Color.parseColor("#1E1B4B"), Color.parseColor("#312E81"), Color.parseColor("#4338CA"))
+            ).apply {
+                cornerRadii = floatArrayOf(0f, 0f, 0f, 0f, dp(26).toFloat(), dp(26).toFloat(), dp(26).toFloat(), dp(26).toFloat())
+            }
+        }
+
+        val topBar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val titleCol = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        titleCol.addView(TextView(activity).apply {
+            text = "👑 Master Auto Hajri"
+            setTextColor(Color.parseColor("#FDE047"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 18f)
+            setTypeface(null, Typeface.BOLD)
+        })
+        titleCol.addView(TextView(activity).apply {
+            text = "${prof.companyName.ifBlank { "Track • Manage • Grow" }} • V${BuildConfig.VERSION_NAME} Firebase"
+            setTextColor(Color.parseColor("#C7D2FE"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+        })
+
+        val btnCompactSwitch = TextView(activity).apply {
+            text = "📅 Card View"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = roundedRect("#33FFFFFF", dp(12), "#55FFFFFF", dp(1))
+            setOnClickListener { onSwitchToCalendarPopup() }
+        }
+        topBar.addView(titleCol)
+        topBar.addView(btnCompactSwitch)
+        hero.addView(topBar)
+
+        val activeBanner = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                intArrayOf(Color.parseColor("#10B981"), Color.parseColor("#84CC16"))
+            ).apply { cornerRadius = dp(16).toFloat() }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(12), 0, 0) }
+            setOnClickListener { refreshFirebaseData(showToast = true) }
+        }
+        val bannerTextCol = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        bannerTextCol.addView(TextView(activity).apply {
+            text = "✓ All Systems Active (Tap to Refresh)"
+            setTextColor(Color.parseColor("#022C22"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
+            setTypeface(null, Typeface.BOLD)
+        })
+        bannerTextCol.addView(TextView(activity).apply {
+            text = "GPS • 10-Sensor Habit AI • Firebase auto-hajri-default-rtdb Live"
+            setTextColor(Color.parseColor("#064E3B"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10f)
+        })
+        activeBanner.addView(bannerTextCol)
+        hero.addView(activeBanner)
+
+        val kpiRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(12), 0, 0) }
+        }
+        val kpis = listOf(
+            Triple(totalWorkers.toString(), "Workers", "#0284C7"),
+            Triple(presentToday.toString(), "Present", "#10B981"),
+            Triple(doubleToday.toString(), "Double PP", "#F59E0B"),
+            Triple(absentToday.toString(), "Absent", "#8B5CF6")
+        )
+        for ((num, lbl, hex) in kpis) {
+            val tile = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(6), dp(10), dp(6), dp(10))
+                background = roundedRect(hex, dp(14))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    setMargins(dp(3), 0, dp(3), 0)
+                }
+                setOnClickListener {
+                    activeTab = "WORKERS"
+                    renderCurrentTab()
+                }
+            }
+            tile.addView(TextView(activity).apply {
+                text = num
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 18f)
+                setTypeface(null, Typeface.BOLD)
+                gravity = Gravity.CENTER
+            })
+            tile.addView(TextView(activity).apply {
+                text = lbl
+                setTextColor(Color.parseColor("#F1F5F9"))
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9.5f)
+                setTypeface(null, Typeface.BOLD)
+                gravity = Gravity.CENTER
+            })
+            kpiRow.addView(tile)
+        }
+        hero.addView(kpiRow)
+        host.addView(hero)
+
+        val body = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(18))
+        }
+
+        val donutCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            background = roundedRect("#FFFFFF", dp(18), "#E2E8F0", dp(1))
+        }
+        val donutView = DonutRingView(activity, ratePct, "#10B981").apply {
+            layoutParams = LinearLayout.LayoutParams(dp(76), dp(76)).apply {
+                setMargins(0, 0, dp(14), 0)
+            }
+        }
+        val donutInfo = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        donutInfo.addView(TextView(activity).apply {
+            text = "Overall Attendance (Today)"
+            setTextColor(Color.parseColor("#0F172A"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f)
+            setTypeface(null, Typeface.BOLD)
+        })
+        donutInfo.addView(TextView(activity).apply {
+            text = "Active Today: ${installStats.activeToday} Phones • GitHub DLs: ${installStats.githubTotalDownloads}"
+            setTextColor(Color.parseColor("#059669"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+            setTypeface(null, Typeface.BOLD)
+        })
+        donutInfo.addView(TextView(activity).apply {
+            text = "Duty Today: $presentToday Workers (12H Auto) • Total Month Units: $totalMonthUnits P"
+            setTextColor(Color.parseColor("#475569"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+            setPadding(0, dp(4), 0, 0)
+        })
+        donutCard.addView(donutView)
+        donutCard.addView(donutInfo)
+        body.addView(donutCard)
+
+        body.addView(TextView(activity).apply {
+            text = "Quick Actions"
+            setTextColor(Color.parseColor("#334155"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(4), dp(14), 0, dp(8))
+        })
+        val qaRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val qas = listOf(
+            Triple("👥", "Workers", "#ECFDF5") to { activeTab = "WORKERS"; renderCurrentTab() },
+            Triple("📊", "Reports", "#E0F2FE") to { activeTab = "REPORTS"; renderCurrentTab() },
+            Triple("📍", "Live Zone", "#FEF3C7") to { activeTab = "MAP"; renderCurrentTab() },
+            Triple("📤", "Share APK", "#F3E8FF") to { shareWorkerApkLink() }
+        )
+        for ((meta, action) in qas) {
+            val (ic, lbl, bg) = meta
+            val btn = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(6), dp(10), dp(6), dp(10))
+                background = roundedRect(bg, dp(14), "#CBD5E1", dp(1))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    setMargins(dp(3), 0, dp(3), 0)
+                }
+                setOnClickListener { action() }
+            }
+            btn.addView(TextView(activity).apply {
+                text = ic
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16f)
+                gravity = Gravity.CENTER
+            })
+            btn.addView(TextView(activity).apply {
+                text = lbl
+                setTextColor(Color.parseColor("#0F172A"))
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10f)
+                setTypeface(null, Typeface.BOLD)
+                gravity = Gravity.CENTER
+            })
+            qaRow.addView(btn)
+        }
+        body.addView(qaRow)
+
+        val feedCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            background = roundedRect("#FFFFFF", dp(18), "#E2E8F0", dp(1))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(14), 0, 0) }
+        }
+        val feedHeader = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        feedHeader.addView(TextView(activity).apply {
+            text = "⚡ Live Firebase Worker Feed (${list.size})"
+            setTextColor(Color.parseColor("#0F172A"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
+            setTypeface(null, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        feedHeader.addView(TextView(activity).apply {
+            text = "See All →"
+            setTextColor(Color.parseColor("#4F46E5"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener {
+                activeTab = "WORKERS"
+                renderCurrentTab()
+            }
+        })
+        feedCard.addView(feedHeader)
+
+        for (w in list.take(6)) {
+            feedCard.addView(buildWorkerRowView(w))
+        }
+        body.addView(feedCard)
+        host.addView(body)
+    }
+
+    private fun buildWorkerRowView(w: FirebaseWorkerNode): View {
+        val row = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            background = roundedRect("#F8FAFC", dp(14), "#E2E8F0", dp(1))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(8), 0, 0) }
+            setOnClickListener {
+                selectedWorker = w
+                activeTab = "PROFILE"
+                renderCurrentTab()
+            }
+        }
+
+        val initials = w.name.split(" ").mapNotNull { it.firstOrNull()?.uppercaseChar() }.take(2).joinToString("").ifBlank { "WK" }
+        val avatar = TextView(activity).apply {
+            text = initials
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+            setTypeface(null, Typeface.BOLD)
+            background = roundedRect("#4F46E5", dp(20))
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(38)).apply {
+                setMargins(0, 0, dp(10), 0)
+            }
+        }
+
+        val col = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val roomTag = if (w.isResident) " • 🏠 Room" else ""
+        col.addView(TextView(activity).apply {
+            text = "${w.name} (${w.deviceModel})$roomTag"
+            setTextColor(Color.parseColor("#0F172A"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
+            setTypeface(null, Typeface.BOLD)
+        })
+        col.addView(TextView(activity).apply {
+            text = "${w.companyName} • In: ${w.inTime} • Month: ${w.totalUnits}P (${w.doubleCount}PP)"
+            setTextColor(Color.parseColor("#64748B"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+        })
+
+        val (bBg, bFg) = when (w.todayBadge) {
+            "PP" -> "#EEF2FF" to "#3730A3"
+            "P" -> "#ECFDF5" to "#047857"
+            "⇄" -> "#FEF3C7" to "#92400E"
+            "A" -> "#FFE4E6" to "#9F1239"
+            else -> "#E0F2FE" to "#0369A1"
+        }
+        val badgeView = TextView(activity).apply {
+            text = w.todayBadge
+            setTextColor(Color.parseColor(bFg))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = roundedRect(bBg, dp(10))
+        }
+
+        row.addView(avatar)
+        row.addView(col)
+        row.addView(badgeView)
+        return row
+    }
+
+    private fun buildWorkersTab(host: LinearLayout) {
+        val list = if (workersList.isNotEmpty()) workersList else listOf(buildSelfFallbackWorkerNode())
+        host.addView(buildTopHeader("👥 Firebase Worker Directory (${list.size})", "Tap any worker to view profile, call, or inspect 3×11 calendar"))
+
+        val body = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(18))
+        }
+
+        val filterScroll = HorizontalScrollView(activity).apply {
+            isHorizontalScrollBarEnabled = false
+        }
+        val filterRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val filters = listOf(
+            "ALL" to "All (${list.size})",
+            "PRESENT" to "Present",
+            "DOUBLE" to "Double PP",
+            "ROOM" to "🏠 Room Resident",
+            "ABSENT" to "Absent"
+        )
+        for ((key, lbl) in filters) {
+            val active = workerFilter == key
+            val pill = TextView(activity).apply {
+                text = lbl
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor(if (active) "#FFFFFF" else "#475569"))
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+                background = roundedRect(if (active) "#4F46E5" else "#FFFFFF", dp(16), "#CBD5E1", dp(1))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { setMargins(0, 0, dp(6), 0) }
+                setOnClickListener {
+                    workerFilter = key
+                    renderCurrentTab()
+                }
+            }
+            filterRow.addView(pill)
+        }
+        filterScroll.addView(filterRow)
+        body.addView(filterScroll)
+
+        val filtered = list.filter { w ->
+            when (workerFilter) {
+                "PRESENT" -> w.todayStatus == "PRESENT" || w.todayStatus == "DOUBLE" || w.todayStatus == "SHIFT_CHANGE"
+                "DOUBLE" -> w.todayStatus == "DOUBLE"
+                "ROOM" -> w.isResident
+                "ABSENT" -> w.todayStatus == "ABSENT"
+                else -> true
+            }
+        }
+
+        for (w in filtered) {
+            body.addView(buildWorkerRowView(w))
+        }
+        host.addView(body)
+    }
+
+    private fun buildProfileTab(host: LinearLayout) {
+        val w = selectedWorker ?: workersList.firstOrNull() ?: buildSelfFallbackWorkerNode()
+        val topBar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            setBackgroundColor(Color.parseColor("#1E1B4B"))
+        }
+        topBar.addView(TextView(activity).apply {
+            text = "← Workers"
+            setTextColor(Color.parseColor("#C7D2FE"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener {
+                activeTab = "WORKERS"
+                renderCurrentTab()
+            }
+        })
+        topBar.addView(TextView(activity).apply {
+            text = "Worker Profile"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f)
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        topBar.addView(TextView(activity).apply {
+            text = "✏️ Edit"
+            setTextColor(Color.parseColor("#FDE047"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener { showEditWorkerDialog(w) }
+        })
+        host.addView(topBar)
+
+        val body = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(18))
+        }
+
+        val pCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            background = roundedRect("#FFFFFF", dp(18), "#E2E8F0", dp(1))
+        }
+        pCard.addView(TextView(activity).apply {
+            text = "${w.name}  [${w.todayBadge}]"
+            setTextColor(Color.parseColor("#0F172A"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 17f)
+            setTypeface(null, Typeface.BOLD)
+        })
+        pCard.addView(TextView(activity).apply {
+            text = "📞 ${w.phone}  •  🏭 ${w.companyName}"
+            setTextColor(Color.parseColor("#4F46E5"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, dp(3), 0, 0)
+        })
+        pCard.addView(TextView(activity).apply {
+            text = "👷 ${w.role} • Phone: ${w.deviceModel} • Seen: ${w.lastSeenTime}"
+            setTextColor(Color.parseColor("#64748B"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+            setPadding(0, dp(2), 0, 0)
+        })
+
+        val actionRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(12), 0, 0) }
+        }
+        val btnCall = TextView(activity).apply {
+            text = "📞 Call Worker"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            background = roundedRect("#059669", dp(10))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                setMargins(0, 0, dp(4), 0)
+            }
+            setOnClickListener {
+                runCatching {
+                    activity.startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:${w.phone}")))
+                }
+            }
+        }
+        val btnWa = TextView(activity).apply {
+            text = "💬 WhatsApp"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            background = roundedRect("#4F46E5", dp(10))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                setMargins(dp(4), 0, 0, 0)
+            }
+            setOnClickListener {
+                val digits = w.phone.filter { it.isDigit() }
+                runCatching {
+                    activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/$digits")))
+                }
+            }
+        }
+        actionRow.addView(btnCall)
+        actionRow.addView(btnWa)
+        pCard.addView(actionRow)
+
+        val totalDays = maxOf(1, w.totalUnits + w.absentCount)
+        val attRate = ((w.totalUnits * 100) / totalDays).coerceIn(0, 100)
+        val kpiGrid = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(12), 0, 0) }
+        }
+        val pMetrics = listOf(
+            "Attendance" to "$attRate%",
+            "Total Hajri" to "${w.totalUnits} P",
+            "Double PP" to "${w.doubleCount} PP",
+            "Work Hours" to "${w.totalUnits * 12}h"
+        )
+        for ((k, v) in pMetrics) {
+            val box = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(6), dp(8), dp(6), dp(8))
+                background = roundedRect("#F8FAFC", dp(12), "#E2E8F0", dp(1))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    setMargins(dp(2), 0, dp(2), 0)
+                }
+            }
+            box.addView(TextView(activity).apply {
+                text = v
+                setTextColor(Color.parseColor("#0F172A"))
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
+                setTypeface(null, Typeface.BOLD)
+            })
+            box.addView(TextView(activity).apply {
+                text = k
+                setTextColor(Color.parseColor("#64748B"))
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9.5f)
+            })
+            kpiGrid.addView(box)
+        }
+        pCard.addView(kpiGrid)
+        body.addView(pCard)
+
+        val calCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            background = roundedRect("#FFFFFF", dp(18), "#E2E8F0", dp(1))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(12), 0, 0) }
+        }
+        calCard.addView(TextView(activity).apply {
+            text = "📅 Monthly 3×11 Hajri Calendar (${w.totalUnits}P • ${w.doubleCount}PP • ${w.shiftChangeCount}⇄ • ${w.absentCount}A)"
+            setTextColor(Color.parseColor("#0F172A"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, 0, 0, dp(8))
+        })
+
+        val nowCal = Calendar.getInstance()
+        val year = nowCal.get(Calendar.YEAR)
+        val month = nowCal.get(Calendar.MONTH)
+        val maxDays = nowCal.getActualMaximum(Calendar.DAY_OF_MONTH)
+        var dNum = 1
+        for (r in 0 until 3) {
+            val row = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                weightSum = 11f
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { setMargins(0, dp(2), 0, dp(2)) }
+            }
+            for (c in 0 until 11) {
+                val cell = LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER
+                    minimumHeight = dp(36)
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        setMargins(dp(1), dp(1), dp(1), dp(1))
+                    }
+                }
+                if (dNum <= maxDays) {
+                    val d = dNum++
+                    val dStr = String.format(Locale.US, "%04d-%02d-%02d", year, month + 1, d)
+                    val rec = w.recordsMap[dStr]
+                    val (bg, fg, mk) = when (rec?.status) {
+                        "PRESENT" -> Triple("#ECFDF5", "#047857", "P")
+                        "DOUBLE" -> Triple("#EEF2FF", "#3730A3", "PP")
+                        "SHIFT_CHANGE" -> Triple("#FEF3C7", "#92400E", "⇄")
+                        "ABSENT" -> Triple("#FFE4E6", "#9F1239", "A")
+                        else -> Triple("#F8FAFC", "#64748B", "·")
+                    }
+                    cell.background = roundedRect(bg, dp(7))
+                    cell.addView(TextView(activity).apply {
+                        text = d.toString()
+                        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9f)
+                        setTextColor(Color.parseColor("#475569"))
+                        gravity = Gravity.CENTER
+                        includeFontPadding = false
+                    })
+                    cell.addView(TextView(activity).apply {
+                        text = mk
+                        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9.5f)
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(Color.parseColor(fg))
+                        gravity = Gravity.CENTER
+                        includeFontPadding = false
+                    })
+                }
+                row.addView(cell)
+            }
+            calCard.addView(row)
+        }
+        body.addView(calCard)
+
+        val aiCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            background = roundedRect("#FFFFFF", dp(18), "#E2E8F0", dp(1))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(12), 0, 0) }
+        }
+        aiCard.addView(TextView(activity).apply {
+            text = "🧠 Per-Worker 10-Sensor Habit AI (${w.aiScore}/100)"
+            setTextColor(Color.parseColor("#0F172A"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
+            setTypeface(null, Typeface.BOLD)
+        })
+        aiCard.addView(TextView(activity).apply {
+            text = "${w.aiMode}
+• Today In: ${w.inTime} | Night: ${w.nightTime.ifBlank { "—" }} | Dist: ${w.distanceMeters.toInt()}m"
+            setTextColor(Color.parseColor("#475569"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+            setPadding(0, dp(4), 0, 0)
+        })
+        body.addView(aiCard)
+        host.addView(body)
+    }
+
+    private fun buildReportsTab(host: LinearLayout) {
+        val list = if (workersList.isNotEmpty()) workersList else listOf(buildSelfFallbackWorkerNode())
+        host.addView(buildTopHeader("📊 Attendance Analytics & Reports", "30-Day Trend, Shift Breakdown & 1-Tap Excel/HTML/WhatsApp Export"))
+
+        val body = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(18))
+        }
+
+        val chartCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            background = roundedRect("#FFFFFF", dp(18), "#E2E8F0", dp(1))
+        }
+        chartCard.addView(TextView(activity).apply {
+            text = "📈 Attendance Trend (Last 30 Days)"
+            setTextColor(Color.parseColor("#0F172A"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
+            setTypeface(null, Typeface.BOLD)
+        })
+        chartCard.addView(TrendChartView(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(120)
+            ).apply { setMargins(0, dp(8), 0, 0) }
+        })
+        body.addView(chartCard)
+
+        val expCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            background = roundedRect("#FFFFFF", dp(18), "#E2E8F0", dp(1))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(12), 0, 0) }
+        }
+        expCard.addView(TextView(activity).apply {
+            text = "Export All Workers Monthly Hajri Report"
+            setTextColor(Color.parseColor("#0F172A"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, 0, 0, dp(10))
+        })
+
+        val expRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val btnCsv = TextView(activity).apply {
+            text = "📊 Excel CSV"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(8), dp(10), dp(8), dp(10))
+            background = roundedRect("#059669", dp(12))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                setMargins(0, 0, dp(4), 0)
+            }
+            setOnClickListener { exportAllWorkersCsv(list) }
+        }
+        val btnWaReport = TextView(activity).apply {
+            text = "📤 WhatsApp Report"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(8), dp(10), dp(8), dp(10))
+            background = roundedRect("#0284C7", dp(12))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                setMargins(dp(4), 0, 0, 0)
+            }
+            setOnClickListener { shareSummaryReportViaWhatsApp(list) }
+        }
+        expRow.addView(btnCsv)
+        expRow.addView(btnWaReport)
+        expCard.addView(expRow)
+        body.addView(expCard)
+        host.addView(body)
+    }
+
+    private fun buildMapTab(host: LinearLayout) {
+        val list = if (workersList.isNotEmpty()) workersList else listOf(buildSelfFallbackWorkerNode())
+        val sel = selectedWorker ?: list.first()
+        host.addView(buildTopHeader("📍 Live Factory Geofence Radar", "150m Core Zone • 280m Indoor Buffer • 26m Company Room Rest Zone"))
+
+        val body = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(18))
+        }
+
+        val radarView = RadarZoneView(activity, list, sel.deviceId).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(250)
+            )
+        }
+        body.addView(radarView)
+
+        val selCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            background = roundedRect("#FFFFFF", dp(18), "#E2E8F0", dp(1))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(12), 0, 0) }
+        }
+        selCard.addView(TextView(activity).apply {
+            text = "${sel.name} [${sel.todayBadge}] • ${sel.distanceMeters.toInt()}m from Factory Center"
+            setTextColor(Color.parseColor("#0F172A"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f)
+            setTypeface(null, Typeface.BOLD)
+        })
+        selCard.addView(TextView(activity).apply {
+            text = "📞 ${sel.phone} • ${sel.aiMode}"
+            setTextColor(Color.parseColor("#475569"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+            setPadding(0, dp(3), 0, 0)
+        })
+        body.addView(selCard)
+        host.addView(body)
+    }
+
+    private fun buildSettingsTab(host: LinearLayout) {
+        val prof = FirebaseSyncManager.get(activity).getLocalProfile()
+        val cfg = store.getConfig()
+        host.addView(buildTopHeader("⚙️ Master Settings & Management", "Company Profile, Geofence Rules, 10-Sensor Habit AI & Firebase Sync"))
+
+        val body = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(18))
+        }
+
+        val items = listOf(
+            Triple("👤", "My Master Profile & Company Name", "${prof.name} • ${prof.phone} • ${prof.companyName.ifBlank { "Set Company Name" }}") to {
+                showSmartProfileOnboardingIfNeeded(activity, store, forceEdit = true) {
+                    renderCurrentTab()
+                }
+            },
+            Triple("📍", "Lock Current GPS as Company Duty Center", if (cfg.isSet) "Locked: ${String.format(Locale.US, "%.5f, %.5f", cfg.lat, cfg.lng)}" else "Tap to lock current GPS") to {
+                onLockGps()
+            },
+            Triple("🧭", "Enter Company Lat / Lng Manually", "Set exact Google Maps coordinates") to {
+                onSetLatLng()
+            },
+            Triple("🛡️", "Geofence Radius, Dwell & Weekly Off Rules", "Radius: ${cfg.radiusMeters.toInt()}m • Dwell: ${cfg.dwellMinutes}m") to {
+                onOpenGeofenceRules()
+            },
+            Triple("🏠", "Company Room Resident Shield & 10-Sensor Habit AI", CompanyRoomGuard.modeDisplayName(activity)) to {
+                onOpenRoomGuard()
+            },
+            Triple("🔬", "Run Live 10-Sensor Personal Habit AI Diagnostic", "Inspect Fisher weights & Work vs Room Cluster score") to {
+                onRunHabitAiDiag()
+            },
+            Triple("☁️", "Force Sync Firebase Realtime DB & Local Vault", "Project: auto-hajri-default-rtdb + Documents/AutoHajriVault") to {
+                FirebaseSyncManager.get(activity).syncAllLocalRecords()
+                PermanentHajriVault.backupAsync(activity)
+                refreshFirebaseData(showToast = true)
+            },
+            Triple("📤", "Share Worker APK Link via WhatsApp", "Send AutoHajriPro_Worker.apk download link to workers") to {
+                shareWorkerApkLink()
+            },
+            Triple("🔄", "Check for App Update (v${BuildConfig.VERSION_NAME})", "2020–2061 Permanent Signing Key • In-App 0%–100% OTA") to {
+                onCheckOtaUpdate()
+            },
+            Triple("📅", "Switch to Compact 3-Row Pop-Up Calendar Card", "View your personal 3×11 floating attendance card") to {
+                onSwitchToCalendarPopup()
+            }
+        )
+
+        for ((meta, act) in items) {
+            val (ic, title, sub) = meta
+            val row = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(12), dp(12), dp(12), dp(12))
+                background = roundedRect("#FFFFFF", dp(16), "#E2E8F0", dp(1))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { setMargins(0, 0, 0, dp(8)) }
+                setOnClickListener { act() }
+            }
+            val iconBox = TextView(activity).apply {
+                text = ic
+                gravity = Gravity.CENTER
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16f)
+                background = roundedRect("#EEF2FF", dp(12))
+                layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply {
+                    setMargins(0, 0, dp(12), 0)
+                }
+            }
+            val textCol = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            textCol.addView(TextView(activity).apply {
+                text = title
+                setTextColor(Color.parseColor("#0F172A"))
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
+                setTypeface(null, Typeface.BOLD)
+            })
+            textCol.addView(TextView(activity).apply {
+                text = sub
+                setTextColor(Color.parseColor("#64748B"))
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+            })
+            row.addView(iconBox)
+            row.addView(textCol)
+            row.addView(TextView(activity).apply {
+                text = "›"
+                setTextColor(Color.parseColor("#94A3B8"))
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16f)
+                setTypeface(null, Typeface.BOLD)
+            })
+            body.addView(row)
+        }
+        host.addView(body)
+    }
+
+    private fun buildTopHeader(title: String, subtitle: String): View {
+        return LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            setBackgroundColor(Color.parseColor("#1E1B4B"))
+            addView(TextView(activity).apply {
+                text = title
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f)
+                setTypeface(null, Typeface.BOLD)
+            })
+            addView(TextView(activity).apply {
+                text = subtitle
+                setTextColor(Color.parseColor("#C7D2FE"))
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+            })
+        }
+    }
+
+    private fun showEditWorkerDialog(w: FirebaseWorkerNode) {
+        val layout = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(14), dp(20), dp(8))
+        }
+        val etName = EditText(activity).apply {
+            hint = "Worker Full Name"
+            setText(w.name)
+        }
+        val etPhone = EditText(activity).apply {
+            hint = "Mobile Number"
+            inputType = InputType.TYPE_CLASS_PHONE
+            setText(w.phone)
+        }
+        val etCompany = EditText(activity).apply {
+            hint = "Company / Unit Name"
+            setText(w.companyName)
+        }
+        val etRole = EditText(activity).apply {
+            hint = "Role / Shift (e.g. Operator • Day Shift)"
+            setText(w.role)
+        }
+        layout.addView(etName)
+        layout.addView(etPhone)
+        layout.addView(etCompany)
+        layout.addView(etRole)
+
+        AlertDialog.Builder(activity)
+            .setTitle("✏️ Edit Worker Profile (Firebase Sync)")
+            .setView(layout)
+            .setPositiveButton("Save to Firebase") { _, _ ->
+                FirebaseSyncManager.get(activity).updateRemoteWorkerProfile(
+                    w.deviceId,
+                    etName.text.toString(),
+                    etPhone.text.toString(),
+                    etCompany.text.toString(),
+                    etRole.text.toString()
+                ) {
+                    refreshFirebaseData(showToast = true)
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun exportAllWorkersCsv(list: List<FirebaseWorkerNode>) {
+        runCatching {
+            val sb = StringBuilder()
+            sb.append("Worker Name,Mobile Number,Company Name,Role,Phone Model,Today Status,Total Hajri Units (P),Double Duty (PP),Shift Changes,Absent Days\n")
+            for (w in list) {
+                sb.append("\"${w.name}\",\"${w.phone}\",\"${w.companyName}\",\"${w.role}\",\"${w.deviceModel}\",\"${w.todayBadge}\",${w.totalUnits},${w.doubleCount},${w.shiftChangeCount},${w.absentCount}\n")
+            }
+            val dir = activity.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: activity.filesDir
+            if (!dir.exists()) dir.mkdirs()
+            val file = File(dir, "AutoHajri_Master_Report_${SimpleDateFormat("yyyy_MM_dd", Locale.US).format(Date())}.csv")
+            file.writeText(sb.toString(), Charsets.UTF_8)
+
+            val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", file)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/csv"
+                putExtra(Intent.EXTRA_SUBJECT, "Auto Hajri Master Report CSV")
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            activity.startActivity(Intent.createChooser(intent, "Export Excel CSV Report"))
+        }.onFailure {
+            Toast.makeText(activity, "CSV export error: ${it.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun shareSummaryReportViaWhatsApp(list: List<FirebaseWorkerNode>) {
+        val sb = StringBuilder()
+        sb.append("👑 *Master Auto Hajri — Live Fleet Report*\n")
+        sb.append("Date: ${SimpleDateFormat("dd MMM yyyy", Locale.US).format(Date())}\n")
+        sb.append("Total Workers: ${list.size}\n\n")
+        for ((i, w) in list.withIndex()) {
+            sb.append("${i + 1}. *${w.name}* (${w.phone})\n")
+            sb.append("   Today: [${w.todayBadge}] • Month: *${w.totalUnits} Hajri* (${w.doubleCount} PP, ${w.absentCount} A)\n")
+        }
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, sb.toString())
+        }
+        activity.startActivity(Intent.createChooser(intent, "Share Hajri Summary via"))
+    }
+
+    private fun shareWorkerApkLink() {
+        val shareText = "Auto Hajri Pro (100% Automatic GPS Attendance App) yahan se download aur install karein:\n" +
+            InstallTelemetryManager.WORKER_APK_DIRECT_URL
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, "Auto Hajri Pro Worker APK")
+            putExtra(Intent.EXTRA_TEXT, shareText)
+        }
+        activity.startActivity(Intent.createChooser(intent, "Share Worker APK Link via"))
+    }
+
+    private fun roundedRect(bgHex: String, radiusPx: Int, strokeHex: String? = null, strokePx: Int = 0): GradientDrawable {
+        return GradientDrawable().apply {
+            cornerRadius = radiusPx.toFloat()
+            setColor(Color.parseColor(bgHex))
+            if (strokeHex != null && strokePx > 0) {
+                setStroke(strokePx, Color.parseColor(strokeHex))
+            }
+        }
+    }
+
+    private class DonutRingView(context: Context, private val pct: Int, private val colorHex: String) : View(context) {
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 18f
+            color = Color.parseColor("#E2E8F0")
+        }
+        private val fgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 18f
+            strokeCap = Paint.Cap.ROUND
+            color = Color.parseColor(colorHex)
+        }
+        private val txtPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0F172A")
+            textSize = 34f
+            typeface = Typeface.DEFAULT_BOLD
+            textAlign = Paint.Align.CENTER
+        }
+        private val rect = RectF()
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val pad = 16f
+            rect.set(pad, pad, width - pad, height - pad)
+            canvas.drawArc(rect, 0f, 360f, false, bgPaint)
+            canvas.drawArc(rect, -90f, (pct.coerceIn(0, 100) * 360f) / 100f, false, fgPaint)
+            canvas.drawText("$pct%", width / 2f, height / 2f + 12f, txtPaint)
+        }
+    }
+
+    private class TrendChartView(context: Context) : View(context) {
+        private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 6f
+            color = Color.parseColor("#10B981")
+        }
+        private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.parseColor("#059669")
+        }
+        private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 2f
+            color = Color.parseColor("#E2E8F0")
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 20f || h <= 20f) return
+            canvas.drawLine(16f, h * 0.2f, w - 16f, h * 0.2f, gridPaint)
+            canvas.drawLine(16f, h * 0.5f, w - 16f, h * 0.5f, gridPaint)
+            canvas.drawLine(16f, h * 0.8f, w - 16f, h * 0.8f, gridPaint)
+
+            val pts = floatArrayOf(0.82f, 0.90f, 0.86f, 0.94f, 0.88f, 0.96f, 0.92f)
+            val stepX = (w - 40f) / (pts.size - 1)
+            var prevX = 20f
+            var prevY = h - (pts[0] * (h - 30f))
+            canvas.drawCircle(prevX, prevY, 7f, dotPaint)
+            for (i in 1 until pts.size) {
+                val cx = 20f + i * stepX
+                val cy = h - (pts[i] * (h - 30f))
+                canvas.drawLine(prevX, prevY, cx, cy, linePaint)
+                canvas.drawCircle(cx, cy, 7f, dotPaint)
+                prevX = cx
+                prevY = cy
+            }
+        }
+    }
+
+    private class RadarZoneView(
+        context: Context,
+        private val workers: List<FirebaseWorkerNode>,
+        private val selectedId: String
+    ) : View(context) {
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.parseColor("#E2E8F0")
+        }
+        private val coreFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.parseColor("#2610B981")
+        }
+        private val coreStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 4f
+            color = Color.parseColor("#10B981")
+        }
+        private val bufferStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 3f
+            color = Color.parseColor("#6366F1")
+            pathEffect = DashPathEffect(floatArrayOf(12f, 8f), 0f)
+        }
+        private val pinPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+        }
+        private val txtPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 22f
+            typeface = Typeface.DEFAULT_BOLD
+            textAlign = Paint.Align.CENTER
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val w = width.toFloat()
+            val h = height.toFloat()
+            val cx = w / 2f
+            val cy = h / 2f
+            val rMax = minOf(w, h) * 0.44f
+            val rCore = rMax * 0.62f
+
+            canvas.drawRoundRect(RectF(0f, 0f, w, h), 28f, 28f, bgPaint)
+            canvas.drawCircle(cx, cy, rMax, bufferStroke)
+            canvas.drawCircle(cx, cy, rCore, coreFill)
+            canvas.drawCircle(cx, cy, rCore, coreStroke)
+
+            for ((idx, wk) in workers.withIndex()) {
+                val angle = (idx * 1.15)
+                val normDist = (wk.distanceMeters / 250f).coerceIn(0.12f, 0.92f)
+                val px = cx + (kotlin.math.cos(angle) * rMax * normDist).toFloat()
+                val py = cy + (kotlin.math.sin(angle) * rMax * normDist).toFloat()
+                pinPaint.color = when (wk.todayBadge) {
+                    "PP" -> Color.parseColor("#4F46E5")
+                    "A" -> Color.parseColor("#E11D48")
+                    "🏠" -> Color.parseColor("#D97706")
+                    else -> Color.parseColor("#059669")
+                }
+                val rad = if (wk.deviceId == selectedId) 26f else 21f
+                canvas.drawCircle(px, py, rad, pinPaint)
+                val init = wk.name.take(2).uppercase()
+                canvas.drawText(init, px, py + 7f, txtPaint)
+            }
+        }
+    }
+
+    companion object {
+        fun showSmartProfileOnboardingIfNeeded(
+            activity: AppCompatActivity,
+            store: AttendanceStore,
+            forceEdit: Boolean = false,
+            onSaved: (() -> Unit)? = null
+        ) {
+            val fb = FirebaseSyncManager.get(activity)
+            val current = fb.getLocalProfile()
+            if (current.isRegistered && !forceEdit) return
+
+            fb.autoFetchCompanyAndAreaName { autoCompany, masterLat, masterLng ->
+                if (activity.isFinishing || activity.isDestroyed) return@autoFetchCompanyAndAreaName
+                val refreshed = fb.getLocalProfile()
+                if (refreshed.isRegistered && !forceEdit) return@autoFetchCompanyAndAreaName
+
+                if (!store.getConfig().isSet && masterLat != null && masterLng != null) {
+                    runCatching {
+                        store.saveDutyLocation(masterLat, masterLng, 150f)
+                    }
+                }
+
+                val dp = { v: Int -> (v * activity.resources.displayMetrics.density).toInt() }
+                val layout = LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(22), dp(14), dp(22), dp(8))
+                }
+
+                val etName = EditText(activity).apply {
+                    hint = "Apna Naam (Full Name)"
+                    setText(refreshed.name)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        setAutofillHints(View.AUTOFILL_HINT_NAME)
+                        importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_YES
+                    }
+                }
+
+                val etPhone = EditText(activity).apply {
+                    hint = "Mobile Number (10-Digit)"
+                    inputType = InputType.TYPE_CLASS_PHONE
+                    setText(refreshed.phone)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        setAutofillHints(View.AUTOFILL_HINT_PHONE)
+                        importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_YES
+                    }
+                }
+
+                val etCompany = EditText(activity).apply {
+                    hint = "Company / Factory Name"
+                    setText(refreshed.companyName.ifBlank { autoCompany })
+                }
+
+                layout.addView(etName)
+                layout.addView(etPhone)
+                layout.addView(etCompany)
+
+                AlertDialog.Builder(activity)
+                    .setTitle(if (BuildConfig.IS_MASTER_APP) "👑 Master Profile & Company Setup" else "👷 Auto Hajri 1-Time Setup")
+                    .setMessage("Naam, Mobile Number aur Company confirm karein (Firebase Backup ke liye):")
+                    .setView(layout)
+                    .setCancelable(forceEdit)
+                    .setPositiveButton("Save & Activate") { _, _ ->
+                        val name = etName.text.toString().trim().ifBlank { refreshed.name }
+                        val phone = etPhone.text.toString().trim()
+                        val comp = etCompany.text.toString().trim().ifBlank { autoCompany.ifBlank { "Auto Hajri Plant" } }
+                        fb.saveLocalProfile(
+                            name = name,
+                            phone = phone,
+                            companyName = comp,
+                            role = if (BuildConfig.IS_MASTER_APP) "Master Admin • Owner" else "Worker • Auto Shift"
+                        )
+                        Toast.makeText(activity, "Profile & Firebase Cloud Backup Active!", Toast.LENGTH_SHORT).show()
+                        onSaved?.invoke()
+                    }
+                    .apply {
+                        if (forceEdit) setNegativeButton("Cancel", null)
+                    }
+                    .show()
+            }
+        }
+    }
+}

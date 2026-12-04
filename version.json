@@ -1,8 +1,8 @@
 {
-  "versionCode": 24,
-  "versionName": "9.3",
+  "versionCode": 30,
+  "versionName": "10.0",
   "workerApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Worker.apk",
   "masterApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Master.apk",
   "forceUpdate": true,
-  "releaseNotes": "Auto Hajri v9.3 (Build #24): Automatic OTA update pushed from Master."
+  "releaseNotes": "Auto Hajri v10.0 (Build #30): Automatic OTA update pushed from Master."
 }

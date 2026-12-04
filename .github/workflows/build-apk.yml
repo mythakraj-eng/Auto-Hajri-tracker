@@ -1,4 +1,4 @@
-name: Build Auto Hajri Pro V9.2 Master & Worker APKs + OTA Manifest
+name: Build Auto Hajri Pro V10.0 Master & Worker APKs + Firebase OTA
 
 on:
   push:
@@ -21,21 +21,20 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Restore Explicit Project & System APK Signing Keystore
+      - name: Restore 2020-2061 Permanent Custom Signing Keystore (autohajri_key)
         run: |
-          mkdir -p ~/.android app
-          echo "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" | base64 -d > app/permanent-debug.keystore
-          cp app/permanent-debug.keystore ~/.android/debug.keystore
+          mkdir -p app
+          echo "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" | base64 -d > app/autohajri-permanent.keystore
 
       - name: Set up Gradle 8.7
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
 
-      - name: Build V9.2 Worker & Master APKs
+      - name: Build V10.0 Worker & Master APKs
         run: gradle assembleWorkerDebug assembleMasterDebug --no-daemon
 
-      - name: Run V9.2 Unit Tests
+      - name: Run V10.0 Unit Tests
         run: gradle testWorkerDebugUnitTest --no-daemon
 
       - name: Copy Named Master & Worker APKs
@@ -44,10 +43,10 @@ jobs:
           cp app/build/outputs/apk/master/debug/app-master-debug.apk AutoHajriPro_Master.apk
           cp app/build/outputs/apk/worker/debug/app-worker-debug.apk AutoHajriPro_v8.apk
 
-      - name: Upload V9.2 Master & Worker APK Artifacts
+      - name: Upload V10.0 Master & Worker APK Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: AutoHajriPro-v9.2-Master-And-Worker-APKs
+          name: AutoHajriPro-v10.0-Master-And-Worker-APKs
           path: |
             AutoHajriPro_Worker.apk
             AutoHajriPro_Master.apk
@@ -57,11 +56,12 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest-apk
-          name: Auto Hajri Pro V9.2 (Locked Signing Key + Per-Worker Habit AI + Zero Notifications)
+          name: Auto Hajri Pro V10.0 (6-Screen Master Executive Suite + Real Firebase + 2020-2061 Permanent Key)
           body: |
-            ### 🔒 Explicit Locked APK Signing Key + V9.2 Per-Worker Adaptive Habit AI
-            - **Explicit Gradle `signingConfigs` Lock (`app/permanent-debug.keystore`)**: Guarantees identical cryptographic signature across every GitHub Actions runner so OTA updates never show `"App not installed as package conflicts with an existing package"`.
-            - **Per-Worker 10-Sensor Contrastive Habit AI + Double-Duty Food Break Protection + 100% Zero Notifications + Permanent Hajri Vault**.
+            ### 👑 Auto Hajri Pro V10.0 — Executive Command Center & Real Firebase Edition
+            - **`AutoHajriPro_Master.apk` (`com.autohajri.tracker.master`)**: Full 6-Screen Executive Command Center (`🏠 Home`, `👥 Workers`, `👤 Worker Profile Drill-Down`, `📊 Analytics & CSV/WhatsApp Export`, `📍 Live Radar Zone Map`, `⚙️ Settings`) synced live with Firebase `auto-hajri-default-rtdb` & Firestore `auto-hajri`.
+            - **`AutoHajriPro_Worker.apk` (`com.autohajri.tracker`)**: Compact 3-Row Pop-Up Calendar Card (`P`, `PP`, `⇄`, `A`, `-`), strict 5-tap full-screen rule, auto-fetched Name/Mobile/Company onboarding, 10-Sensor Per-Worker Habit AI, Double-Duty food break protection, and 100% silent zero-notification operation.
+            - **Permanent 2020–2061 Custom Signing Key (`autohajri_key`)**: Guarantees every future OTA update shares the exact same signature (`SHA256: 92:EB:C0:34...`).
           files: |
             AutoHajriPro_Worker.apk
             AutoHajriPro_Master.apk

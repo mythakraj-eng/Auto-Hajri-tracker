@@ -136,8 +136,9 @@ object InstallTelemetryManager {
             val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val todayKey = SimpleDateFormat("yyyy_MM_dd", Locale.US).format(Date())
 
-            val workerRemote = fetchCloudKey("worker_unique_installs")
-            val activeRemote = fetchCloudKey("worker_active_$todayKey")
+            val (fbWorkers, fbActive) = fetchFirebaseWorkerCounts()
+            val workerRemote = if (fbWorkers > 0) fbWorkers else fetchCloudKey("worker_unique_installs")
+            val activeRemote = if (fbActive >= 0 && fbWorkers > 0) fbActive else fetchCloudKey("worker_active_$todayKey")
             val (ghTotal, ghWorker) = fetchGitHubReleaseDownloads()
 
             val workerFinal = if (workerRemote >= 0) workerRemote else prefs.getInt("cached_worker_installs", 0)
@@ -219,6 +220,41 @@ object InstallTelemetryManager {
             }
         } catch (_: Exception) {
             -1
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
+
+    private fun fetchFirebaseWorkerCounts(): Pair<Int, Int> {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL("https://auto-hajri-default-rtdb.firebaseio.com/workers.json").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 6000
+                readTimeout = 6000
+                setRequestProperty("Accept", "application/json")
+            }
+            if (conn.responseCode !in 200..299) return Pair(-1, -1)
+            val body = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }
+            if (body.isBlank() || body == "null") return Pair(0, 0)
+            val root = JSONObject(body)
+            val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+            var workers = 0
+            var activeToday = 0
+            val keys = root.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val node = root.optJSONObject(k) ?: continue
+                val prof = node.optJSONObject("profile") ?: continue
+                if (prof.optBoolean("isMaster", false) && root.length() > 1) continue
+                workers++
+                if (prof.optString("lastActiveDate", "") == todayStr) {
+                    activeToday++
+                }
+            }
+            Pair(workers, activeToday)
+        } catch (_: Exception) {
+            Pair(-1, -1)
         } finally {
             runCatching { conn?.disconnect() }
         }

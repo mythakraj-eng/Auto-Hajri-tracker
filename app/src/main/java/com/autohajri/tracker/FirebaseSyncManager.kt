@@ -1,37 +1,543 @@
 package com.autohajri.tracker
 
+import android.annotation.SuppressLint
 import android.content.Context
+import android.location.Geocoder
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.net.HttpURLConnection
+import java.net.URL
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.Executors
 
-/**
- * Local-first sync coordinator.
- * Keeps SQLite authoritative on-device without requiring external Firebase SDK dependencies.
- */
+data class WorkerProfileInfo(
+    val deviceId: String,
+    val name: String,
+    val phone: String,
+    val companyName: String,
+    val role: String,
+    val deviceModel: String,
+    val isRegistered: Boolean
+)
+
+data class FirebaseWorkerNode(
+    val deviceId: String,
+    val name: String,
+    val phone: String,
+    val companyName: String,
+    val role: String,
+    val deviceModel: String,
+    val appVersion: String,
+    val lastActiveDate: String,
+    val lastSeenTime: String,
+    val todayStatus: String,
+    val todayBadge: String,
+    val inTime: String,
+    val nightTime: String,
+    val distanceMeters: Float,
+    val insideZone: Boolean,
+    val isResident: Boolean,
+    val aiScore: Int,
+    val aiMode: String,
+    val totalUnits: Int,
+    val doubleCount: Int,
+    val shiftChangeCount: Int,
+    val absentCount: Int,
+    val recordsMap: Map<String, HajriRecord>
+)
+
 class FirebaseSyncManager private constructor(context: Context) {
-    private val appContext = context.applicationContext
 
-    fun isConfigured(): Boolean = false
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences(PREFS_PROFILE, Context.MODE_PRIVATE)
+    private val executor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    fun isConfigured(): Boolean = true
+
+    @SuppressLint("HardwareIds")
+    fun deviceId(): String {
+        val raw = runCatching {
+            Settings.Secure.getString(appContext.contentResolver, Settings.Secure.ANDROID_ID)
+        }.getOrNull().orEmpty()
+        val clean = raw.filter { it.isLetterOrDigit() }
+        return if (clean.isNotEmpty()) "w_$clean" else "w_default"
+    }
+
+    fun getLocalProfile(): WorkerProfileInfo {
+        val devId = deviceId()
+        val encName = prefs.getString("worker_name_enc", null)
+        val encPhone = prefs.getString("worker_phone_enc", null)
+        val decName = EmployeeProfileVault.decrypt(appContext, encName).ifBlank {
+            prefs.getString("worker_name_plain", "") ?: ""
+        }
+        val decPhone = EmployeeProfileVault.decrypt(appContext, encPhone).ifBlank {
+            prefs.getString("worker_phone_plain", "") ?: ""
+        }
+        val company = prefs.getString("company_name", "") ?: ""
+        val role = prefs.getString("worker_role", "Worker • Auto Shift") ?: "Worker • Auto Shift"
+        val model = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
+        val registered = prefs.getBoolean("profile_registered_v10", false) && decName.isNotBlank()
+        return WorkerProfileInfo(
+            deviceId = devId,
+            name = decName.ifBlank { autoDetectDeviceOwnerName() },
+            phone = decPhone,
+            companyName = company,
+            role = role,
+            deviceModel = model,
+            isRegistered = registered
+        )
+    }
+
+    fun saveLocalProfile(name: String, phone: String, companyName: String, role: String = "Worker • Auto Shift") {
+        val cleanName = name.trim().ifBlank { autoDetectDeviceOwnerName() }
+        val cleanPhone = phone.trim()
+        val cleanCompany = companyName.trim().ifBlank { "Auto Hajri Plant" }
+        prefs.edit()
+            .putString("worker_name_enc", runCatching { EmployeeProfileVault.encrypt(appContext, cleanName) }.getOrDefault(""))
+            .putString("worker_phone_enc", runCatching { EmployeeProfileVault.encrypt(appContext, cleanPhone) }.getOrDefault(""))
+            .putString("worker_name_plain", cleanName)
+            .putString("worker_phone_plain", cleanPhone)
+            .putString("company_name", cleanCompany)
+            .putString("worker_role", role)
+            .putBoolean("profile_registered_v10", true)
+            .apply()
+        PermanentHajriVault.backupAsync(appContext)
+        syncAllLocalRecords()
+        if (BuildConfig.IS_MASTER_APP) {
+            broadcastMasterCompanyConfig(cleanCompany)
+        }
+    }
 
     fun syncProfile(name: String, phone: String) {
-        // Stored locally in SharedPreferences ("auto_hajri_profile")
+        val cur = getLocalProfile()
+        saveLocalProfile(name, phone, cur.companyName, cur.role)
+    }
+
+    fun autoDetectDeviceOwnerName(): String {
+        val devName = runCatching {
+            Settings.Global.getString(appContext.contentResolver, "device_name")
+        }.getOrNull().orEmpty()
+        val btName = runCatching {
+            Settings.Secure.getString(appContext.contentResolver, "bluetooth_name")
+        }.getOrNull().orEmpty()
+        val candidate = devName.ifBlank { btName }.trim()
+        return if (candidate.isNotBlank() && !candidate.equals(Build.MODEL, ignoreCase = true)) {
+            candidate
+        } else {
+            "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}"
+        }
+    }
+
+    fun autoFetchCompanyAndAreaName(onResult: (String, Double?, Double?) -> Unit) {
+        executor.execute {
+            var company = prefs.getString("company_name", "") ?: ""
+            var masterLat: Double? = null
+            var masterLng: Double? = null
+
+            val (_, metaRaw) = httpRequest("GET", "$RTDB_BASE_URL/meta/company_config.json", null)
+            if (!metaRaw.isNullOrBlank() && metaRaw != "null") {
+                runCatching {
+                    val obj = JSONObject(metaRaw)
+                    val remoteCompany = obj.optString("companyName", "")
+                    if (remoteCompany.isNotBlank() && company.isBlank()) {
+                        company = remoteCompany
+                    }
+                    val rLat = obj.optDouble("lat", 0.0)
+                    val rLng = obj.optDouble("lng", 0.0)
+                    if (rLat != 0.0 && rLng != 0.0) {
+                        masterLat = rLat
+                        masterLng = rLng
+                    }
+                }
+            }
+
+            if (company.isBlank()) {
+                val store = AttendanceStore(appContext)
+                val cfg = store.getConfig()
+                if (cfg.isSet) {
+                    runCatching {
+                        @Suppress("DEPRECATION")
+                        val list = Geocoder(appContext, Locale.getDefault()).getFromLocation(cfg.lat, cfg.lng, 1)
+                        if (!list.isNullOrEmpty()) {
+                            val addr = list[0]
+                            val area = addr.subLocality ?: addr.thoroughfare ?: addr.locality ?: ""
+                            if (area.isNotBlank()) {
+                                company = "$area Industrial Unit"
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (company.isNotBlank() && prefs.getString("company_name", "").isNullOrBlank()) {
+                prefs.edit().putString("company_name", company).apply()
+            }
+            mainHandler.post { onResult(company, masterLat, masterLng) }
+        }
+    }
+
+    fun broadcastMasterCompanyConfig(companyName: String) {
+        executor.execute {
+            runCatching {
+                val store = AttendanceStore(appContext)
+                val cfg = store.getConfig()
+                val payload = JSONObject().apply {
+                    put("companyName", companyName.ifBlank { "Auto Hajri Plant" })
+                    put("lat", cfg.lat)
+                    put("lng", cfg.lng)
+                    put("radiusMeters", cfg.radiusMeters.toDouble())
+                    put("dwellMinutes", cfg.dwellMinutes)
+                    put("weekOffDay", cfg.weekOffDay)
+                    put("updatedAt", System.currentTimeMillis())
+                }
+                httpRequest("PUT", "$RTDB_BASE_URL/meta/company_config.json", payload.toString())
+            }
+        }
+    }
+
+    fun restoreFromCloudIfNeeded(onRestored: ((Int, Boolean) -> Unit)? = null) {
+        executor.execute {
+            var restoredRecords = 0
+            var restoredProfile = false
+            runCatching {
+                val devId = deviceId()
+                val (code, raw) = httpRequest("GET", "$RTDB_BASE_URL/workers/$devId.json", null)
+                if (code in 200..299 && !raw.isNullOrBlank() && raw != "null") {
+                    val root = JSONObject(raw)
+                    val prof = root.optJSONObject("profile")
+                    if (prof != null) {
+                        val rName = prof.optString("name", "")
+                        val rPhone = prof.optString("phone", "")
+                        val rCompany = prof.optString("companyName", "")
+                        val rRole = prof.optString("role", "Worker • Auto Shift")
+                        if (rName.isNotBlank() && !prefs.getBoolean("profile_registered_v10", false)) {
+                            prefs.edit()
+                                .putString("worker_name_plain", rName)
+                                .putString("worker_phone_plain", rPhone)
+                                .putString("company_name", rCompany)
+                                .putString("worker_role", rRole)
+                                .putBoolean("profile_registered_v10", true)
+                                .apply()
+                            restoredProfile = true
+                        }
+                        val dutyPrefs = appContext.getSharedPreferences("auto_hajri_pro_prefs", Context.MODE_PRIVATE)
+                        val rLat = prof.optDouble("dutyLat", 0.0)
+                        val rLng = prof.optDouble("dutyLng", 0.0)
+                        if (!dutyPrefs.getBoolean("duty_set", false) && rLat != 0.0 && rLng != 0.0) {
+                            dutyPrefs.edit()
+                                .putBoolean("duty_set", true)
+                                .putString("duty_lat", rLat.toString())
+                                .putString("duty_lng", rLng.toString())
+                                .putFloat("duty_radius", prof.optDouble("dutyRadius", 150.0).toFloat())
+                                .putInt("dwell_minutes", prof.optInt("dwellMinutes", 15))
+                                .putInt("week_off", prof.optInt("weekOffDay", Calendar.SUNDAY))
+                                .apply()
+                        }
+                    }
+
+                    val recsObj = root.optJSONObject("records")
+                    if (recsObj != null) {
+                        val db = LocalAttendanceDatabase(appContext)
+                        try {
+                            val keys = recsObj.keys()
+                            while (keys.hasNext()) {
+                                val d = keys.next()
+                                val rObj = recsObj.optJSONObject(d) ?: continue
+                                if (db.get(d) == null) {
+                                    db.save(
+                                        HajriRecord(
+                                            date = d,
+                                            dayMarked = rObj.optBoolean("dayMarked", false),
+                                            dayTime = rObj.optString("dayTime", ""),
+                                            nightMarked = rObj.optBoolean("nightMarked", false),
+                                            nightTime = rObj.optString("nightTime", ""),
+                                            status = rObj.optString("status", "PRESENT"),
+                                            note = rObj.optString("note", "")
+                                        )
+                                    )
+                                    restoredRecords++
+                                }
+                            }
+                        } finally {
+                            db.close()
+                        }
+                    }
+                }
+            }
+            if (restoredRecords > 0 || restoredProfile) {
+                PermanentHajriVault.backupAsync(appContext)
+            }
+            mainHandler.post { onRestored?.invoke(restoredRecords, restoredProfile) }
+        }
     }
 
     fun syncRecord(record: HajriRecord) {
-        // Stored locally in SQLite ("auto_hajri_attendance.db")
+        executor.execute {
+            runCatching {
+                val devId = deviceId()
+                val recJson = recordToJson(record)
+                httpRequest("PUT", "$RTDB_BASE_URL/workers/$devId/records/${record.date}.json", recJson.toString())
+                pushProfileSummaryNow()
+            }
+        }
     }
 
     fun syncAllLocalRecords() {
-        // No-op in local-first mode
+        executor.execute {
+            runCatching {
+                pushProfileSummaryNow()
+                val devId = deviceId()
+                val db = LocalAttendanceDatabase(appContext)
+                val all = try {
+                    db.getAllRecords()
+                } finally {
+                    db.close()
+                }
+                if (all.isNotEmpty()) {
+                    val mapJson = JSONObject()
+                    for (r in all) {
+                        mapJson.put(r.date, recordToJson(r))
+                    }
+                    httpRequest("PATCH", "$RTDB_BASE_URL/workers/$devId/records.json", mapJson.toString())
+                }
+            }
+        }
     }
 
-    fun startRealtimeListener() {
-        // No-op in local-first mode
+    private fun pushProfileSummaryNow() {
+        val devId = deviceId()
+        val prof = getLocalProfile()
+        val store = AttendanceStore(appContext)
+        val cfg = store.getConfig()
+        val (_, dutyDate) = store.resolveShiftAndDutyDate()
+        val todayRec = store.getRecord(dutyDate)
+        val (lastDist, insideZone, _) = store.getLastRadarSummary()
+        val roomCfg = CompanyRoomGuard.getConfig(appContext)
+        val aiPrefs = appContext.getSharedPreferences("auto_hajri_personal_habit_ai_v91", Context.MODE_PRIVATE)
+        val aiScore = aiPrefs.getInt("last_score", 85)
+        val aiSummary = WorkEnvironmentClassifier.getLastAuditSummary(appContext)
+
+        val cal = Calendar.getInstance()
+        val monthMap = store.getMonthRecords(cal.get(Calendar.YEAR), cal.get(Calendar.MONTH))
+        val totalUnits = monthMap.values.sumOf { it.hajriUnits() }
+        val doubleDays = monthMap.values.count { it.status == "DOUBLE" }
+        val shiftChangeDays = monthMap.values.count { it.status == "SHIFT_CHANGE" }
+        val absentDays = monthMap.values.count { it.status == "ABSENT" }
+
+        val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        val nowTimeStr = SimpleDateFormat("hh:mm a", Locale.US).format(Date())
+
+        val profileJson = JSONObject().apply {
+            put("deviceId", devId)
+            put("isMaster", BuildConfig.IS_MASTER_APP)
+            put("name", prof.name)
+            put("phone", prof.phone)
+            put("companyName", prof.companyName.ifBlank { "Auto Hajri Plant" })
+            put("role", prof.role)
+            put("deviceModel", prof.deviceModel)
+            put("appVersion", BuildConfig.VERSION_NAME)
+            put("versionCode", BuildConfig.VERSION_CODE)
+            put("lastActiveDate", todayStr)
+            put("lastSeenTime", nowTimeStr)
+            put("updatedAt", System.currentTimeMillis())
+            put("dutyLat", cfg.lat)
+            put("dutyLng", cfg.lng)
+            put("dutyRadius", cfg.radiusMeters.toDouble())
+            put("dwellMinutes", cfg.dwellMinutes)
+            put("weekOffDay", cfg.weekOffDay)
+            put("roomMode", roomCfg.mode)
+            put("isResident", roomCfg.hasRoomPin || WorkEnvironmentClassifier.isAutoDetectedCompanyResident(appContext))
+            put("distanceMeters", if (lastDist >= 0f) lastDist.toDouble() else 0.0)
+            put("insideZone", insideZone)
+            put("aiScore", aiScore)
+            put("aiMode", aiSummary)
+            put("todayStatus", todayRec?.status ?: "WAITING")
+            put("inTime", todayRec?.dayTime?.ifBlank { todayRec.nightTime } ?: "Waiting")
+            put("nightTime", todayRec?.nightTime ?: "")
+            put("totalUnits", totalUnits)
+            put("doubleCount", doubleDays)
+            put("shiftChangeCount", shiftChangeDays)
+            put("absentCount", absentDays)
+        }
+
+        httpRequest("PUT", "$RTDB_BASE_URL/workers/$devId/profile.json", profileJson.toString())
+
+        runCatching {
+            val fsFields = JSONObject().apply {
+                put("name", JSONObject().put("stringValue", prof.name))
+                put("phone", JSONObject().put("stringValue", prof.phone))
+                put("companyName", JSONObject().put("stringValue", prof.companyName.ifBlank { "Auto Hajri Plant" }))
+                put("deviceModel", JSONObject().put("stringValue", prof.deviceModel))
+                put("lastActiveDate", JSONObject().put("stringValue", todayStr))
+                put("todayStatus", JSONObject().put("stringValue", todayRec?.status ?: "WAITING"))
+                put("totalUnits", JSONObject().put("integerValue", totalUnits.toString()))
+            }
+            val fsDoc = JSONObject().put("fields", fsFields)
+            httpRequest("PATCH", "$FIRESTORE_BASE_URL/workers/$devId", fsDoc.toString())
+        }
     }
 
-    fun stopRealtimeListener() {
-        // No-op in local-first mode
+    fun fetchAllWorkersFromFirebase(onResult: (List<FirebaseWorkerNode>) -> Unit) {
+        executor.execute {
+            val resultList = mutableListOf<FirebaseWorkerNode>()
+            runCatching {
+                val (code, raw) = httpRequest("GET", "$RTDB_BASE_URL/workers.json", null)
+                if (code in 200..299 && !raw.isNullOrBlank() && raw != "null") {
+                    val root = JSONObject(raw)
+                    val keys = root.keys()
+                    while (keys.hasNext()) {
+                        val wKey = keys.next()
+                        val node = root.optJSONObject(wKey) ?: continue
+                        val p = node.optJSONObject("profile") ?: JSONObject()
+                        val isMasterDevice = p.optBoolean("isMaster", false)
+                        if (isMasterDevice && root.length() > 1) continue
+
+                        val recsJson = node.optJSONObject("records") ?: JSONObject()
+                        val recMap = linkedMapOf<String, HajriRecord>()
+                        val rKeys = recsJson.keys()
+                        while (rKeys.hasNext()) {
+                            val d = rKeys.next()
+                            val ro = recsJson.optJSONObject(d) ?: continue
+                            recMap[d] = HajriRecord(
+                                date = d,
+                                dayMarked = ro.optBoolean("dayMarked", false),
+                                dayTime = ro.optString("dayTime", ""),
+                                nightMarked = ro.optBoolean("nightMarked", false),
+                                nightTime = ro.optString("nightTime", ""),
+                                status = ro.optString("status", "PRESENT"),
+                                note = ro.optString("note", "")
+                            )
+                        }
+
+                        val status = p.optString("todayStatus", "WAITING")
+                        val badge = when (status) {
+                            "DOUBLE" -> "PP"
+                            "PRESENT" -> "P"
+                            "SHIFT_CHANGE" -> "⇄"
+                            "ABSENT" -> "A"
+                            else -> if (p.optBoolean("isResident", false)) "🏠" else "·"
+                        }
+
+                        val calcUnits = if (recMap.isNotEmpty()) recMap.values.sumOf { it.hajriUnits() } else p.optInt("totalUnits", 0)
+                        val calcDouble = if (recMap.isNotEmpty()) recMap.values.count { it.status == "DOUBLE" } else p.optInt("doubleCount", 0)
+                        val calcShift = if (recMap.isNotEmpty()) recMap.values.count { it.status == "SHIFT_CHANGE" } else p.optInt("shiftChangeCount", 0)
+                        val calcAbsent = if (recMap.isNotEmpty()) recMap.values.count { it.status == "ABSENT" } else p.optInt("absentCount", 0)
+
+                        resultList.add(
+                            FirebaseWorkerNode(
+                                deviceId = wKey,
+                                name = p.optString("name", "Worker $wKey").ifBlank { "Worker $wKey" },
+                                phone = p.optString("phone", "No Phone"),
+                                companyName = p.optString("companyName", "Auto Hajri Plant"),
+                                role = p.optString("role", "Worker • Auto Shift"),
+                                deviceModel = p.optString("deviceModel", "Android Phone"),
+                                appVersion = p.optString("appVersion", "10.0"),
+                                lastActiveDate = p.optString("lastActiveDate", ""),
+                                lastSeenTime = p.optString("lastSeenTime", ""),
+                                todayStatus = status,
+                                todayBadge = badge,
+                                inTime = p.optString("inTime", "Waiting"),
+                                nightTime = p.optString("nightTime", ""),
+                                distanceMeters = p.optDouble("distanceMeters", 0.0).toFloat(),
+                                insideZone = p.optBoolean("insideZone", true),
+                                isResident = p.optBoolean("isResident", false),
+                                aiScore = p.optInt("aiScore", 88),
+                                aiMode = p.optString("aiMode", "10-Sensor Habit AI Active"),
+                                totalUnits = calcUnits,
+                                doubleCount = calcDouble,
+                                shiftChangeCount = calcShift,
+                                absentCount = calcAbsent,
+                                recordsMap = recMap
+                            )
+                        )
+                    }
+                }
+            }
+            resultList.sortByDescending { it.totalUnits }
+            mainHandler.post { onResult(resultList) }
+        }
     }
+
+    fun updateRemoteWorkerProfile(
+        targetDeviceId: String,
+        newName: String,
+        newPhone: String,
+        newCompany: String,
+        newRole: String,
+        onComplete: (Boolean) -> Unit
+    ) {
+        executor.execute {
+            val patch = JSONObject().apply {
+                put("name", newName.trim())
+                put("phone", newPhone.trim())
+                put("companyName", newCompany.trim())
+                put("role", newRole.trim())
+            }
+            val (code, _) = httpRequest("PATCH", "$RTDB_BASE_URL/workers/$targetDeviceId/profile.json", patch.toString())
+            mainHandler.post { onComplete(code in 200..299) }
+        }
+    }
+
+    private fun recordToJson(rec: HajriRecord): JSONObject {
+        return JSONObject().apply {
+            put("date", rec.date)
+            put("dayMarked", rec.dayMarked)
+            put("dayTime", rec.dayTime)
+            put("nightMarked", rec.nightMarked)
+            put("nightTime", rec.nightTime)
+            put("status", rec.status)
+            put("hajriUnits", rec.hajriUnits())
+            put("note", rec.note)
+        }
+    }
+
+    private fun httpRequest(method: String, urlStr: String, jsonBody: String?): Pair<Int, String?> {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                requestMethod = if (method == "PATCH") "POST" else method
+                if (method == "PATCH") {
+                    setRequestProperty("X-HTTP-Method-Override", "PATCH")
+                }
+                connectTimeout = 7000
+                readTimeout = 7000
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("User-Agent", "AutoHajriPro-V10.0-Firebase")
+                if (jsonBody != null) {
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                    OutputStreamWriter(outputStream, Charsets.UTF_8).use { it.write(jsonBody) }
+                }
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val resp = stream?.let { BufferedReader(InputStreamReader(it)).use { r -> r.readText() } }
+            Pair(code, resp)
+        } catch (_: Exception) {
+            Pair(-1, null)
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
+
+    fun startRealtimeListener() {}
+    fun stopRealtimeListener() {}
 
     companion object {
+        private const val PREFS_PROFILE = "auto_hajri_profile_v10"
+        const val RTDB_BASE_URL = "https://auto-hajri-default-rtdb.firebaseio.com"
+        const val FIRESTORE_BASE_URL = "https://firestore.googleapis.com/v1/projects/auto-hajri/databases/(default)/documents"
+
         @Volatile private var instance: FirebaseSyncManager? = null
         fun get(context: Context): FirebaseSyncManager = instance ?: synchronized(this) {
             instance ?: FirebaseSyncManager(context).also { instance = it }

@@ -11,17 +11,17 @@ android {
         applicationId = "com.autohajri.tracker"
         minSdk = 24
         targetSdk = 34
-        versionCode = 24
-        versionName = "9.3"
+        versionCode = 30
+        versionName = "10.0"
         manifestPlaceholders["appLabel"] = "Auto Hajri"
     }
 
     signingConfigs {
-        getByName("debug") {
-            storeFile = file("permanent-debug.keystore")
-            storePassword = "android"
-            keyAlias = "androiddebugkey"
-            keyPassword = "android"
+        create("permanentKey") {
+            storeFile = file("autohajri-permanent.keystore")
+            storePassword = "autohajri2020"
+            keyAlias = "autohajri_key"
+            keyPassword = "autohajri2020"
         }
     }
 
@@ -46,11 +46,11 @@ android {
 
     buildTypes {
         getByName("debug") {
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("permanentKey")
         }
         getByName("release") {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("permanentKey")
         }
     }
 
