@@ -11,9 +11,18 @@ android {
         applicationId = "com.autohajri.tracker"
         minSdk = 24
         targetSdk = 34
-        versionCode = 22
-        versionName = "8.12"
+        versionCode = 23
+        versionName = "9.2"
         manifestPlaceholders["appLabel"] = "Auto Hajri"
+    }
+
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("permanent-debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
     }
 
     buildFeatures {
@@ -36,8 +45,12 @@ android {
     }
 
     buildTypes {
-        release {
+        getByName("debug") {
+            signingConfig = signingConfigs.getByName("debug")
+        }
+        getByName("release") {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 
