@@ -186,9 +186,15 @@ class MainActivity : AppCompatActivity() {
             renderCalendar()
         }
 
+        NotificationHelper.ensureChannels(this)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            runCatching { requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 901) }
+        }
         AutoAbsentWorker.schedule(this)
         GuardianWorker.schedule(this)
         ShiftBoundaryAlarmReceiver.scheduleNextBoundaryPulse(this)
+        AutoHajriForegroundService.syncLiveNotification(this)
 
         findViewById<MaterialButton>(R.id.btnSetCurrentGps).setOnClickListener {
             ensurePermissionsAndRun {
@@ -1082,6 +1088,7 @@ class MainActivity : AppCompatActivity() {
 
         renderCalendar()
         masterDashboard?.renderCurrentTab()
+        AutoHajriForegroundService.syncLiveNotification(this)
     }
 
     /**

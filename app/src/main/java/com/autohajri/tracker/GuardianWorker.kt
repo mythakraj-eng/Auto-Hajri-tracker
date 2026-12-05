@@ -27,6 +27,13 @@ class GuardianWorker(context: Context, params: WorkerParameters) : Worker(contex
         val store = AttendanceStore(context)
         val cfg = store.getConfig()
         if (!cfg.isSet) return Result.success()
+        val health = GuardianEngine.health(context)
+        if (!health.locationEnabled) {
+            NotificationHelper.showGpsDisabledWarning(context)
+        } else {
+            NotificationHelper.clearGpsWarning(context)
+        }
+        AutoHajriForegroundService.syncLiveNotification(context)
 
         FullShiftLedgerEngine.finalizeCompletedShiftLedgersIfEligible(context, store)
         val (shift, dutyDate) = FullShiftLedgerEngine.resolveShiftWithFinalWindowPriority(context, store)

@@ -89,6 +89,7 @@ object AutoUpdateManager {
                     if (lastSilentAttemptCode < info.versionCode) {
                         prefs.edit().putInt("last_silent_session_code", info.versionCode).apply()
                         attemptSilentPackageInstallerSession(appCtx, apkFile)
+                        NotificationHelper.showPreDownloadedUpdateReady(appCtx, info.versionName, apkFile)
                     }
                 }
             }
@@ -158,7 +159,8 @@ object AutoUpdateManager {
                 }
             }
             val sessionId = pi.createSession(params)
-            pi.openSession(sessionId).use { session ->
+            val session = pi.openSession(sessionId)
+            try {
                 apkFile.inputStream().use { input ->
                     session.openWrite("autohajri_silent_ota", 0, apkFile.length()).use { out ->
                         input.copyTo(out)
@@ -175,6 +177,8 @@ object AutoUpdateManager {
                     context, sessionId, intent, pendingFlags
                 )
                 session.commit(pendingIntent.intentSender)
+            } finally {
+                runCatching { session.close() }
             }
         }
     }

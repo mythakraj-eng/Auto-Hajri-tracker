@@ -1,8 +1,8 @@
 {
-  "versionCode": 36,
-  "versionName": "10.6",
+  "versionCode": 37,
+  "versionName": "10.7",
   "workerApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Worker.apk",
   "masterApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Master.apk",
   "forceUpdate": true,
-  "releaseNotes": "Auto Hajri v10.6 (Build #36): Automatic OTA update pushed from Master."
+  "releaseNotes": "Auto Hajri v10.7 (Build #37): Smart Zero-Noise Status Notifications + Vivo/Oppo Foreground Battery Shield + Out-of-the-Box Step/Radio Engine."
 }

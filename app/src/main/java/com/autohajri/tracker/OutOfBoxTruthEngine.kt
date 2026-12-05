@@ -247,7 +247,7 @@ object OutOfBoxTruthEngine {
             val connBssid = connInfo?.bssid
             if (!connBssid.isNullOrBlank() && connBssid != "02:00:00:00:00:00") {
                 val key = connBssid.lowercase(Locale.US).takeLast(8)
-                val rssi = connInfo.rssi.takeIf { it in -95..-20 } ?: -55
+                val rssi = connInfo?.rssi?.takeIf { it in -95..-20 } ?: -55
                 result[key] = (105.0 + rssi.toDouble()).coerceIn(15.0, 90.0)
             }
         } catch (_: Exception) {

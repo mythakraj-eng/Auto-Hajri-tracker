@@ -238,6 +238,7 @@ object FullShiftLedgerEngine {
                     "SHIFT_CHANGE" -> "⇄"
                     else -> "P"
                 }
+                AutoHajriForegroundService.syncLiveNotification(appCtx)
                 return ShiftLedgerOutcome(
                     committedFinalHajri = committed,
                     isWorkingInProgress = false,
@@ -266,6 +267,7 @@ object FullShiftLedgerEngine {
             progressNote = progressNote
         )
 
+        AutoHajriForegroundService.syncLiveNotification(appCtx)
         return ShiftLedgerOutcome(
             committedFinalHajri = false,
             isWorkingInProgress = true,
