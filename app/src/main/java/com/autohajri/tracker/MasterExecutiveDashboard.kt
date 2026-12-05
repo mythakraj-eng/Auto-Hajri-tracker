@@ -1294,10 +1294,7 @@ class MasterExecutiveDashboard(
             .setMessage(
                 String.format(
                     Locale.US,
-                    "Kya aap apni Company Reference Location (%.5f, %.5f · %dm) sabhi workers ke phone par bhejna chahte hain?
-
-• Workers ko koi setting nahi karni padegi.
-• AI + Sensors + Silicon Step-Hub is reference ke aas-paas exact machine floor khud map karenge.",
+                    "Kya aap apni Company Reference Location (%.5f, %.5f · %dm) sabhi workers ke phone par bhejna chahte hain?\n\n• Workers ko koi setting nahi karni padegi.\n• AI + Sensors + Silicon Step-Hub is reference ke aas-paas exact machine floor khud map karenge.",
                     cfg.lat, cfg.lng, cfg.radiusMeters.toInt()
                 )
             )
