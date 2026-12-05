@@ -139,6 +139,8 @@ class MasterExecutiveDashboard(
         val status = todayRec?.status ?: "PRESENT"
         val badge = when (status) {
             "DOUBLE" -> "PP"
+            "WORKING" -> "⏳"
+            "WORKING_DOUBLE" -> "P⏳"
             "SHIFT_CHANGE" -> "⇄"
             "ABSENT" -> "A"
             else -> "P"
@@ -229,7 +231,7 @@ class MasterExecutiveDashboard(
         val prof = FirebaseSyncManager.get(activity).getLocalProfile()
         val list = if (workersList.isNotEmpty()) workersList else listOf(buildSelfFallbackWorkerNode())
         val totalWorkers = maxOf(list.size, installStats.workerUniqueInstalls)
-        val presentToday = list.count { it.todayStatus == "PRESENT" || it.todayStatus == "DOUBLE" || it.todayStatus == "SHIFT_CHANGE" }
+        val presentToday = list.count { it.todayStatus == "PRESENT" || it.todayStatus == "DOUBLE" || it.todayStatus == "SHIFT_CHANGE" || it.todayStatus == "WORKING" || it.todayStatus == "WORKING_DOUBLE" }
         val doubleToday = list.count { it.todayStatus == "DOUBLE" }
         val absentToday = list.count { it.todayStatus == "ABSENT" }
         val ratePct = if (list.isNotEmpty()) ((presentToday * 100) / list.size).coerceIn(0, 100) else 100
@@ -811,6 +813,8 @@ class MasterExecutiveDashboard(
                     val (bg, fg, mk) = when (rec?.status) {
                         "PRESENT" -> Triple("#ECFDF5", "#047857", "P")
                         "DOUBLE" -> Triple("#EEF2FF", "#3730A3", "PP")
+                        "WORKING" -> Triple("#E0F2FE", "#0369A1", "⏳")
+                        "WORKING_DOUBLE" -> Triple("#FEF3C7", "#B45309", "P⏳")
                         "SHIFT_CHANGE" -> Triple("#FEF3C7", "#92400E", "⇄")
                         "ABSENT" -> Triple("#FFE4E6", "#9F1239", "A")
                         else -> Triple("#F8FAFC", "#64748B", "·")

@@ -454,6 +454,8 @@ class FirebaseSyncManager private constructor(context: Context) {
                         val badge = when (status) {
                             "DOUBLE" -> "PP"
                             "PRESENT" -> "P"
+                            "WORKING" -> "⏳"
+                            "WORKING_DOUBLE" -> "P⏳"
                             "SHIFT_CHANGE" -> "⇄"
                             "ABSENT" -> "A"
                             else -> if (p.optBoolean("isResident", false)) "🏠" else "·"

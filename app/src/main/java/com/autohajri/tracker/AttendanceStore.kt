@@ -29,7 +29,7 @@ data class HajriRecord(
     fun hajriUnits(): Int {
         return when (status) {
             "DOUBLE" -> 2
-            "PRESENT", "SHIFT_CHANGE" -> 1
+            "PRESENT", "SHIFT_CHANGE", "WORKING_DOUBLE" -> 1
             else -> 0
         }
     }
@@ -129,10 +129,178 @@ class AttendanceStore(context: Context) {
     fun resolveShiftAndDutyDate(cal: Calendar = Calendar.getInstance()): Pair<String, String> =
         ShiftPolicy.resolve(cal)
 
+    /**
+     * V10.2: Updates today's record to live "WORKING" (⏳) or "WORKING_DOUBLE" (P⏳)
+     * while the 12-hour shift is in progress (before the Last-40-Minutes Final Commit window).
+     */
+    fun saveWorkingInProgressState(
+        dutyDate: String,
+        shift: String,
+        checkInTimeStr: String,
+        isDoubleInProgress: Boolean,
+        progressNote: String
+    ) {
+        synchronized(RECORD_LOCK) {
+            val existing = getRecord(dutyDate)
+            if (shift == "DAY" && existing?.dayMarked == true && existing.status != "WORKING") return
+            if (shift == "NIGHT" && existing?.nightMarked == true && existing.status != "WORKING" && existing.status != "WORKING_DOUBLE") return
+
+            val newStatus = if (isDoubleInProgress || existing?.dayMarked == true || existing?.nightMarked == true) {
+                "WORKING_DOUBLE"
+            } else {
+                "WORKING"
+            }
+            val dTime = if (shift == "DAY") {
+                existing?.dayTime?.ifBlank { checkInTimeStr } ?: checkInTimeStr
+            } else {
+                existing?.dayTime ?: ""
+            }
+            val nTime = if (shift == "NIGHT") {
+                existing?.nightTime?.ifBlank { checkInTimeStr } ?: checkInTimeStr
+            } else {
+                existing?.nightTime ?: ""
+            }
+            saveRecord(
+                HajriRecord(
+                    date = dutyDate,
+                    dayMarked = existing?.dayMarked == true,
+                    dayTime = dTime,
+                    nightMarked = existing?.nightMarked == true,
+                    nightTime = nTime,
+                    status = newStatus,
+                    note = progressNote
+                )
+            )
+        }
+    }
+
+    /**
+     * V10.2: Called when the worker reaches the Last-40-Minutes Final Commit Window
+     * (07:20 PM for Day Shift / 07:20 AM for Night Shift, or retroactive post-shift finalize)
+     * to permanently lock P (1 Hajri) or PP (2 Hajri Double Duty).
+     */
+    fun commitFinalVerifiedShift(
+        dutyDate: String,
+        shift: String,
+        checkInTimeStr: String,
+        cal: Calendar = Calendar.getInstance(),
+        sourceTag: String = "12H Full-Shift Verified"
+    ): Pair<Boolean, String> {
+        return synchronized(RECORD_LOCK) {
+            val existing = getRecord(dutyDate)
+            val timeNow = nowTimeStr(cal)
+            val effectiveInTime = checkInTimeStr.ifBlank { timeNow }
+
+            if (shift == "DAY" && existing?.dayMarked == true && existing.status != "WORKING" && existing.status != "WORKING_DOUBLE") {
+                return@synchronized false to "Day Shift already locked (${existing.dayTime})"
+            }
+            if (shift == "NIGHT" && existing?.nightMarked == true && existing.status != "WORKING" && existing.status != "WORKING_DOUBLE") {
+                return@synchronized false to "Night Shift already locked (${existing.nightTime})"
+            }
+
+            WifiAnchorHelper.learnCurrentWifiAnchor(appContext)
+            WorkEnvironmentClassifier.observeVerifiedWorkSample(appContext, this)
+
+            val yestCal = Calendar.getInstance().apply {
+                val parts = dutyDate.split("-").map { it.toInt() }
+                set(parts[0], parts[1] - 1, parts[2], 12, 0, 0)
+                add(Calendar.DAY_OF_MONTH, -1)
+            }
+            val yesterdayRec = getRecord(formatDate(yestCal))
+
+            val dayMarked = (existing?.dayMarked == true) || (shift == "DAY")
+            val dayTime = if (shift == "DAY") (existing?.dayTime?.ifBlank { effectiveInTime } ?: effectiveInTime) else (existing?.dayTime ?: "")
+            val nightMarked = (existing?.nightMarked == true) || (shift == "NIGHT")
+            val nightTime = if (shift == "NIGHT") (existing?.nightTime?.ifBlank { effectiveInTime } ?: effectiveInTime) else (existing?.nightTime ?: "")
+
+            val (newStatus, note) = when {
+                dayMarked && nightMarked -> {
+                    "DOUBLE" to "Double Hajri PP (24H Day + Night Full-Shift Verified · Locked @ $timeNow)"
+                }
+                shift == "DAY" && yesterdayRec?.nightMarked == true -> {
+                    "SHIFT_CHANGE" to "Shift Change ⇄ (Night ➔ Day Full-Shift Verified · Locked @ $timeNow)"
+                }
+                shift == "NIGHT" && yesterdayRec?.dayMarked == true && !dayMarked -> {
+                    "SHIFT_CHANGE" to "Shift Change ⇄ (Day ➔ Night Full-Shift Verified · Locked @ $timeNow)"
+                }
+                shift == "DAY" -> {
+                    "PRESENT" to "Day Shift P (08:00–20:00 · In: $dayTime · Final Locked @ $timeNow · $sourceTag)"
+                }
+                else -> {
+                    "PRESENT" to "Night Shift P (20:00–08:00 · In: $nightTime · Final Locked @ $timeNow · $sourceTag)"
+                }
+            }
+
+            saveRecord(
+                HajriRecord(
+                    date = dutyDate,
+                    dayMarked = dayMarked,
+                    dayTime = dayTime,
+                    nightMarked = nightMarked,
+                    nightTime = nightTime,
+                    status = newStatus,
+                    note = note
+                )
+            )
+            return@synchronized true to note
+        }
+    }
+
+    /**
+     * Reverts a tentative WORKING_DOUBLE (P⏳) back to clean single PRESENT (P)
+     * when a Company Room resident sleeps in their room or leaves after shift 1.
+     */
+    fun restoreSingleShiftFromCancelledDouble(dutyDate: String) {
+        synchronized(RECORD_LOCK) {
+            val existing = getRecord(dutyDate) ?: return
+            if (existing.dayMarked && !existing.nightMarked) {
+                saveRecord(
+                    existing.copy(
+                        nightTime = "",
+                        status = "PRESENT",
+                        note = "Day Shift P (08:00–20:00) · Night Room Rest / Handover Ignored (False PP Prevented)"
+                    )
+                )
+            } else if (existing.nightMarked && !existing.dayMarked) {
+                saveRecord(
+                    existing.copy(
+                        dayTime = "",
+                        status = "PRESENT",
+                        note = "Night Shift P (20:00–08:00) · Day Room Rest Ignored (False PP Prevented)"
+                    )
+                )
+            }
+        }
+    }
+
+    fun clearUnfinishedWorkingRecord(dutyDate: String) {
+        synchronized(RECORD_LOCK) {
+            val existing = getRecord(dutyDate) ?: return
+            if (existing.status == "WORKING" && !existing.dayMarked && !existing.nightMarked) {
+                database.delete(dutyDate)
+            }
+        }
+    }
+
     fun recordAutoArrival(
         cal: Calendar = Calendar.getInstance(),
         sourceTag: String = "GPS Dwell"
     ): Pair<Boolean, String> {
+        val outcome = FullShiftLedgerEngine.recordWorkFloorObservation(
+            context = appContext,
+            store = this,
+            location = null,
+            cal = cal,
+            sourceTag = sourceTag
+        )
+        if (outcome.committedFinalHajri || outcome.isWorkingInProgress) {
+            return outcome.committedFinalHajri to outcome.statusText
+        }
+        return false to outcome.statusText
+    }
+
+    @Suppress("unused")
+    private fun legacyImmediateArrivalUnused(cal: Calendar, sourceTag: String): Pair<Boolean, String> {
         return synchronized(RECORD_LOCK) {
             val (shift, dutyDate) = resolveShiftAndDutyDate(cal)
             val existing = getRecord(dutyDate)
@@ -238,12 +406,15 @@ class AttendanceStore(context: Context) {
                 Calendar.getInstance().apply { timeInMillis = nowMs }
             )
             val current = getRecord(dutyDate) ?: return@synchronized false to "No record"
-            // Protect Double-Duty (PP) workers who go home/room to prepare food & freshen up between shifts!
-            if (current.status == "DOUBLE" || (current.dayMarked && current.nightMarked)) {
-                return@synchronized false to "Double duty food/freshen-up break protected"
+            // If worker was only in tentative WORKING_DOUBLE (P⏳) during handover and left the factory (>350m),
+            // revert WORKING_DOUBLE back to single P so false PP never sticks!
+            if (current.status == "WORKING_DOUBLE" && rawDistanceMeters >= maxOf(350f, cfg.radiusMeters * 2.0f)) {
+                restoreSingleShiftFromCancelledDouble(dutyDate)
+                resetPresenceSessionForCurrentShift()
+                return@synchronized true to "Post-shift exit detected — kept single P (False PP prevented)"
             }
-            if (shift == "NIGHT" && current.dayMarked) {
-                return@synchronized false to "Double duty transition (Day -> Night food/freshen-up break) protected"
+            if (current.status == "DOUBLE" || (current.dayMarked && current.nightMarked)) {
+                return@synchronized false to "Verified Double Duty (PP) protected"
             }
             val shiftMarked = if (shift == "DAY") current.dayMarked else current.nightMarked
             if (!shiftMarked) return@synchronized false to "Shift not marked"
@@ -434,10 +605,23 @@ class AttendanceStore(context: Context) {
             return false to "Outside duty zone (${distanceMeters.toInt()}m)"
         }
 
-        val existing = getRecord(dutyDate)
-        val alreadyMarked = (shift == "DAY" && existing?.dayMarked == true) ||
-            (shift == "NIGHT" && existing?.nightMarked == true)
-        if (alreadyMarked) return false to "Current shift ($shift) already verified"
+        FullShiftLedgerEngine.finalizeCompletedShiftLedgersIfEligible(appContext, this)
+        val (activeShift, activeDutyDate) = FullShiftLedgerEngine.resolveShiftWithFinalWindowPriority(appContext, this)
+        val existing = getRecord(activeDutyDate)
+        val alreadyMarked = (activeShift == "DAY" && existing?.dayMarked == true && existing.status != "WORKING") ||
+            (activeShift == "NIGHT" && existing?.nightMarked == true && existing.status != "WORKING" && existing.status != "WORKING_DOUBLE")
+        if (alreadyMarked) return false to "Current shift ($activeShift) already locked (${existing?.status})"
+
+        if (existing?.status == "WORKING" || existing?.status == "WORKING_DOUBLE") {
+            val outcome = FullShiftLedgerEngine.recordWorkFloorObservation(
+                context = appContext,
+                store = this,
+                location = null,
+                cal = Calendar.getInstance(),
+                sourceTag = "12H Continuous Ledger"
+            )
+            return outcome.committedFinalHajri to outcome.statusText
+        }
 
         val firstSeenMs = prefs.getLong(entryKey, 0L)
         val firstSeenElapsed = prefs.getLong(elapsedKey, 0L)
@@ -503,6 +687,7 @@ class AttendanceStore(context: Context) {
     }
 
     fun markAutoAbsent(dateStr: String): Boolean {
+        FullShiftLedgerEngine.finalizeCompletedShiftLedgersIfEligible(appContext, this)
         return synchronized(RECORD_LOCK) {
             if (getRecord(dateStr) != null) return@synchronized false
             saveRecord(

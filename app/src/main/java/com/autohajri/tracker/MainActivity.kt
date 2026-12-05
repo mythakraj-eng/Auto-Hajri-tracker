@@ -977,6 +977,22 @@ class MainActivity : AppCompatActivity() {
         val boxNight = findViewById<LinearLayout>(R.id.boxNightShift)
 
         when (rec?.status) {
+            "WORKING" -> {
+                tvStatus.text = "Working… (12H Shift in Progress)"
+                tvStatus.setTextColor(Color.parseColor("#0284C7"))
+                tvDetail.text = rec.note
+                tvBadge.text = "WORKING ⏳"
+                tvBadge.setBackgroundResource(R.drawable.bg_pill_amber)
+                tvBadge.setTextColor(Color.parseColor("#92400E"))
+            }
+            "WORKING_DOUBLE" -> {
+                tvStatus.text = "Working Double Duty… (P + ⏳)"
+                tvStatus.setTextColor(Color.parseColor("#D97706"))
+                tvDetail.text = rec.note
+                tvBadge.text = "P + WORKING ⏳"
+                tvBadge.setBackgroundResource(R.drawable.bg_pill_indigo)
+                tvBadge.setTextColor(Color.parseColor("#3730A3"))
+            }
             "DOUBLE" -> {
                 tvStatus.text = "Double Hajri Verified (PP)"
                 tvStatus.setTextColor(Color.parseColor("#4F46E5"))
@@ -1145,6 +1161,8 @@ class MainActivity : AppCompatActivity() {
                     val (bgColor, txtColor, mark) = when (rec?.status) {
                         "PRESENT" -> Triple("#ECFDF5", "#047857", "P")
                         "DOUBLE" -> Triple("#EEF2FF", "#3730A3", "PP")
+                        "WORKING" -> Triple("#E0F2FE", "#0369A1", "⏳")
+                        "WORKING_DOUBLE" -> Triple("#FEF3C7", "#B45309", "P⏳")
                         "SHIFT_CHANGE" -> Triple("#FEF3C7", "#92400E", "⇄")
                         "ABSENT" -> Triple("#FFE4E6", "#9F1239", "A")
                         else -> if (isWeekOff) {
@@ -1277,8 +1295,16 @@ class MainActivity : AppCompatActivity() {
             val suffix = if (isWeekOff) "Weekly Off Day (Chutti)" else "Auto Hajri Chalu Hai — Duty par aate hi hajri lagegi"
             tv.text = "$dateStr  •  $suffix"
         } else {
-            val dayPart = if (rec.dayMarked) "Day (08–20): ✓ ${rec.dayTime}" else "Day (08–20): —"
-            val nightPart = if (rec.nightMarked) "Night (20–08): ✓ ${rec.nightTime}" else "Night (20–08): —"
+            val dayPart = when {
+                rec.dayMarked -> "Day (08–20): ✓ ${rec.dayTime}"
+                rec.status == "WORKING" && rec.dayTime.isNotBlank() -> "Day (08–20): ⏳ Working (${rec.dayTime} ➔ 07:20 PM)"
+                else -> "Day (08–20): —"
+            }
+            val nightPart = when {
+                rec.nightMarked -> "Night (20–08): ✓ ${rec.nightTime}"
+                (rec.status == "WORKING" || rec.status == "WORKING_DOUBLE") && rec.nightTime.isNotBlank() -> "Night (20–08): ⏳ Working (${rec.nightTime} ➔ 07:20 AM)"
+                else -> "Night (20–08): —"
+            }
             val units = "${rec.hajriUnits()} Hajri"
             tv.text = "$dateStr  •  ${rec.note} [$units]\n$dayPart   |   $nightPart"
         }

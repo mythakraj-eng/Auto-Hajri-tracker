@@ -28,12 +28,17 @@ class GuardianWorker(context: Context, params: WorkerParameters) : Worker(contex
         val cfg = store.getConfig()
         if (!cfg.isSet) return Result.success()
 
-        val (shift, dutyDate) = GuardianEngine.activeShiftAndDutyDate(context)
+        FullShiftLedgerEngine.finalizeCompletedShiftLedgersIfEligible(context, store)
+        val (shift, dutyDate) = FullShiftLedgerEngine.resolveShiftWithFinalWindowPriority(context, store)
         val rec = store.getRecord(dutyDate)
-        val shiftAlreadyMarked = (shift == "DAY" && rec?.dayMarked == true) ||
+        val isWorkingInProgress = rec?.status == "WORKING" || rec?.status == "WORKING_DOUBLE"
+        val inFinal40Window = FullShiftLedgerEngine.isInFinal40MinuteCommitWindow(shift)
+        val shiftAlreadyLocked = !isWorkingInProgress && (
+            (shift == "DAY" && rec?.dayMarked == true) ||
             (shift == "NIGHT" && rec?.nightMarked == true)
+        )
 
-        if (!shiftAlreadyMarked || GuardianEngine.checkpointDue(context)) {
+        if (!shiftAlreadyLocked || isWorkingInProgress || inFinal40Window || GuardianEngine.checkpointDue(context)) {
             sampleFreshLocation(context, store)
             if (GuardianEngine.shouldRequestHumanConfirmation(context, dutyDate, shift)) {
                 NotificationHelper.showConfirmationPrompt(context, shift, dutyDate)

@@ -50,8 +50,8 @@ class AutoAbsentWorker(
 
             val calendar = Calendar.getInstance()
             val minuteOfDay = calendar.get(Calendar.HOUR_OF_DAY) * 60 + calendar.get(Calendar.MINUTE)
-            val nearBoundary = minuteOfDay in (7 * 60 + 15)..(9 * 60) ||
-                minuteOfDay in (19 * 60 + 30)..(21 * 60)
+            val nearBoundary = minuteOfDay in (7 * 60)..(9 * 60 + 15) ||
+                minuteOfDay in (19 * 60 + 10)..(21 * 60 + 15)
             if (!nearBoundary) return
 
             val hasFine = ContextCompat.checkSelfPermission(
