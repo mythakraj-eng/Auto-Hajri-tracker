@@ -512,6 +512,10 @@ class AttendanceStore(context: Context) {
         if (age !in -120_000L..120_000L || fixElapsedMs <= 0L || elapsedAge !in 0L..120_000L) {
             return false to "Location fix is stale; waiting for a fresh GPS sample"
         }
+        prefs.edit()
+            .putString("last_live_lat", location.latitude.toString())
+            .putString("last_live_lng", location.longitude.toString())
+            .apply()
         val cfg = getConfig()
         if (!cfg.isSet) return false to "Duty location not configured"
 

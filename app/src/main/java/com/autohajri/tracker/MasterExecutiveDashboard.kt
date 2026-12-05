@@ -159,6 +159,11 @@ class MasterExecutiveDashboard(
             todayBadge = badge,
             inTime = todayRec?.dayTime?.ifBlank { todayRec.nightTime } ?: "08:00 AM",
             nightTime = todayRec?.nightTime ?: "",
+            lastLat = store.getConfig().lat,
+            lastLng = store.getConfig().lng,
+            dutyRadiusMeters = store.getConfig().radiusMeters,
+            remoteRefApplied = true,
+            shiftSteps = OutOfBoxTruthEngine.getShiftSteps(activity, dutyDate, store.resolveShiftAndDutyDate().first),
             distanceMeters = if (dist >= 0f) dist else 0f,
             insideZone = inZone,
             isResident = false,
@@ -721,8 +726,24 @@ class MasterExecutiveDashboard(
                 }
             }
         }
+        val btnLockRef = TextView(activity).apply {
+            text = "📍 Set Reference GPS"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            background = roundedRect("#D97706", dp(10))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.2f).apply {
+                setMargins(dp(4), 0, 0, 0)
+            }
+            setOnClickListener {
+                showRemoteWorkerReferenceLockDialog(w)
+            }
+        }
         actionRow.addView(btnCall)
         actionRow.addView(btnWa)
+        actionRow.addView(btnLockRef)
         pCard.addView(actionRow)
 
         val totalDays = maxOf(1, w.totalUnits + w.absentCount)
@@ -852,13 +873,15 @@ class MasterExecutiveDashboard(
             ).apply { setMargins(0, dp(12), 0, 0) }
         }
         aiCard.addView(TextView(activity).apply {
-            text = "🧠 Per-Worker 10-Sensor Habit AI (${w.aiScore}/100)"
+            text = "🧠 Out-of-the-Box Truth Engine (Silicon Step-Hub + Radio Wall-Shadow)"
             setTextColor(Color.parseColor("#0F172A"))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
             setTypeface(null, Typeface.BOLD)
         })
         aiCard.addView(TextView(activity).apply {
-            text = "${w.aiMode}\n• Today In: ${w.inTime} | Night: ${w.nightTime.ifBlank { "—" }} | Dist: ${w.distanceMeters.toInt()}m"
+            val refLabel = if (w.remoteRefApplied) "✓ Master Reference Seed Active (+ AI Learning)" else "Auto Seed Active"
+            val coordsStr = if (w.lastLat != 0.0) String.format(Locale.US, "%.5f, %.5f", w.lastLat, w.lastLng) else "Waiting GPS"
+            text = "• Silicon Shift Steps: ${w.shiftSteps} steps · $refLabel\n• Worker Live GPS: $coordsStr (${w.distanceMeters.toInt()}m from Floor Center)\n• ${w.aiMode}\n• Today In: ${w.inTime} | Night: ${w.nightTime.ifBlank { "—" }}"
             setTextColor(Color.parseColor("#475569"))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
             setPadding(0, dp(4), 0, 0)
@@ -1047,6 +1070,12 @@ class MasterExecutiveDashboard(
             Triple("📍", "Lock Current GPS as Company Duty Center", if (cfg.isSet) "Locked: ${String.format(Locale.US, "%.5f, %.5f", cfg.lat, cfg.lng)}" else "Tap to lock current GPS") to {
                 onLockGps()
             },
+            Triple("🌐", "Push Company Reference GPS to ALL Workers", "Remotely sets starting Reference Seed for all workers (+ AI Auto-Learn)") to {
+                showFleetReferencePushDialog()
+            },
+            Triple("⚡", "Live Engine Rules (Zero-APK Instant Hot-Update)", "Change Last-40m Commit, Food Break & Step Thresholds remotely via Firebase") to {
+                showLiveEngineRulesDialog()
+            },
             Triple("🧭", "Enter Company Lat / Lng Manually", "Set exact Google Maps coordinates") to {
                 onSetLatLng()
             },
@@ -1142,6 +1171,205 @@ class MasterExecutiveDashboard(
                 setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
             })
         }
+    }
+
+    private fun showRemoteWorkerReferenceLockDialog(w: FirebaseWorkerNode) {
+        val cfg = store.getConfig()
+        val hasWorkerLive = w.lastLat != 0.0 && w.lastLng != 0.0
+        val workerLiveStr = if (hasWorkerLive) {
+            String.format(Locale.US, "%.5f, %.5f", w.lastLat, w.lastLng)
+        } else "Not reported yet"
+        val masterCfgStr = if (cfg.isSet) {
+            String.format(Locale.US, "%.5f, %.5f", cfg.lat, cfg.lng)
+        } else "Not set on Master yet"
+
+        val options = arrayOf(
+            "📍 Use Worker's Current Live GPS ($workerLiveStr) as Reference",
+            "👑 Push My Master Company GPS ($masterCfgStr) as Reference",
+            "🧭 Enter Custom Google Maps Lat / Lng Reference"
+        )
+
+        AlertDialog.Builder(activity)
+            .setTitle("📍 Set Reference GPS for ${w.name}")
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> {
+                        if (!hasWorkerLive) {
+                            Toast.makeText(activity, "Worker live GPS abhi nahi aaya; Master GPS ya Custom Lat/Lng chunein", Toast.LENGTH_LONG).show()
+                        } else {
+                            FirebaseSyncManager.get(activity).pushRemoteReferenceLocationForWorker(
+                                w.deviceId, w.lastLat, w.lastLng, w.dutyRadiusMeters.coerceAtLeast(150f)
+                            ) { ok ->
+                                Toast.makeText(
+                                    activity,
+                                    if (ok) "Reference GPS locked for ${w.name}! AI Sensor Learning started." else "Firebase sync error",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                                refreshFirebaseData()
+                            }
+                        }
+                    }
+                    1 -> {
+                        if (!cfg.isSet) {
+                            Toast.makeText(activity, "Pehle Master App mein Company GPS lock karein", Toast.LENGTH_LONG).show()
+                        } else {
+                            FirebaseSyncManager.get(activity).pushRemoteReferenceLocationForWorker(
+                                w.deviceId, cfg.lat, cfg.lng, cfg.radiusMeters
+                            ) { ok ->
+                                Toast.makeText(
+                                    activity,
+                                    if (ok) "Master Reference GPS pushed to ${w.name}! AI Sensor Learning active." else "Firebase sync error",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                                refreshFirebaseData()
+                            }
+                        }
+                    }
+                    2 -> showCustomReferenceLatLngDialog(w)
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showCustomReferenceLatLngDialog(w: FirebaseWorkerNode) {
+        val layout = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(14), dp(20), dp(8))
+        }
+        val defaultLat = if (w.lastLat != 0.0) w.lastLat else store.getConfig().lat
+        val defaultLng = if (w.lastLng != 0.0) w.lastLng else store.getConfig().lng
+        val etLat = EditText(activity).apply {
+            hint = "Latitude (e.g. 21.17024)"
+            setText(if (defaultLat != 0.0) defaultLat.toString() else "")
+        }
+        val etLng = EditText(activity).apply {
+            hint = "Longitude (e.g. 72.83106)"
+            setText(if (defaultLng != 0.0) defaultLng.toString() else "")
+        }
+        val etRad = EditText(activity).apply {
+            hint = "Reference Radius in Meters (Default 150)"
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText(w.dutyRadiusMeters.toInt().coerceAtLeast(150).toString())
+        }
+        layout.addView(etLat)
+        layout.addView(etLng)
+        layout.addView(etRad)
+
+        AlertDialog.Builder(activity)
+            .setTitle("🧭 Custom Reference Seed for ${w.name}")
+            .setMessage("Yeh coordinate starting reference banega; iske aas-paas AI + Sensors khud exact work floor seekhenge:")
+            .setView(layout)
+            .setPositiveButton("Push Reference Seed") { _, _ ->
+                val lat = etLat.text.toString().trim().toDoubleOrNull()
+                val lng = etLng.text.toString().trim().toDoubleOrNull()
+                val rad = etRad.text.toString().trim().toFloatOrNull() ?: 150f
+                if (lat != null && lng != null && lat != 0.0 && lng != 0.0) {
+                    FirebaseSyncManager.get(activity).pushRemoteReferenceLocationForWorker(
+                        w.deviceId, lat, lng, rad.coerceIn(60f, 500f)
+                    ) { ok ->
+                        Toast.makeText(
+                            activity,
+                            if (ok) "Custom Reference GPS pushed to ${w.name}!" else "Failed to push reference",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        refreshFirebaseData()
+                    }
+                } else {
+                    Toast.makeText(activity, "Valid Latitude aur Longitude daalein", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showFleetReferencePushDialog() {
+        val cfg = store.getConfig()
+        if (!cfg.isSet) {
+            Toast.makeText(activity, "Pehle Master App mein 'Lock Current GPS' ya 'Enter Lat/Lng' se Company GPS set karein", Toast.LENGTH_LONG).show()
+            return
+        }
+        AlertDialog.Builder(activity)
+            .setTitle("🌐 Push Reference GPS to ALL Workers")
+            .setMessage(
+                String.format(
+                    Locale.US,
+                    "Kya aap apni Company Reference Location (%.5f, %.5f · %dm) sabhi workers ke phone par bhejna chahte hain?
+
+• Workers ko koi setting nahi karni padegi.
+• AI + Sensors + Silicon Step-Hub is reference ke aas-paas exact machine floor khud map karenge.",
+                    cfg.lat, cfg.lng, cfg.radiusMeters.toInt()
+                )
+            )
+            .setPositiveButton("Push to All Workers") { _, _ ->
+                FirebaseSyncManager.get(activity).broadcastFleetReferenceLocationToAllWorkers(
+                    cfg.lat, cfg.lng, cfg.radiusMeters
+                ) { ok ->
+                    Toast.makeText(
+                        activity,
+                        if (ok) "Company Reference GPS sabhi workers ke liye Firebase par update ho gaya!" else "Firebase sync error",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showLiveEngineRulesDialog() {
+        val rules = OutOfBoxTruthEngine.getLiveRules(activity)
+        val layout = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(14), dp(20), dp(8))
+        }
+        val etFinalMins = EditText(activity).apply {
+            hint = "Final Commit Window (Mins before 12h end, default 40)"
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText(rules.finalCommitRemainingMins.toString())
+        }
+        val etBreakMins = EditText(activity).apply {
+            hint = "Food/Bath Break Allowance Mins (default 120)"
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText(rules.protectedFoodBreakMins.toString())
+        }
+        val etBlackoutMins = EditText(activity).apply {
+            hint = "Shift Handover Blackout Mins (default 42)"
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText(rules.handoverBlackoutMins.toString())
+        }
+        val etMinSteps = EditText(activity).apply {
+            hint = "Min Silicon Shift Steps for Double Duty PP (default 180)"
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText(rules.minDoubleDutySteps.toString())
+        }
+        layout.addView(TextView(activity).apply { text = "Final Lock Minutes Remaining (Default 40m = 07:20):"; textSize = 11f })
+        layout.addView(etFinalMins)
+        layout.addView(TextView(activity).apply { text = "Protected Food/Bath Break Minutes (Default 120m):"; textSize = 11f })
+        layout.addView(etBreakMins)
+        layout.addView(TextView(activity).apply { text = "Handover Blackout Minutes After 8 PM (Default 42m):"; textSize = 11f })
+        layout.addView(etBlackoutMins)
+        layout.addView(TextView(activity).apply { text = "Min Silicon Shift Steps for Double Duty PP (Default 180):"; textSize = 11f })
+        layout.addView(etMinSteps)
+
+        AlertDialog.Builder(activity)
+            .setTitle("⚡ Live Engine Rules (Zero-APK Hot Update)")
+            .setMessage("Bina naya APK install kiye sabhi worker phones ke rules 5 second mein update karein:")
+            .setView(layout)
+            .setPositiveButton("Broadcast Live Rules") { _, _ ->
+                val fMins = etFinalMins.text.toString().toIntOrNull() ?: 40
+                val bMins = etBreakMins.text.toString().toIntOrNull() ?: 120
+                val hMins = etBlackoutMins.text.toString().toIntOrNull() ?: 42
+                val sSteps = etMinSteps.text.toString().toIntOrNull() ?: 180
+                FirebaseSyncManager.get(activity).broadcastLiveEngineRules(fMins, bMins, hMins, sSteps) { ok ->
+                    Toast.makeText(
+                        activity,
+                        if (ok) "Live Rules sabhi worker phones ke liye Firebase par push ho gaye!" else "Failed to push rules",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun showEditWorkerDialog(w: FirebaseWorkerNode) {

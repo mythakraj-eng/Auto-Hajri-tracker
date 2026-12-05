@@ -128,11 +128,20 @@ object WorkEnvironmentClassifier {
             val diff = workMean[k] - restMean[k]
             val denom = (workVar[k] + restVar[k]).coerceAtLeast(1e-4)
             val fisher = (diff * diff) / denom
+            // V10.3 Real-World Non-Gimmicky Priors:
+            // High weight on Micro-GPS (0), Pocket Motion RMS (4), Tilt Posture (3),
+            // Covered-Pocket vs Dark-Room Lux/Proximity (5, 6), and Charger State (8).
+            // Near-zero weight on gimmicky Battery Temp (9) and static Magnetic uT (1).
             val coldStartPrior = when (k) {
-                0 -> 1.4
-                1 -> 1.1
-                2 -> 1.3
-                4 -> 1.4
+                0 -> 1.8 // Micro-GPS work vs room cluster
+                3 -> 1.5 // Tilt angle (pocket posture vs flat bed)
+                4 -> 1.9 // Pocket motion RMS vs dead-still bed
+                5 -> 1.3 // Ambient Light Lux
+                6 -> 1.4 // Pocket Proximity cover
+                8 -> 1.6 // Charger plugged-in sleep indicator
+                2 -> 0.8 // Dynamic Magnetic jitter only
+                1 -> 0.15 // Static Magnetic uT down-weighted (iron bed protection)
+                9 -> 0.05 // Battery Temp °C down-weighted (weather/charging protection)
                 else -> 0.5
             }
             weights[k] = if (workCount >= 3 && restCount >= 3) {
@@ -161,7 +170,7 @@ object WorkEnvironmentClassifier {
 
         var contrastiveScore = ((workSim / (workSim + restSim).coerceAtLeast(1e-6)) * 100.0).toInt()
 
-        if (raw.vibrationRms >= 0.09 || raw.magJitter >= 1.5 || raw.magMean >= 55.0 || raw.magMean <= 34.0) {
+        if (raw.vibrationRms >= 0.09 || (raw.magJitter >= 1.8 && raw.vibrationRms >= 0.05)) {
             contrastiveScore = maxOf(contrastiveScore, 68)
         }
 

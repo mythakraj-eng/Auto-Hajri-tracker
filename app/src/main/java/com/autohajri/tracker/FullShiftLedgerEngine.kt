@@ -138,16 +138,20 @@ object FullShiftLedgerEngine {
             )
         }
 
-        // Evaluate 10-Sensor Habit AI & Spatial RL Voxel to check if worker is actually on Work Floor vs Company Room
+        // Evaluate Non-Gimmicky 5-Signal Habit AI + Spatial RL Voxel + OutOfBoxTruthEngine (Silicon Step-Hub & Radio Wall-Shadow)
+        val rules = OutOfBoxTruthEngine.getLiveRules(appCtx)
         val env = WorkEnvironmentClassifier.analyzeEnvironment(appCtx, store, location)
-        val wifiMatched = WifiAnchorHelper.isConnectedToAnchoredWifi(appCtx)
+        val oob = OutOfBoxTruthEngine.sampleAndEvaluate(appCtx, dutyDate, shift, env)
+        val wifiMatched = WifiAnchorHelper.isConnectedToAnchoredWifi(appCtx) || oob.isSwarmFloorConfirmed
         val rlDec = if (location != null) {
             SpatialReinforcementEngine.observeAndEvaluate(appCtx, store, location, wifiMatched)
         } else null
 
         val isRoomSleepOrRest = env.darkRoomVeto ||
-            (rlDec?.cellZoneType == "COMPANY_ROOM" && !env.isWorkFloorConfirmed) ||
-            (isSecondShiftForDouble && env.score < 56 && !wifiMatched && env.vibrationRms < 0.04 && env.magneticJitter < 0.9)
+            oob.isSiliconStepSleepingRoom ||
+            (oob.isRadioWallShadowInRoom && !oob.isSiliconStepActiveWork) ||
+            (rlDec?.cellZoneType == "COMPANY_ROOM" && !env.isWorkFloorConfirmed && !oob.isSiliconStepActiveWork) ||
+            (isSecondShiftForDouble && env.score < 54 && !wifiMatched && !oob.isSiliconStepActiveWork && env.vibrationRms < 0.04)
 
         val key = "ledger_${dutyDate}_$shift"
         val ledger = loadOrInitLedger(prefs, key, shift, dutyDate, nowMs, isRoomSleepOrRest)
@@ -216,7 +220,8 @@ object FullShiftLedgerEngine {
                 480
             }
 
-            if (effectiveDutyMinutes >= minRequiredForCommit || workSlots >= 8) {
+            val stepVerifiedAcrossDoze = oob.isSiliconStepActiveWork && spanMinutes >= 360
+            if (effectiveDutyMinutes >= minRequiredForCommit || workSlots >= 8 || stepVerifiedAcrossDoze) {
                 ledger.put("committed", true)
                 saveLedger(prefs, key, ledger)
                 val hoursStr = String.format(Locale.US, "%.1fh", (spanMinutes.coerceAtLeast(640)) / 60.0)
@@ -317,7 +322,9 @@ object FullShiftLedgerEngine {
                 val effMins = spanMins + (if (isDouble) PROTECTED_FOOD_BREAK_MINUTES else 60)
                 val roomDominated = isDouble && (roomSlots > workSlots && roomSlots >= 4)
 
-                if (!roomDominated && ((stayedNearEnd && effMins >= 460) || workSlots >= 8)) {
+                val shiftSteps = OutOfBoxTruthEngine.getShiftSteps(appCtx, dStr, sh)
+                val stepBridgeOk = shiftSteps >= OutOfBoxTruthEngine.getLiveRules(appCtx).minDoubleDutySteps && stayedNearEnd
+                if (!roomDominated && ((stayedNearEnd && effMins >= 460) || workSlots >= 8 || stepBridgeOk)) {
                     ledger.put("committed", true)
                     saveLedger(prefs, key, ledger)
                     val firstTimeStr = ledger.optString("firstWorkTimeStr", if (sh == "DAY") "08:05 AM" else "08:15 PM")

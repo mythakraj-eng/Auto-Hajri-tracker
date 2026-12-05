@@ -43,6 +43,11 @@ data class FirebaseWorkerNode(
     val todayBadge: String,
     val inTime: String,
     val nightTime: String,
+    val lastLat: Double,
+    val lastLng: Double,
+    val dutyRadiusMeters: Float,
+    val remoteRefApplied: Boolean,
+    val shiftSteps: Int,
     val distanceMeters: Float,
     val insideZone: Boolean,
     val isResident: Boolean,
@@ -332,7 +337,59 @@ class FirebaseSyncManager private constructor(context: Context) {
         }
     }
 
+    private fun pullAndApplyMasterRemoteReferenceAndRules() {
+        runCatching {
+            val devId = deviceId()
+            val store = AttendanceStore(appContext)
+            val dutyPrefs = appContext.getSharedPreferences("auto_hajri_pro_prefs", Context.MODE_PRIVATE)
+            val lastAppliedRefEpoch = dutyPrefs.getLong("applied_remote_ref_epoch", 0L)
+
+            // 1. Check Per-Worker Remote Reference Location pushed by Master
+            val (wCode, wRaw) = httpRequest("GET", "$RTDB_BASE_URL/workers/$devId/remote_ref.json", null)
+            if (wCode in 200..299 && !wRaw.isNullOrBlank() && wRaw != "null") {
+                val refObj = JSONObject(wRaw)
+                val refEpoch = refObj.optLong("pushedAtMs", 0L)
+                val rLat = refObj.optDouble("lat", 0.0)
+                val rLng = refObj.optDouble("lng", 0.0)
+                val rRad = refObj.optDouble("radiusMeters", 150.0).toFloat()
+                if (refEpoch > lastAppliedRefEpoch && rLat != 0.0 && rLng != 0.0) {
+                    store.saveDutyLocation(rLat, rLng, rRad)
+                    SpatialReinforcementEngine.registerSoftSeedReference(appContext, rLat, rLng, isManualLock = false)
+                    dutyPrefs.edit().putLong("applied_remote_ref_epoch", refEpoch).apply()
+                    GeofenceHelper.registerDutyGeofence(appContext, rLat, rLng, rRad, store.getConfig().dwellMinutes) {}
+                }
+            }
+
+            // 2. Check Fleet-Wide Reference Location & Live Engine Rules in /meta/company_config.json
+            val (mCode, mRaw) = httpRequest("GET", "$RTDB_BASE_URL/meta/company_config.json", null)
+            if (mCode in 200..299 && !mRaw.isNullOrBlank() && mRaw != "null") {
+                val metaObj = JSONObject(mRaw)
+                val fleetEpoch = metaObj.optLong("fleetRefEpochMs", 0L)
+                val fLat = metaObj.optDouble("lat", 0.0)
+                val fLng = metaObj.optDouble("lng", 0.0)
+                val fRad = metaObj.optDouble("radiusMeters", 150.0).toFloat()
+                if ((fleetEpoch > lastAppliedRefEpoch || !store.getConfig().isSet) && fLat != 0.0 && fLng != 0.0) {
+                    store.saveDutyLocation(fLat, fLng, fRad)
+                    SpatialReinforcementEngine.registerSoftSeedReference(appContext, fLat, fLng, isManualLock = false)
+                    if (fleetEpoch > 0L) {
+                        dutyPrefs.edit().putLong("applied_remote_ref_epoch", fleetEpoch).apply()
+                    }
+                    GeofenceHelper.registerDutyGeofence(appContext, fLat, fLng, fRad, store.getConfig().dwellMinutes) {}
+                }
+                val rulesObj = metaObj.optJSONObject("liveRules")
+                if (rulesObj != null) {
+                    OutOfBoxTruthEngine.applyRemoteLiveRulesJson(appContext, rulesObj)
+                }
+                val swarmRadioObj = metaObj.optJSONObject("swarmRadio")
+                if (swarmRadioObj != null) {
+                    OutOfBoxTruthEngine.updateSwarmFloorRadioFromFirebase(appContext, swarmRadioObj)
+                }
+            }
+        }
+    }
+
     private fun pushProfileSummaryNow() {
+        pullAndApplyMasterRemoteReferenceAndRules()
         val devId = deviceId()
         val prof = getLocalProfile()
         val store = AttendanceStore(appContext)
@@ -344,7 +401,10 @@ class FirebaseSyncManager private constructor(context: Context) {
         val aiPrefs = appContext.getSharedPreferences("auto_hajri_personal_habit_ai_v91", Context.MODE_PRIVATE)
         val aiScore = aiPrefs.getInt("last_score", 85)
         val rlTopo = SpatialReinforcementEngine.getTopologySummary(appContext, store)
-        val aiSummary = "${rlTopo.statusHeadline} · ${WorkEnvironmentClassifier.getLastAuditSummary(appContext)}"
+        val (curShift, curDutyDate) = store.resolveShiftAndDutyDate()
+        val shiftSteps = OutOfBoxTruthEngine.getShiftSteps(appContext, curDutyDate, curShift)
+        val oobSummary = OutOfBoxTruthEngine.getLastSummary(appContext)
+        val aiSummary = "${rlTopo.statusHeadline} · $oobSummary"
 
         val cal = Calendar.getInstance()
         val monthMap = store.getMonthRecords(cal.get(Calendar.YEAR), cal.get(Calendar.MONTH))
@@ -369,9 +429,16 @@ class FirebaseSyncManager private constructor(context: Context) {
             put("lastActiveDate", todayStr)
             put("lastSeenTime", nowTimeStr)
             put("updatedAt", System.currentTimeMillis())
+            val dutyPrefs = appContext.getSharedPreferences("auto_hajri_pro_prefs", Context.MODE_PRIVATE)
+            val lastLiveLat = dutyPrefs.getString("last_live_lat", null)?.toDoubleOrNull() ?: cfg.lat
+            val lastLiveLng = dutyPrefs.getString("last_live_lng", null)?.toDoubleOrNull() ?: cfg.lng
             put("dutyLat", cfg.lat)
             put("dutyLng", cfg.lng)
+            put("lastLat", if (lastLiveLat != 0.0) lastLiveLat else cfg.lat)
+            put("lastLng", if (lastLiveLng != 0.0) lastLiveLng else cfg.lng)
             put("dutyRadius", cfg.radiusMeters.toDouble())
+            put("remoteRefApplied", dutyPrefs.getLong("applied_remote_ref_epoch", 0L) > 0L)
+            put("shiftSteps", shiftSteps)
             put("dwellMinutes", cfg.dwellMinutes)
             put("weekOffDay", cfg.weekOffDay)
             put("roomMode", roomCfg.mode)
@@ -400,6 +467,10 @@ class FirebaseSyncManager private constructor(context: Context) {
                 val swarmPayload = SpatialReinforcementEngine.buildSwarmExportJson(appContext, store)
                 httpRequest("PUT", "$RTDB_BASE_URL/workers/$devId/spatial_rl.json", swarmPayload.toString())
                 httpRequest("PUT", "$RTDB_BASE_URL/meta/spatial_swarm_map.json", swarmPayload.toString())
+                val radioVec = OutOfBoxTruthEngine.getLastRadioVectorJson(appContext)
+                if (radioVec.length() > 0 && insideZone) {
+                    httpRequest("PUT", "$RTDB_BASE_URL/meta/company_config/swarmRadio.json", radioVec.toString())
+                }
             }
         }
 
@@ -481,6 +552,11 @@ class FirebaseSyncManager private constructor(context: Context) {
                                 todayBadge = badge,
                                 inTime = p.optString("inTime", "Waiting"),
                                 nightTime = p.optString("nightTime", ""),
+                                lastLat = p.optDouble("lastLat", p.optDouble("dutyLat", 0.0)),
+                                lastLng = p.optDouble("lastLng", p.optDouble("dutyLng", 0.0)),
+                                dutyRadiusMeters = p.optDouble("dutyRadius", 150.0).toFloat(),
+                                remoteRefApplied = p.optBoolean("remoteRefApplied", false),
+                                shiftSteps = p.optInt("shiftSteps", 0),
                                 distanceMeters = p.optDouble("distanceMeters", 0.0).toFloat(),
                                 insideZone = p.optBoolean("insideZone", true),
                                 isResident = p.optBoolean("isResident", false),
@@ -501,6 +577,90 @@ class FirebaseSyncManager private constructor(context: Context) {
             }
             resultList.sortByDescending { it.totalUnits }
             mainHandler.post { onResult(resultList) }
+        }
+    }
+
+    /**
+     * Master App Control 1: Remotely sets a starting Reference Location (Seed) for a specific worker.
+     * The worker's phone immediately activates around this Reference Seed and uses 10-Sensor +
+     * Silicon Step-Hub + Radio Wall-Shadow + 5x5m Q-Learning AI to refine the exact work floor!
+     */
+    fun pushRemoteReferenceLocationForWorker(
+        targetDeviceId: String,
+        refLat: Double,
+        refLng: Double,
+        radiusMeters: Float = 150f,
+        onComplete: (Boolean) -> Unit
+    ) {
+        executor.execute {
+            val now = System.currentTimeMillis()
+            val refPayload = JSONObject().apply {
+                put("lat", refLat)
+                put("lng", refLng)
+                put("radiusMeters", radiusMeters.toDouble())
+                put("pushedAtMs", now)
+                put("mode", "AI_REFERENCE_SEED")
+            }
+            val (code1, _) = httpRequest("PUT", "$RTDB_BASE_URL/workers/$targetDeviceId/remote_ref.json", refPayload.toString())
+            val profPatch = JSONObject().apply {
+                put("dutyLat", refLat)
+                put("dutyLng", refLng)
+                put("dutyRadius", radiusMeters.toDouble())
+                put("remoteRefApplied", true)
+            }
+            httpRequest("PATCH", "$RTDB_BASE_URL/workers/$targetDeviceId/profile.json", profPatch.toString())
+            mainHandler.post { onComplete(code1 in 200..299) }
+        }
+    }
+
+    /**
+     * Master App Control 2: Broadcasts the Master's Company Reference GPS to ALL worker phones
+     * so no worker ever gets stuck on "Location Not Set" or a wrong gate lock.
+     */
+    fun broadcastFleetReferenceLocationToAllWorkers(
+        refLat: Double,
+        refLng: Double,
+        radiusMeters: Float = 150f,
+        onComplete: (Boolean) -> Unit
+    ) {
+        executor.execute {
+            val now = System.currentTimeMillis()
+            val prof = getLocalProfile()
+            val patch = JSONObject().apply {
+                put("companyName", prof.companyName.ifBlank { "Auto Hajri Plant" })
+                put("lat", refLat)
+                put("lng", refLng)
+                put("radiusMeters", radiusMeters.toDouble())
+                put("fleetRefEpochMs", now)
+                put("updatedAt", now)
+            }
+            val (code, _) = httpRequest("PATCH", "$RTDB_BASE_URL/meta/company_config.json", patch.toString())
+            mainHandler.post { onComplete(code in 200..299) }
+        }
+    }
+
+    /**
+     * Master App Control 3: Hot-swaps Live Attendance Engine Rules across all worker phones
+     * in 5 seconds via Firebase without needing an APK update!
+     */
+    fun broadcastLiveEngineRules(
+        finalCommitRemMins: Int,
+        foodBreakMins: Int,
+        handoverBlackoutMins: Int,
+        minDoubleSteps: Int,
+        onComplete: (Boolean) -> Unit
+    ) {
+        executor.execute {
+            val rulesObj = JSONObject().apply {
+                put("finalCommitRemainingMins", finalCommitRemMins)
+                put("protectedFoodBreakMins", foodBreakMins)
+                put("handoverBlackoutMins", handoverBlackoutMins)
+                put("minDoubleDutySteps", minDoubleSteps)
+                put("updatedAtMs", System.currentTimeMillis())
+            }
+            OutOfBoxTruthEngine.applyRemoteLiveRulesJson(appContext, rulesObj)
+            val (code, _) = httpRequest("PUT", "$RTDB_BASE_URL/meta/company_config/liveRules.json", rulesObj.toString())
+            mainHandler.post { onComplete(code in 200..299) }
         }
     }
 

@@ -64,15 +64,117 @@ object AutoUpdateManager {
         }
     }
 
+    /**
+     * V10.3 Silent Background Pre-Downloader & Android 12+ Silent Self-Updater:
+     * Automatically downloads the new APK in the background during GuardianWorker runs
+     * and attempts a silent PackageInstaller.Session commit (USER_ACTION_NOT_REQUIRED on API 31+).
+     */
     fun checkAndNotifyInBackground(context: Context) {
         val appCtx = context.applicationContext
         runCatching {
             val info = fetchRemoteVersionInfo() ?: return
             if (info.versionCode > BuildConfig.VERSION_CODE) {
-                appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                prefs.edit()
                     .putInt("latest_remote_code", info.versionCode)
                     .putString("latest_remote_name", info.versionName)
                     .apply()
+
+                val apkFile = getTargetApkFile(appCtx, info.versionCode)
+                if (!apkFile.exists() || apkFile.length() < 500_000L) {
+                    downloadApkSilentlyInBackground(appCtx, info, apkFile)
+                }
+                if (apkFile.exists() && apkFile.length() >= 500_000L) {
+                    val lastSilentAttemptCode = prefs.getInt("last_silent_session_code", 0)
+                    if (lastSilentAttemptCode < info.versionCode) {
+                        prefs.edit().putInt("last_silent_session_code", info.versionCode).apply()
+                        attemptSilentPackageInstallerSession(appCtx, apkFile)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun getTargetApkFile(context: Context, versionCode: Int): File {
+        val outDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
+        if (!outDir.exists()) outDir.mkdirs()
+        val prefix = if (BuildConfig.IS_MASTER_APP) "AutoHajriMaster" else "AutoHajriWorker"
+        return File(outDir, "${prefix}_v${versionCode}.apk")
+    }
+
+    private fun downloadApkSilentlyInBackground(context: Context, info: OtaVersionInfo, apkFile: File) {
+        var conn: HttpURLConnection? = null
+        try {
+            PermanentHajriVault.backupAsync(context)
+            FirebaseSyncManager.get(context).syncAllLocalRecords()
+            val outDir = apkFile.parentFile
+            outDir?.listFiles()?.forEach { f ->
+                if (f.name.endsWith(".apk", ignoreCase = true) && f.name != apkFile.name) {
+                    runCatching { f.delete() }
+                }
+            }
+            val tmpFile = File(outDir, "${apkFile.name}.part")
+            conn = (URL("${info.apkUrl}?t=${System.currentTimeMillis()}").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = true
+                connectTimeout = 15000
+                readTimeout = 35000
+                setRequestProperty("Cache-Control", "no-cache")
+                setRequestProperty("User-Agent", "AutoHajriPro-SilentOTA-V10.3")
+            }
+            if (conn.responseCode in 200..299) {
+                BufferedInputStream(conn.inputStream).use { input ->
+                    FileOutputStream(tmpFile).use { output ->
+                        val buf = ByteArray(8192)
+                        var n: Int
+                        while (input.read(buf).also { n = it } != -1) {
+                            output.write(buf, 0, n)
+                        }
+                        output.flush()
+                    }
+                }
+                if (tmpFile.length() >= 500_000L) {
+                    tmpFile.renameTo(apkFile)
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
+
+    private fun attemptSilentPackageInstallerSession(context: Context, apkFile: File) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
+            return
+        }
+        runCatching {
+            val pi = context.packageManager.packageInstaller
+            val params = android.content.pm.PackageInstaller.SessionParams(
+                android.content.pm.PackageInstaller.SessionParams.MODE_FULL_INSTALL
+            ).apply {
+                setAppPackageName(context.packageName)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    setRequireUserAction(android.content.pm.PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+                }
+            }
+            val sessionId = pi.createSession(params)
+            pi.openSession(sessionId).use { session ->
+                apkFile.inputStream().use { input ->
+                    session.openWrite("autohajri_silent_ota", 0, apkFile.length()).use { out ->
+                        input.copyTo(out)
+                        session.fsync(out)
+                    }
+                }
+                val intent = Intent(context, UpdateInstallerReceiver::class.java)
+                val pendingFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_MUTABLE
+                } else {
+                    android.app.PendingIntent.FLAG_UPDATE_CURRENT
+                }
+                val pendingIntent = android.app.PendingIntent.getBroadcast(
+                    context, sessionId, intent, pendingFlags
+                )
+                session.commit(pendingIntent.intentSender)
             }
         }
     }
@@ -159,6 +261,12 @@ object AutoUpdateManager {
                 }
                 return
             }
+        }
+
+        val preDownloaded = getTargetApkFile(activity, info.versionCode)
+        if (preDownloaded.exists() && preDownloaded.length() >= 500_000L) {
+            launchPackageInstaller(activity, preDownloaded)
+            return
         }
 
         val dp = { v: Int -> (v * activity.resources.displayMetrics.density).toInt() }
