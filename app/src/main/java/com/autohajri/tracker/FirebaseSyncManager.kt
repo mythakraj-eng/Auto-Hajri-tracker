@@ -48,6 +48,9 @@ data class FirebaseWorkerNode(
     val isResident: Boolean,
     val aiScore: Int,
     val aiMode: String,
+    val rlDriftMeters: Float,
+    val rlConfidencePct: Int,
+    val rlWorkVoxels: Int,
     val totalUnits: Int,
     val doubleCount: Int,
     val shiftChangeCount: Int,
@@ -116,22 +119,6 @@ class FirebaseSyncManager private constructor(context: Context) {
         if (BuildConfig.IS_MASTER_APP) {
             broadcastMasterCompanyConfig(cleanCompany)
         }
-        CompanyConsensusEngine.submitAndVerifyCompanyAsync(appContext, cleanCompany)
-    }
-
-    fun applyConfirmedCompanyFromConsensus(confirmedCompany: String, clusterKey: String = "") {
-        val clean = confirmedCompany.trim()
-        if (clean.isBlank() || clean.equals("Auto Hajri Plant", ignoreCase = true)) return
-        val existing = prefs.getString("company_name", "") ?: ""
-        val alreadyConfirmed = prefs.getBoolean("company_confirmed_v10", false)
-        if (existing == clean && alreadyConfirmed) return
-        prefs.edit()
-            .putString("company_name", clean)
-            .putBoolean("company_confirmed_v10", true)
-            .putString("company_cluster_key", clusterKey)
-            .apply()
-        PermanentHajriVault.backupAsync(appContext)
-        syncAllLocalRecords()
     }
 
     fun syncProfile(name: String, phone: String) {
@@ -191,6 +178,21 @@ class FirebaseSyncManager private constructor(context: Context) {
                                 company = "$area Industrial Unit"
                             }
                         }
+                    }
+                }
+            }
+
+            val (_, swarmRaw) = httpRequest("GET", "$RTDB_BASE_URL/meta/spatial_swarm_map.json", null)
+            if (!swarmRaw.isNullOrBlank() && swarmRaw != "null") {
+                runCatching {
+                    val swarmObj = JSONObject(swarmRaw)
+                    val store = AttendanceStore(appContext)
+                    SpatialReinforcementEngine.mergeSwarmConsensusFromFirebase(appContext, store, swarmObj)
+                    val sLat = swarmObj.optDouble("convergedLat", 0.0)
+                    val sLng = swarmObj.optDouble("convergedLng", 0.0)
+                    if (sLat != 0.0 && sLng != 0.0) {
+                        masterLat = sLat
+                        masterLng = sLng
                     }
                 }
             }
@@ -293,7 +295,6 @@ class FirebaseSyncManager private constructor(context: Context) {
             if (restoredRecords > 0 || restoredProfile) {
                 PermanentHajriVault.backupAsync(appContext)
             }
-            CompanyConsensusEngine.syncConfirmedCompanyForThisDevice(appContext, force = true)
             mainHandler.post { onRestored?.invoke(restoredRecords, restoredProfile) }
         }
     }
@@ -312,7 +313,6 @@ class FirebaseSyncManager private constructor(context: Context) {
     fun syncAllLocalRecords() {
         executor.execute {
             runCatching {
-                CompanyConsensusEngine.syncConfirmedCompanyForThisDevice(appContext)
                 pushProfileSummaryNow()
                 val devId = deviceId()
                 val db = LocalAttendanceDatabase(appContext)
@@ -343,7 +343,8 @@ class FirebaseSyncManager private constructor(context: Context) {
         val roomCfg = CompanyRoomGuard.getConfig(appContext)
         val aiPrefs = appContext.getSharedPreferences("auto_hajri_personal_habit_ai_v91", Context.MODE_PRIVATE)
         val aiScore = aiPrefs.getInt("last_score", 85)
-        val aiSummary = WorkEnvironmentClassifier.getLastAuditSummary(appContext)
+        val rlTopo = SpatialReinforcementEngine.getTopologySummary(appContext, store)
+        val aiSummary = "${rlTopo.statusHeadline} · ${WorkEnvironmentClassifier.getLastAuditSummary(appContext)}"
 
         val cal = Calendar.getInstance()
         val monthMap = store.getMonthRecords(cal.get(Calendar.YEAR), cal.get(Calendar.MONTH))
@@ -379,9 +380,11 @@ class FirebaseSyncManager private constructor(context: Context) {
             put("insideZone", insideZone)
             put("aiScore", aiScore)
             put("aiMode", aiSummary)
-            put("wifiBssid", WifiAnchorHelper.currentConnectedBssid(appContext) ?: "")
-            put("companyConfirmed", prefs.getBoolean("company_confirmed_v10", false))
-            put("companyClusterKey", prefs.getString("company_cluster_key", "") ?: "")
+            put("rlDriftMeters", rlTopo.driftCorrectedMeters.toDouble())
+            put("rlConfidencePct", rlTopo.confidencePct)
+            put("rlWorkVoxels", rlTopo.coreWorkVoxelCount)
+            put("seedLat", rlTopo.seedLat)
+            put("seedLng", rlTopo.seedLng)
             put("todayStatus", todayRec?.status ?: "WAITING")
             put("inTime", todayRec?.dayTime?.ifBlank { todayRec.nightTime } ?: "Waiting")
             put("nightTime", todayRec?.nightTime ?: "")
@@ -392,6 +395,13 @@ class FirebaseSyncManager private constructor(context: Context) {
         }
 
         httpRequest("PUT", "$RTDB_BASE_URL/workers/$devId/profile.json", profileJson.toString())
+        if (cfg.isSet && rlTopo.totalReinforcedSamples >= 2) {
+            runCatching {
+                val swarmPayload = SpatialReinforcementEngine.buildSwarmExportJson(appContext, store)
+                httpRequest("PUT", "$RTDB_BASE_URL/workers/$devId/spatial_rl.json", swarmPayload.toString())
+                httpRequest("PUT", "$RTDB_BASE_URL/meta/spatial_swarm_map.json", swarmPayload.toString())
+            }
+        }
 
         runCatching {
             val fsFields = JSONObject().apply {
@@ -473,7 +483,10 @@ class FirebaseSyncManager private constructor(context: Context) {
                                 insideZone = p.optBoolean("insideZone", true),
                                 isResident = p.optBoolean("isResident", false),
                                 aiScore = p.optInt("aiScore", 88),
-                                aiMode = p.optString("aiMode", "10-Sensor Habit AI Active"),
+                                aiMode = p.optString("aiMode", "Spatial RL + 10-Sensor Habit AI Active"),
+                                rlDriftMeters = p.optDouble("rlDriftMeters", 0.0).toFloat(),
+                                rlConfidencePct = p.optInt("rlConfidencePct", 85),
+                                rlWorkVoxels = p.optInt("rlWorkVoxels", 6),
                                 totalUnits = calcUnits,
                                 doubleCount = calcDouble,
                                 shiftChangeCount = calcShift,

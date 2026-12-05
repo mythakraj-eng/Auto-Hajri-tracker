@@ -161,7 +161,10 @@ class MasterExecutiveDashboard(
             insideZone = inZone,
             isResident = false,
             aiScore = 95,
-            aiMode = "Work Floor Cluster (95%)",
+            aiMode = SpatialReinforcementEngine.getTopologySummary(activity, store).statusHeadline,
+            rlDriftMeters = SpatialReinforcementEngine.getTopologySummary(activity, store).driftCorrectedMeters,
+            rlConfidencePct = SpatialReinforcementEngine.getTopologySummary(activity, store).confidencePct,
+            rlWorkVoxels = SpatialReinforcementEngine.getTopologySummary(activity, store).coreWorkVoxelCount,
             totalUnits = monthMap.values.sumOf { it.hajriUnits() },
             doubleCount = monthMap.values.count { it.status == "DOUBLE" },
             shiftChangeCount = monthMap.values.count { it.status == "SHIFT_CHANGE" },
@@ -944,20 +947,57 @@ class MasterExecutiveDashboard(
     private fun buildMapTab(host: LinearLayout) {
         val list = if (workersList.isNotEmpty()) workersList else listOf(buildSelfFallbackWorkerNode())
         val sel = selectedWorker ?: list.first()
-        host.addView(buildTopHeader("📍 Live Factory Geofence Radar", "150m Core Zone • 280m Indoor Buffer • 26m Company Room Rest Zone"))
+        val topo = SpatialReinforcementEngine.getTopologySummary(activity, store)
+        host.addView(buildTopHeader("📍 AI Spatial RL & Swarm Topology Map", "Gate-Seed Drift Correction • 5m×5m Q-Learning Voxel Grid • Swarm Consensus"))
 
         val body = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(14), dp(14), dp(18))
         }
 
-        val radarView = RadarZoneView(activity, list, sel.deviceId).apply {
+        val radarView = RadarZoneView(activity, list, sel.deviceId, topo).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(250)
+                dp(265)
             )
         }
         body.addView(radarView)
+
+        val rlCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            background = roundedRect("#1E1B4B", dp(18), "#4338CA", dp(1))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(12), 0, 0) }
+        }
+        rlCard.addView(TextView(activity).apply {
+            text = "🧠 Autonomous Spatial RL & Gate-Lock Auto-Correction"
+            setTextColor(Color.parseColor("#FDE047"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
+            setTypeface(null, Typeface.BOLD)
+        })
+        rlCard.addView(TextView(activity).apply {
+            text = topo.statusHeadline
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, dp(4), 0, 0)
+        })
+        rlCard.addView(TextView(activity).apply {
+            text = String.format(
+                Locale.US,
+                "• Gate/Seed Ref: %.5f, %.5f ➔ AI Floor Center: %.5f, %.5f (+%.0fm Shift)\n• 5m×5m Q-Grid: 🟢 %d Work Voxels | 🟡 %d Gate Buffer | 🟠 %d Room Voxels\n• Learned Shed Footprint: %.0fm × %.0fm (Angle %.0f°) · Swarm Samples: %d",
+                topo.seedLat, topo.seedLng, topo.convergedLat, topo.convergedLng, topo.driftCorrectedMeters,
+                maxOf(1, topo.coreWorkVoxelCount), topo.gateBufferVoxelCount, topo.roomVoxelCount,
+                topo.shedMajorAxisMeters, topo.shedMinorAxisMeters, topo.shedOrientationDeg, topo.totalReinforcedSamples
+            )
+            setTextColor(Color.parseColor("#C7D2FE"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+            setPadding(0, dp(5), 0, 0)
+        })
+        body.addView(rlCard)
 
         val selCard = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -966,18 +1006,18 @@ class MasterExecutiveDashboard(
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(0, dp(12), 0, 0) }
+            ).apply { setMargins(0, dp(10), 0, 0) }
         }
         selCard.addView(TextView(activity).apply {
-            text = "${sel.name} [${sel.todayBadge}] • ${sel.distanceMeters.toInt()}m from Factory Center"
+            text = "${sel.name} [${sel.todayBadge}] • ${sel.distanceMeters.toInt()}m from AI Work-Floor Center"
             setTextColor(Color.parseColor("#0F172A"))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f)
             setTypeface(null, Typeface.BOLD)
         })
         selCard.addView(TextView(activity).apply {
-            text = "📞 ${sel.phone} • ${sel.aiMode}"
+            text = "📞 ${sel.phone} • Gate Drift Corrected: +${sel.rlDriftMeters.toInt()}m (${sel.rlConfidencePct}% RL Conf) • ${sel.aiMode}"
             setTextColor(Color.parseColor("#475569"))
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
             setPadding(0, dp(3), 0, 0)
         })
         body.addView(selCard)
@@ -1281,15 +1321,21 @@ class MasterExecutiveDashboard(
     private class RadarZoneView(
         context: Context,
         private val workers: List<FirebaseWorkerNode>,
-        private val selectedId: String
+        private val selectedId: String,
+        private val topo: SpatialTopologySummary
     ) : View(context) {
         private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
-            color = Color.parseColor("#E2E8F0")
+            color = Color.parseColor("#0F172A")
+        }
+        private val gridLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 1.5f
+            color = Color.parseColor("#1E293B")
         }
         private val coreFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
-            color = Color.parseColor("#2610B981")
+            color = Color.parseColor("#2E10B981")
         }
         private val coreStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
@@ -1299,15 +1345,24 @@ class MasterExecutiveDashboard(
         private val bufferStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = 3f
-            color = Color.parseColor("#6366F1")
+            color = Color.parseColor("#818CF8")
             pathEffect = DashPathEffect(floatArrayOf(12f, 8f), 0f)
+        }
+        private val voxelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+        }
+        private val driftLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 4f
+            color = Color.parseColor("#FDE047")
+            pathEffect = DashPathEffect(floatArrayOf(8f, 6f), 0f)
         }
         private val pinPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
         }
         private val txtPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
-            textSize = 22f
+            textSize = 21f
             typeface = Typeface.DEFAULT_BOLD
             textAlign = Paint.Align.CENTER
         }
@@ -1322,13 +1377,50 @@ class MasterExecutiveDashboard(
             val rCore = rMax * 0.62f
 
             canvas.drawRoundRect(RectF(0f, 0f, w, h), 28f, 28f, bgPaint)
+
+            // Draw 5m x 5m Spatial Q-Grid background lattice
+            val step = 24f
+            var gx = step
+            while (gx < w) {
+                canvas.drawLine(gx, 0f, gx, h, gridLinePaint)
+                gx += step
+            }
+            var gy = step
+            while (gy < h) {
+                canvas.drawLine(0f, gy, w, gy, gridLinePaint)
+                gy += step
+            }
+
             canvas.drawCircle(cx, cy, rMax, bufferStroke)
             canvas.drawCircle(cx, cy, rCore, coreFill)
             canvas.drawCircle(cx, cy, rCore, coreStroke)
 
+            // Render learned 5m x 5m Q-Learning Voxels (Green = Work Floor, Amber = Company Room, Indigo = Gate Buffer)
+            for (v in topo.voxels.take(90)) {
+                val vx = (cx + v.gridJ * 8f).coerceIn(24f, w - 24f)
+                val vy = (cy - v.gridI * 8f).coerceIn(24f, h - 24f)
+                voxelPaint.color = when (v.zoneType()) {
+                    "CORE_WORK_FLOOR" -> Color.parseColor("#8810B981")
+                    "COMPANY_ROOM" -> Color.parseColor("#AAFB923C")
+                    "GATE_BUFFER" -> Color.parseColor("#666366F1")
+                    else -> Color.parseColor("#44F43F5E")
+                }
+                canvas.drawRoundRect(RectF(vx - 7f, vy - 7f, vx + 7f, vy + 7f), 4f, 4f, voxelPaint)
+            }
+
+            // Render Gate Seed Pin vs AI-Converged Shop Floor Center
+            val gateX = cx - rCore * 0.68f
+            val gateY = cy + rCore * 0.52f
+            canvas.drawLine(gateX, gateY, cx, cy, driftLinePaint)
+            pinPaint.color = Color.parseColor("#F59E0B")
+            canvas.drawCircle(gateX, gateY, 13f, pinPaint)
+            pinPaint.color = Color.parseColor("#10B981")
+            canvas.drawCircle(cx, cy, 14f, pinPaint)
+
+            // Render Live Worker Pins
             for ((idx, wk) in workers.withIndex()) {
                 val angle = (idx * 1.15)
-                val normDist = (wk.distanceMeters / 250f).coerceIn(0.12f, 0.92f)
+                val normDist = (wk.distanceMeters / 250f).coerceIn(0.14f, 0.90f)
                 val px = cx + (kotlin.math.cos(angle) * rMax * normDist).toFloat()
                 val py = cy + (kotlin.math.sin(angle) * rMax * normDist).toFloat()
                 pinPaint.color = when (wk.todayBadge) {
@@ -1337,7 +1429,7 @@ class MasterExecutiveDashboard(
                     "🏠" -> Color.parseColor("#D97706")
                     else -> Color.parseColor("#059669")
                 }
-                val rad = if (wk.deviceId == selectedId) 26f else 21f
+                val rad = if (wk.deviceId == selectedId) 25f else 20f
                 canvas.drawCircle(px, py, rad, pinPaint)
                 val init = wk.name.take(2).uppercase()
                 canvas.drawText(init, px, py + 7f, txtPaint)

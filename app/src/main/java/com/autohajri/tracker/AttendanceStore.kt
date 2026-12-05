@@ -65,9 +65,24 @@ class AttendanceStore(context: Context) {
             .putFloat("duty_radius", radiusMeters)
             .putLong("duty_set_epoch", System.currentTimeMillis())
             .commit().also { check(it) { "Unable to save work location" } }
+        SpatialReinforcementEngine.registerSoftSeedReference(appContext, lat, lng, isManualLock = true)
         WifiAnchorHelper.learnCurrentWifiAnchor(appContext, clearExisting = true)
         WorkEnvironmentClassifier.captureDayOneWorkAnchor(appContext, this)
         PermanentHajriVault.backupAsync(appContext)
+    }
+
+    /**
+     * Silently updates the converged shop-floor center discovered by SpatialReinforcementEngine
+     * without wiping the initial gate seed reference.
+     */
+    fun updateConvergedDutyCoordinatesSilently(convergedLat: Double, convergedLng: Double) {
+        if (!convergedLat.isFinite() || !convergedLng.isFinite()) return
+        if (convergedLat == 0.0 && convergedLng == 0.0) return
+        prefs.edit()
+            .putBoolean("duty_set", true)
+            .putString("duty_lat", convergedLat.toString())
+            .putString("duty_lng", convergedLng.toString())
+            .apply()
     }
 
     fun saveProtectionRules(radiusMeters: Float, dwellMinutes: Int, weekOffDay: Int) {
@@ -329,21 +344,29 @@ class AttendanceStore(context: Context) {
         val cfg = getConfig()
         if (!cfg.isSet) return false to "Duty location not configured"
 
+        // V10.1 Spatial Reinforcement Learning + 5m x 5m Voxel Q-Table + Gate-Seed Drift Correction
+        val rlDecision = SpatialReinforcementEngine.observeAndEvaluate(appContext, this, location, wifiMatched)
         val rawDistance = calculateDistanceMeters(location.latitude, location.longitude, cfg.lat, cfg.lng)
-        val effDistance = ShiftPolicy.effectiveDistanceMeters(rawDistance, location.accuracy, wifiMatched)
-        val inside = ShiftPolicy.isInsideDutyZone(rawDistance, location.accuracy, cfg.radiusMeters, wifiMatched)
+        val effDistance = rlDecision.effectiveDistanceToConvergedM
+        val inside = rlDecision.insideWorkTopology ||
+            (!rlDecision.vetoedByRoomOrNoise && ShiftPolicy.isInsideDutyZone(rawDistance, location.accuracy, cfg.radiusMeters, wifiMatched))
 
         if (!inside) {
             val (reverted, revMsg) = evaluateShortVisitExitReversal(rawDistance, location.time)
             if (reverted) return false to revMsg
-            return evaluateContinuousPresence(rawDistance)
+            saveLastRadarCheck(effDistance, false)
+            resetPresenceSessionForCurrentShift()
+            return false to rlDecision.explanation
         }
 
+        // Clamp effective distance inside cfg.radiusMeters when RL work topology confirms presence
+        val clampedEffDist = if (effDistance <= cfg.radiusMeters) effDistance else (cfg.radiusMeters * 0.82f)
+
         // Upgrade 6: Retroactive Journal Self-Healing
-        val (healed, healMsg) = attemptRetroactiveJournalSelfHeal(location.time, effDistance)
+        val (healed, healMsg) = attemptRetroactiveJournalSelfHeal(location.time, clampedEffDist)
         if (healed) return true to healMsg
 
-        return evaluateContinuousPresence(effDistance)
+        return evaluateContinuousPresence(clampedEffDist)
     }
 
     fun attemptRetroactiveJournalSelfHeal(
