@@ -116,6 +116,22 @@ class FirebaseSyncManager private constructor(context: Context) {
         if (BuildConfig.IS_MASTER_APP) {
             broadcastMasterCompanyConfig(cleanCompany)
         }
+        CompanyConsensusEngine.submitAndVerifyCompanyAsync(appContext, cleanCompany)
+    }
+
+    fun applyConfirmedCompanyFromConsensus(confirmedCompany: String, clusterKey: String = "") {
+        val clean = confirmedCompany.trim()
+        if (clean.isBlank() || clean.equals("Auto Hajri Plant", ignoreCase = true)) return
+        val existing = prefs.getString("company_name", "") ?: ""
+        val alreadyConfirmed = prefs.getBoolean("company_confirmed_v10", false)
+        if (existing == clean && alreadyConfirmed) return
+        prefs.edit()
+            .putString("company_name", clean)
+            .putBoolean("company_confirmed_v10", true)
+            .putString("company_cluster_key", clusterKey)
+            .apply()
+        PermanentHajriVault.backupAsync(appContext)
+        syncAllLocalRecords()
     }
 
     fun syncProfile(name: String, phone: String) {
@@ -277,6 +293,7 @@ class FirebaseSyncManager private constructor(context: Context) {
             if (restoredRecords > 0 || restoredProfile) {
                 PermanentHajriVault.backupAsync(appContext)
             }
+            CompanyConsensusEngine.syncConfirmedCompanyForThisDevice(appContext, force = true)
             mainHandler.post { onRestored?.invoke(restoredRecords, restoredProfile) }
         }
     }
@@ -295,6 +312,7 @@ class FirebaseSyncManager private constructor(context: Context) {
     fun syncAllLocalRecords() {
         executor.execute {
             runCatching {
+                CompanyConsensusEngine.syncConfirmedCompanyForThisDevice(appContext)
                 pushProfileSummaryNow()
                 val devId = deviceId()
                 val db = LocalAttendanceDatabase(appContext)
@@ -361,6 +379,9 @@ class FirebaseSyncManager private constructor(context: Context) {
             put("insideZone", insideZone)
             put("aiScore", aiScore)
             put("aiMode", aiSummary)
+            put("wifiBssid", WifiAnchorHelper.currentConnectedBssid(appContext) ?: "")
+            put("companyConfirmed", prefs.getBoolean("company_confirmed_v10", false))
+            put("companyClusterKey", prefs.getString("company_cluster_key", "") ?: "")
             put("todayStatus", todayRec?.status ?: "WAITING")
             put("inTime", todayRec?.dayTime?.ifBlank { todayRec.nightTime } ?: "Waiting")
             put("nightTime", todayRec?.nightTime ?: "")
