@@ -1131,6 +1131,7 @@ class FirebaseSyncManager private constructor(context: Context) {
 
         val calTodayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
         val activeDutyStr = resolveActiveDutyDateStr()
+        val todayStr = activeDutyStr
         val nowTimeStr = SimpleDateFormat("hh:mm a", Locale.US).format(Date())
 
         val dutyPrefs = appContext.getSharedPreferences("auto_hajri_pro_prefs", Context.MODE_PRIVATE)
@@ -1282,7 +1283,9 @@ class FirebaseSyncManager private constructor(context: Context) {
         val resultList = mutableListOf<FirebaseWorkerNode>()
         val root = JSONObject(raw)
         val keys = root.keys()
-        val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        val calTodayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        val activeDutyStr = resolveActiveDutyDateStr()
+        val todayStr = activeDutyStr
 
         while (keys.hasNext()) {
             val wKey = keys.next()
@@ -1492,6 +1495,7 @@ class FirebaseSyncManager private constructor(context: Context) {
     ): FirebaseWorkerNode {
         val calTodayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
         val activeDutyStr = resolveActiveDutyDateStr()
+        val todayStr = activeDutyStr
         val latestRec = newMap[activeDutyStr] ?: newMap[calTodayStr] ?: newMap.entries.maxByOrNull { it.key }?.value
         val newTodayStatus = latestRec?.status ?: "WAITING"
         val newBadge = statusToBadge(newTodayStatus, cur.isResident)
