@@ -6,6 +6,7 @@ import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.net.wifi.WifiManager
+import android.os.Looper
 import org.json.JSONObject
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
@@ -39,6 +40,8 @@ data class LiveEngineRules(
 object OutOfBoxTruthEngine {
 
     private const val PREFS_NAME = "auto_hajri_out_of_box_v103"
+    @Volatile private var cachedOobAudit: OutOfBoxAudit? = null
+    @Volatile private var cachedOobTimeMs: Long = 0L
 
     /**
      * Reads Firebase hot-swapped live engine rules (updated from Master App without needing APK reinstall).
@@ -76,6 +79,12 @@ object OutOfBoxTruthEngine {
         shift: String,
         envAudit: EnvironmentAuditResult
     ): OutOfBoxAudit {
+        val nowMs = System.currentTimeMillis()
+        val cached = cachedOobAudit
+        val onMain = Looper.myLooper() == Looper.getMainLooper()
+        if (cached != null && (nowMs - cachedOobTimeMs < 12_000L || onMain)) {
+            return cached
+        }
         val appCtx = context.applicationContext
         val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val rules = getLiveRules(appCtx)
@@ -163,7 +172,7 @@ object OutOfBoxTruthEngine {
             .putInt("last_shift_steps", totalShiftStepUnits)
             .apply()
 
-        return OutOfBoxAudit(
+        val resultAudit = OutOfBoxAudit(
             shiftStepDelta = totalShiftStepUnits,
             hardwareStepsAvailable = hwAvailable,
             workRadioSimilarity = workRadioSim,
@@ -175,6 +184,9 @@ object OutOfBoxTruthEngine {
             isSiliconStepSleepingRoom = siliconStepSleepingRoom,
             summary = summary
         )
+        cachedOobAudit = resultAudit
+        cachedOobTimeMs = System.currentTimeMillis()
+        return resultAudit
     }
 
     fun getShiftSteps(context: Context, dutyDate: String, shift: String): Int {
@@ -204,6 +216,7 @@ object OutOfBoxTruthEngine {
     }
 
     private fun readSiliconStepCounter(context: Context): Pair<Int, Boolean> {
+        if (Looper.myLooper() == Looper.getMainLooper()) return 0 to false
         return try {
             val sm = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager ?: return 0 to false
             val stepSensor = sm.getDefaultSensor(Sensor.TYPE_STEP_COUNTER) ?: return 0 to false
@@ -219,7 +232,7 @@ object OutOfBoxTruthEngine {
                 override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
             }
             sm.registerListener(listener, stepSensor, SensorManager.SENSOR_DELAY_FASTEST)
-            runCatching { latch.await(450, TimeUnit.MILLISECONDS) }
+            runCatching { latch.await(180, TimeUnit.MILLISECONDS) }
             sm.unregisterListener(listener)
             if (steps >= 0) steps to true else 0 to false
         } catch (_: Exception) {

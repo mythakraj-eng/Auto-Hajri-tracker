@@ -54,6 +54,12 @@ class MainActivity : AppCompatActivity() {
     private var pendingOtaInfo: OtaVersionInfo? = null
     private var masterDashboard: MasterExecutiveDashboard? = null
     private var masterExecutiveModeActive: Boolean = true
+    private val bgEvalExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private val uiSyncCallback: () -> Unit = {
+        if (!isFinishing && !isDestroyed) {
+            refreshAll()
+        }
+    }
 
     private val foregroundPermsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -307,8 +313,16 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+        FirebaseSyncManager.get(this).registerUiSyncListener(uiSyncCallback)
+        FirebaseSyncManager.get(this).startRealtimeListener()
         checkForOtaUpdateAutomatically()
         refreshAll()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        FirebaseSyncManager.get(this).stopRealtimeListener()
+        FirebaseSyncManager.get(this).unregisterUiSyncListener(uiSyncCallback)
     }
 
     private fun checkForOtaUpdateAutomatically(manualCheck: Boolean = false) {
@@ -665,18 +679,24 @@ class MainActivity : AppCompatActivity() {
         fused.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
             .addOnSuccessListener { loc ->
                 if (loc != null) {
-                    val wifiMatched = WifiAnchorHelper.isConnectedToAnchoredWifi(this)
-                    val rawDist = store.calculateDistanceMeters(loc.latitude, loc.longitude, cfg.lat, cfg.lng)
-                    val inside = ShiftPolicy.isInsideDutyZone(rawDist, loc.accuracy, cfg.radiusMeters, wifiMatched)
-                    GuardianEngine.recordValidLocationEvidence(this, loc.time, inside)
+                    bgEvalExecutor.execute {
+                        val wifiMatched = WifiAnchorHelper.isConnectedToAnchoredWifi(this)
+                        val rawDist = store.calculateDistanceMeters(loc.latitude, loc.longitude, cfg.lat, cfg.lng)
+                        val inside = ShiftPolicy.isInsideDutyZone(rawDist, loc.accuracy, cfg.radiusMeters, wifiMatched)
+                        GuardianEngine.recordValidLocationEvidence(this, loc.time, inside)
 
-                    val (marked, msg) = store.evaluateContinuousPresence(loc)
-                    if (marked) {
-                        NotificationHelper.show(this, "Auto Hajri Verified", msg)
-                    } else if (inside) {
-                        ActiveDwellVerificationWorker.scheduleAfterEnter(this, cfg.dwellMinutes)
+                        val (marked, msg) = store.evaluateContinuousPresence(loc)
+                        if (marked) {
+                            NotificationHelper.show(this, "Auto Hajri Verified", msg)
+                        } else if (inside) {
+                            ActiveDwellVerificationWorker.scheduleAfterEnter(this, cfg.dwellMinutes)
+                        }
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                refreshAll()
+                            }
+                        }
                     }
-                    refreshAll()
                 }
             }
     }

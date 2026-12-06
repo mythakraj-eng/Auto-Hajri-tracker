@@ -17,6 +17,8 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executors
 
 data class WorkerProfileInfo(
@@ -71,10 +73,72 @@ class FirebaseSyncManager private constructor(context: Context) {
 
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences(PREFS_PROFILE, Context.MODE_PRIVATE)
-    private val executor = Executors.newSingleThreadExecutor()
+    // Separate fast 4-thread pool for user edits/fetches vs single-thread background telemetry
+    private val fastExecutor = Executors.newFixedThreadPool(4)
+    private val bgExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    private val cachedWorkersMap = ConcurrentHashMap<String, FirebaseWorkerNode>()
+    private val uiListeners = CopyOnWriteArraySet<() -> Unit>()
+    @Volatile private var lastPayloadSignature: String = ""
+    @Volatile private var realtimeLoopActive: Boolean = false
+
+    private val realtimePollRunnable = object : Runnable {
+        override fun run() {
+            if (!realtimeLoopActive) return
+            fetchAllWorkersFromFirebase(forceNetwork = true) { _ ->
+                // fetchAllWorkersFromFirebase automatically notifies listeners when data changes
+            }
+            if (!BuildConfig.IS_MASTER_APP) {
+                fastExecutor.execute {
+                    val changed = pullAndApplyMasterRemoteReferenceAndRules()
+                    if (changed) {
+                        mainHandler.post { notifyAllInterfacesChanged() }
+                    }
+                }
+            }
+            if (realtimeLoopActive) {
+                mainHandler.postDelayed(this, 6000L)
+            }
+        }
+    }
+
+    init {
+        // Warm in-memory cache from last saved JSON snapshot so Master tabs render in 0ms on launch
+        val cachedRaw = prefs.getString("cached_workers_raw_json", null)
+        if (!cachedRaw.isNullOrBlank() && cachedRaw != "null") {
+            runCatching {
+                val parsed = parseWorkersJsonToNodes(cachedRaw, performAutoHealWrites = false)
+                for (w in parsed) {
+                    cachedWorkersMap[w.deviceId] = w
+                }
+            }
+        }
+    }
+
     fun isConfigured(): Boolean = true
+
+    fun registerUiSyncListener(listener: () -> Unit) {
+        uiListeners.add(listener)
+    }
+
+    fun unregisterUiSyncListener(listener: () -> Unit) {
+        uiListeners.remove(listener)
+    }
+
+    fun notifyAllInterfacesChanged() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            for (l in uiListeners) runCatching { l.invoke() }
+        } else {
+            mainHandler.post {
+                for (l in uiListeners) runCatching { l.invoke() }
+            }
+        }
+    }
+
+    fun getCachedWorkersInstant(): List<FirebaseWorkerNode> {
+        return cachedWorkersMap.values.sortedByDescending { it.totalUnits }
+    }
 
     @SuppressLint("HardwareIds")
     fun deviceId(): String {
@@ -122,7 +186,18 @@ class FirebaseSyncManager private constructor(context: Context) {
             .putString("company_name", cleanCompany)
             .putString("worker_role", role)
             .putBoolean("profile_registered_v10", true)
-            .apply()
+            .commit()
+
+        val myId = deviceId()
+        cachedWorkersMap[myId]?.let { existing ->
+            cachedWorkersMap[myId] = existing.copy(
+                name = cleanName,
+                phone = cleanPhone,
+                companyName = cleanCompany,
+                role = role
+            )
+        }
+        notifyAllInterfacesChanged()
         PermanentHajriVault.backupAsync(appContext)
         syncAllLocalRecords()
         if (BuildConfig.IS_MASTER_APP) {
@@ -151,7 +226,7 @@ class FirebaseSyncManager private constructor(context: Context) {
     }
 
     fun autoFetchCompanyAndAreaName(onResult: (String, Double?, Double?) -> Unit) {
-        executor.execute {
+        fastExecutor.execute {
             var company = prefs.getString("company_name", "") ?: ""
             var masterLat: Double? = null
             var masterLng: Double? = null
@@ -214,7 +289,7 @@ class FirebaseSyncManager private constructor(context: Context) {
     }
 
     fun broadcastMasterCompanyConfig(companyName: String) {
-        executor.execute {
+        fastExecutor.execute {
             runCatching {
                 val store = AttendanceStore(appContext)
                 val cfg = store.getConfig()
@@ -227,13 +302,13 @@ class FirebaseSyncManager private constructor(context: Context) {
                     put("weekOffDay", cfg.weekOffDay)
                     put("updatedAt", System.currentTimeMillis())
                 }
-                httpRequest("PUT", "$RTDB_BASE_URL/meta/company_config.json", payload.toString())
+                httpRequest("PATCH", "$RTDB_BASE_URL/meta/company_config.json", payload.toString())
             }
         }
     }
 
     fun restoreFromCloudIfNeeded(onRestored: ((Int, Boolean) -> Unit)? = null) {
-        executor.execute {
+        fastExecutor.execute {
             var restoredRecords = 0
             var restoredProfile = false
             runCatching {
@@ -303,16 +378,22 @@ class FirebaseSyncManager private constructor(context: Context) {
             }
             if (restoredRecords > 0 || restoredProfile) {
                 PermanentHajriVault.backupAsync(appContext)
+                notifyAllInterfacesChanged()
             }
             mainHandler.post { onRestored?.invoke(restoredRecords, restoredProfile) }
         }
     }
 
     fun deleteRemoteRecord(dateStr: String) {
-        executor.execute {
+        val myId = deviceId()
+        cachedWorkersMap[myId]?.let { cur ->
+            val newMap = cur.recordsMap.toMutableMap().apply { remove(dateStr) }
+            cachedWorkersMap[myId] = recomputeWorkerNodeTotals(cur, newMap)
+        }
+        notifyAllInterfacesChanged()
+        fastExecutor.execute {
             runCatching {
-                val devId = deviceId()
-                httpRequest("DELETE", "$RTDB_BASE_URL/workers/$devId/records/$dateStr.json", null)
+                httpRequest("DELETE", "$RTDB_BASE_URL/workers/$myId/records/$dateStr.json", null)
                 pushProfileSummaryNow()
             }
         }
@@ -320,6 +401,7 @@ class FirebaseSyncManager private constructor(context: Context) {
 
     /**
      * Master Control: Remotely edits or clears any date (1..31) on a worker's 3x11 Hajri calendar!
+     * Updates cachedWorkersMap in 0 milliseconds so every tab & calendar updates immediately!
      */
     fun overrideRemoteWorkerDateRecord(
         targetDeviceId: String,
@@ -328,9 +410,55 @@ class FirebaseSyncManager private constructor(context: Context) {
         existingInTime: String,
         onComplete: (Boolean) -> Unit
     ) {
-        executor.execute {
+        val dayMarked = newStatus == "PRESENT_DAY" || newStatus == "DOUBLE" || newStatus == "SHIFT_CHANGE"
+        val nightMarked = newStatus == "PRESENT_NIGHT" || newStatus == "DOUBLE"
+        val cleanStatus = when (newStatus) {
+            "PRESENT_DAY", "PRESENT_NIGHT" -> "PRESENT"
+            else -> newStatus
+        }
+        val dTime = if (dayMarked) existingInTime.takeIf { it.isNotBlank() && it != "Waiting" } ?: "08:05 AM" else ""
+        val nTime = if (nightMarked) "08:15 PM" else ""
+        val note = when (newStatus) {
+            "DOUBLE" -> "Double Hajri PP (Verified by Master Admin)"
+            "PRESENT_DAY" -> "Day Shift P (Verified by Master Admin)"
+            "PRESENT_NIGHT" -> "Night Shift P (Verified by Master Admin)"
+            "SHIFT_CHANGE" -> "Shift Change ⇄ (Verified by Master Admin)"
+            "ABSENT" -> "Absent A (Marked by Master Admin)"
+            else -> "Updated by Master Admin"
+        }
+
+        val updatedRec = if (newStatus == "CLEAR") null else HajriRecord(
+            date = dateStr,
+            dayMarked = dayMarked,
+            dayTime = dTime,
+            nightMarked = nightMarked,
+            nightTime = nTime,
+            status = cleanStatus,
+            note = note
+        )
+
+        // 1. Instant 0-ms Optimistic In-Memory & Local SQLite Update across ALL interfaces!
+        cachedWorkersMap[targetDeviceId]?.let { cur ->
+            val newMap = linkedMapOf<String, HajriRecord>().apply {
+                putAll(cur.recordsMap)
+                if (updatedRec == null) remove(dateStr) else put(dateStr, updatedRec)
+            }
+            cachedWorkersMap[targetDeviceId] = recomputeWorkerNodeTotals(cur, newMap)
+        }
+        if (targetDeviceId == deviceId()) {
+            val store = AttendanceStore(appContext)
+            if (updatedRec == null) {
+                store.deleteRecordLocallyOnly(dateStr)
+            } else {
+                store.applyMasterRecordOverride(updatedRec)
+            }
+        }
+        notifyAllInterfacesChanged()
+
+        // 2. Fast-Lane Firebase Sync in background
+        fastExecutor.execute {
             val now = System.currentTimeMillis()
-            if (newStatus == "CLEAR") {
+            if (updatedRec == null) {
                 httpRequest("DELETE", "$RTDB_BASE_URL/workers/$targetDeviceId/records/$dateStr.json", null)
                 val ov = JSONObject().apply {
                     put("action", "CLEAR")
@@ -341,33 +469,7 @@ class FirebaseSyncManager private constructor(context: Context) {
                 return@execute
             }
 
-            val dayMarked = newStatus == "PRESENT_DAY" || newStatus == "DOUBLE" || newStatus == "SHIFT_CHANGE"
-            val nightMarked = newStatus == "PRESENT_NIGHT" || newStatus == "DOUBLE"
-            val cleanStatus = when (newStatus) {
-                "PRESENT_DAY", "PRESENT_NIGHT" -> "PRESENT"
-                else -> newStatus
-            }
-            val dTime = if (dayMarked) existingInTime.takeIf { it.isNotBlank() && it != "Waiting" } ?: "08:05 AM" else ""
-            val nTime = if (nightMarked) "08:15 PM" else ""
-            val note = when (newStatus) {
-                "DOUBLE" -> "Double Hajri PP (Verified by Master Admin)"
-                "PRESENT_DAY" -> "Day Shift P (Verified by Master Admin)"
-                "PRESENT_NIGHT" -> "Night Shift P (Verified by Master Admin)"
-                "SHIFT_CHANGE" -> "Shift Change ⇄ (Verified by Master Admin)"
-                "ABSENT" -> "Absent A (Marked by Master Admin)"
-                else -> "Updated by Master Admin"
-            }
-
-            val rec = HajriRecord(
-                date = dateStr,
-                dayMarked = dayMarked,
-                dayTime = dTime,
-                nightMarked = nightMarked,
-                nightTime = nTime,
-                status = cleanStatus,
-                note = note
-            )
-            val recJson = recordToJson(rec)
+            val recJson = recordToJson(updatedRec)
             val (code1, _) = httpRequest("PUT", "$RTDB_BASE_URL/workers/$targetDeviceId/records/$dateStr.json", recJson.toString())
 
             val ovJson = JSONObject(recJson.toString()).apply {
@@ -376,14 +478,18 @@ class FirebaseSyncManager private constructor(context: Context) {
             }
             httpRequest("PUT", "$RTDB_BASE_URL/workers/$targetDeviceId/record_overrides/$dateStr.json", ovJson.toString())
 
-            val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-            if (dateStr == todayStr || rec.status == "PRESENT") {
-                val profPatch = JSONObject().apply {
-                    put("todayStatus", cleanStatus)
-                    put("nightTime", nTime)
+            val nodeNow = cachedWorkersMap[targetDeviceId]
+            val profPatch = JSONObject().apply {
+                put("todayStatus", nodeNow?.todayStatus ?: cleanStatus)
+                put("nightTime", nTime)
+                if (nodeNow != null) {
+                    put("totalUnits", nodeNow.totalUnits)
+                    put("doubleCount", nodeNow.doubleCount)
+                    put("shiftChangeCount", nodeNow.shiftChangeCount)
+                    put("absentCount", nodeNow.absentCount)
                 }
-                httpRequest("PATCH", "$RTDB_BASE_URL/workers/$targetDeviceId/profile.json", profPatch.toString())
             }
+            httpRequest("PATCH", "$RTDB_BASE_URL/workers/$targetDeviceId/profile.json", profPatch.toString())
             mainHandler.post { onComplete(code1 in 200..299) }
         }
     }
@@ -404,7 +510,21 @@ class FirebaseSyncManager private constructor(context: Context) {
         freezeWorkerEdit: Boolean,
         onComplete: (Boolean) -> Unit
     ) {
-        executor.execute {
+        // 1. Instant 0-ms Optimistic In-Memory Update
+        cachedWorkersMap[targetDeviceId]?.let { cur ->
+            cachedWorkersMap[targetDeviceId] = cur.copy(
+                roomMode = roomMode,
+                isResident = roomMode != 3 || lockCurrentSpotAsRoomPin,
+                dutyRadiusMeters = radiusMeters,
+                dwellMinutes = dwellMinutes,
+                weekOffDay = weekOffDay,
+                workerSettingsLockedByMaster = freezeWorkerEdit
+            )
+        }
+        notifyAllInterfacesChanged()
+
+        // 2. Fast-Lane Firebase Push
+        fastExecutor.execute {
             val now = System.currentTimeMillis()
             val payload = JSONObject().apply {
                 put("roomMode", roomMode)
@@ -420,7 +540,7 @@ class FirebaseSyncManager private constructor(context: Context) {
             val (code, _) = httpRequest("PUT", "$RTDB_BASE_URL/workers/$targetDeviceId/remote_settings.json", payload.toString())
             val profPatch = JSONObject().apply {
                 put("roomMode", roomMode)
-                put("isResident", roomMode != 0 || lockCurrentSpotAsRoomPin)
+                put("isResident", roomMode != 3 || lockCurrentSpotAsRoomPin)
                 put("dutyRadius", radiusMeters.toDouble())
                 put("dwellMinutes", dwellMinutes)
                 put("weekOffDay", weekOffDay)
@@ -432,18 +552,26 @@ class FirebaseSyncManager private constructor(context: Context) {
     }
 
     fun syncRecord(record: HajriRecord) {
-        executor.execute {
+        val myId = deviceId()
+        cachedWorkersMap[myId]?.let { cur ->
+            val newMap = linkedMapOf<String, HajriRecord>().apply {
+                putAll(cur.recordsMap)
+                put(record.date, record)
+            }
+            cachedWorkersMap[myId] = recomputeWorkerNodeTotals(cur, newMap)
+        }
+        notifyAllInterfacesChanged()
+        fastExecutor.execute {
             runCatching {
-                val devId = deviceId()
                 val recJson = recordToJson(record)
-                httpRequest("PUT", "$RTDB_BASE_URL/workers/$devId/records/${record.date}.json", recJson.toString())
+                httpRequest("PUT", "$RTDB_BASE_URL/workers/$myId/records/${record.date}.json", recJson.toString())
                 pushProfileSummaryNow()
             }
         }
     }
 
     fun syncAllLocalRecords() {
-        executor.execute {
+        bgExecutor.execute {
             runCatching {
                 pushProfileSummaryNow()
                 val devId = deviceId()
@@ -464,14 +592,14 @@ class FirebaseSyncManager private constructor(context: Context) {
         }
     }
 
-    private fun pullAndApplyMasterRemoteReferenceAndRules() {
+    private fun pullAndApplyMasterRemoteReferenceAndRules(): Boolean {
+        var anyApplied = false
         runCatching {
             val devId = deviceId()
             val store = AttendanceStore(appContext)
             val dutyPrefs = appContext.getSharedPreferences("auto_hajri_pro_prefs", Context.MODE_PRIVATE)
             val lastAppliedRefEpoch = dutyPrefs.getLong("applied_remote_ref_epoch", 0L)
 
-            // 0. Check Per-Worker Remote System Settings & Record Overrides pushed by Master
             val (sCode, sRaw) = httpRequest("GET", "$RTDB_BASE_URL/workers/$devId/remote_settings.json", null)
             if (sCode in 200..299 && !sRaw.isNullOrBlank() && sRaw != "null") {
                 val sObj = JSONObject(sRaw)
@@ -496,6 +624,7 @@ class FirebaseSyncManager private constructor(context: Context) {
                         .putBoolean("worker_settings_locked_by_master", sObj.optBoolean("freezeWorkerEdit", false))
                         .putLong("applied_remote_settings_epoch", sEpoch)
                         .apply()
+                    anyApplied = true
                 }
             }
 
@@ -526,11 +655,11 @@ class FirebaseSyncManager private constructor(context: Context) {
                             )
                         }
                         dutyPrefs.edit().putLong(appliedKey, oEpoch).apply()
+                        anyApplied = true
                     }
                 }
             }
 
-            // 1. Check Per-Worker Remote Reference Location pushed by Master
             val (wCode, wRaw) = httpRequest("GET", "$RTDB_BASE_URL/workers/$devId/remote_ref.json", null)
             if (wCode in 200..299 && !wRaw.isNullOrBlank() && wRaw != "null") {
                 val refObj = JSONObject(wRaw)
@@ -543,10 +672,10 @@ class FirebaseSyncManager private constructor(context: Context) {
                     SpatialReinforcementEngine.registerSoftSeedReference(appContext, rLat, rLng, isManualLock = false)
                     dutyPrefs.edit().putLong("applied_remote_ref_epoch", refEpoch).apply()
                     GeofenceHelper.registerDutyGeofence(appContext, rLat, rLng, rRad, store.getConfig().dwellMinutes) {}
+                    anyApplied = true
                 }
             }
 
-            // 2. Check Fleet-Wide Reference Location & Live Engine Rules in /meta/company_config.json
             val (mCode, mRaw) = httpRequest("GET", "$RTDB_BASE_URL/meta/company_config.json", null)
             if (mCode in 200..299 && !mRaw.isNullOrBlank() && mRaw != "null") {
                 val metaObj = JSONObject(mRaw)
@@ -561,6 +690,7 @@ class FirebaseSyncManager private constructor(context: Context) {
                         dutyPrefs.edit().putLong("applied_remote_ref_epoch", fleetEpoch).apply()
                     }
                     GeofenceHelper.registerDutyGeofence(appContext, fLat, fLng, fRad, store.getConfig().dwellMinutes) {}
+                    anyApplied = true
                 }
                 val rulesObj = metaObj.optJSONObject("liveRules")
                 if (rulesObj != null) {
@@ -572,10 +702,13 @@ class FirebaseSyncManager private constructor(context: Context) {
                 }
             }
         }
+        return anyApplied
     }
 
     private fun pushProfileSummaryNow() {
-        pullAndApplyMasterRemoteReferenceAndRules()
+        if (pullAndApplyMasterRemoteReferenceAndRules()) {
+            notifyAllInterfacesChanged()
+        }
         val devId = deviceId()
         val prof = getLocalProfile()
         val store = AttendanceStore(appContext)
@@ -602,6 +735,10 @@ class FirebaseSyncManager private constructor(context: Context) {
         val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
         val nowTimeStr = SimpleDateFormat("hh:mm a", Locale.US).format(Date())
 
+        val dutyPrefs = appContext.getSharedPreferences("auto_hajri_pro_prefs", Context.MODE_PRIVATE)
+        val lastLiveLat = dutyPrefs.getString("last_live_lat", null)?.toDoubleOrNull() ?: cfg.lat
+        val lastLiveLng = dutyPrefs.getString("last_live_lng", null)?.toDoubleOrNull() ?: cfg.lng
+
         val profileJson = JSONObject().apply {
             put("deviceId", devId)
             put("isMaster", BuildConfig.IS_MASTER_APP)
@@ -615,9 +752,6 @@ class FirebaseSyncManager private constructor(context: Context) {
             put("lastActiveDate", todayStr)
             put("lastSeenTime", nowTimeStr)
             put("updatedAt", System.currentTimeMillis())
-            val dutyPrefs = appContext.getSharedPreferences("auto_hajri_pro_prefs", Context.MODE_PRIVATE)
-            val lastLiveLat = dutyPrefs.getString("last_live_lat", null)?.toDoubleOrNull() ?: cfg.lat
-            val lastLiveLng = dutyPrefs.getString("last_live_lng", null)?.toDoubleOrNull() ?: cfg.lng
             put("dutyLat", cfg.lat)
             put("dutyLng", cfg.lng)
             put("lastLat", if (lastLiveLat != 0.0) lastLiveLat else cfg.lat)
@@ -676,131 +810,185 @@ class FirebaseSyncManager private constructor(context: Context) {
         }
     }
 
-    fun fetchAllWorkersFromFirebase(onResult: (List<FirebaseWorkerNode>) -> Unit) {
-        executor.execute {
-            val resultList = mutableListOf<FirebaseWorkerNode>()
+    fun fetchAllWorkersFromFirebase(
+        forceNetwork: Boolean = true,
+        onResult: (List<FirebaseWorkerNode>) -> Unit
+    ) {
+        // Immediate 0ms cached delivery if we already have cached nodes and caller doesn't force wait
+        val currentCached = getCachedWorkersInstant()
+        if (currentCached.isNotEmpty() && !forceNetwork) {
+            onResult(currentCached)
+        }
+
+        fastExecutor.execute {
             runCatching {
                 val (code, raw) = httpRequest("GET", "$RTDB_BASE_URL/workers.json", null)
                 if (code in 200..299 && !raw.isNullOrBlank() && raw != "null") {
-                    val root = JSONObject(raw)
-                    val keys = root.keys()
-                    while (keys.hasNext()) {
-                        val wKey = keys.next()
-                        val node = root.optJSONObject(wKey) ?: continue
-                        val p = node.optJSONObject("profile") ?: JSONObject()
-                        val isMasterDevice = p.optBoolean("isMaster", false)
-                        if (isMasterDevice && root.length() > 1) continue
-
-                        val recsJson = node.optJSONObject("records") ?: JSONObject()
-                        val recMap = linkedMapOf<String, HajriRecord>()
-                        val rKeys = recsJson.keys()
-                        while (rKeys.hasNext()) {
-                            val d = rKeys.next()
-                            val ro = recsJson.optJSONObject(d) ?: continue
-                            var rStatus = ro.optString("status", "PRESENT")
-                            var rNightMarked = ro.optBoolean("nightMarked", false)
-                            var rNightTime = ro.optString("nightTime", "")
-                            var rNote = ro.optString("note", "")
-
-                            // V10.5 Auto-Heal: If worker has 0 steps and ROOM/REST CLUSTER, downgrade false PP -> P automatically!
-                            val wSteps = p.optInt("shiftSteps", 0)
-                            val wAiMode = p.optString("aiMode", "")
-                            if (rStatus == "DOUBLE" && wSteps == 0 && wAiMode.contains("ROOM/REST CLUSTER", ignoreCase = true)) {
-                                rStatus = "PRESENT"
-                                rNightMarked = false
-                                rNightTime = ""
-                                rNote = "Day Shift P (Auto-Corrected False PP ➔ P: 0 Steps in Company Room)"
-                                val fixedRec = HajriRecord(d, true, ro.optString("dayTime", "08:18 AM"), false, "", "PRESENT", rNote)
-                                httpRequest("PUT", "$RTDB_BASE_URL/workers/$wKey/records/$d.json", recordToJson(fixedRec).toString())
-                                val fixedProf = JSONObject().apply {
-                                    put("todayStatus", "PRESENT")
-                                    put("nightTime", "")
-                                }
-                                httpRequest("PATCH", "$RTDB_BASE_URL/workers/$wKey/profile.json", fixedProf.toString())
-                            }
-
-                            recMap[d] = HajriRecord(
-                                date = d,
-                                dayMarked = ro.optBoolean("dayMarked", false),
-                                dayTime = ro.optString("dayTime", ""),
-                                nightMarked = rNightMarked,
-                                nightTime = rNightTime,
-                                status = rStatus,
-                                note = rNote
-                            )
-                        }
-
-                        val rawTodayStatus = p.optString("todayStatus", "WAITING")
-                        val status = if (rawTodayStatus == "DOUBLE" && p.optInt("shiftSteps", 0) == 0 && p.optString("aiMode", "").contains("ROOM/REST CLUSTER", ignoreCase = true)) {
-                            "PRESENT"
-                        } else rawTodayStatus
-                        val badge = when (status) {
-                            "DOUBLE" -> "PP"
-                            "PRESENT" -> "P"
-                            "WORKING" -> "⏳"
-                            "WORKING_DOUBLE" -> "P⏳"
-                            "SHIFT_CHANGE" -> "⇄"
-                            "ABSENT" -> "A"
-                            else -> if (p.optBoolean("isResident", false)) "🏠" else "·"
-                        }
-
-                        val calcUnits = if (recMap.isNotEmpty()) recMap.values.sumOf { it.hajriUnits() } else p.optInt("totalUnits", 0)
-                        val calcDouble = if (recMap.isNotEmpty()) recMap.values.count { it.status == "DOUBLE" } else p.optInt("doubleCount", 0)
-                        val calcShift = if (recMap.isNotEmpty()) recMap.values.count { it.status == "SHIFT_CHANGE" } else p.optInt("shiftChangeCount", 0)
-                        val calcAbsent = if (recMap.isNotEmpty()) recMap.values.count { it.status == "ABSENT" } else p.optInt("absentCount", 0)
-
-                        resultList.add(
-                            FirebaseWorkerNode(
-                                deviceId = wKey,
-                                name = p.optString("name", "Worker $wKey").ifBlank { "Worker $wKey" },
-                                phone = p.optString("phone", "No Phone"),
-                                companyName = p.optString("companyName", "Auto Hajri Plant"),
-                                role = p.optString("role", "Worker • Auto Shift"),
-                                deviceModel = p.optString("deviceModel", "Android Phone"),
-                                appVersion = p.optString("appVersion", "10.0"),
-                                lastActiveDate = p.optString("lastActiveDate", ""),
-                                lastSeenTime = p.optString("lastSeenTime", ""),
-                                todayStatus = status,
-                                todayBadge = badge,
-                                inTime = p.optString("inTime", "Waiting"),
-                                nightTime = p.optString("nightTime", ""),
-                                lastLat = p.optDouble("lastLat", p.optDouble("dutyLat", 0.0)),
-                                lastLng = p.optDouble("lastLng", p.optDouble("dutyLng", 0.0)),
-                                dutyRadiusMeters = p.optDouble("dutyRadius", 150.0).toFloat(),
-                                remoteRefApplied = p.optBoolean("remoteRefApplied", false),
-                                roomMode = p.optInt("roomMode", 0),
-                                dwellMinutes = p.optInt("dwellMinutes", 15),
-                                weekOffDay = p.optInt("weekOffDay", Calendar.SUNDAY),
-                                workerSettingsLockedByMaster = p.optBoolean("workerSettingsLockedByMaster", false),
-                                shiftSteps = p.optInt("shiftSteps", 0),
-                                distanceMeters = p.optDouble("distanceMeters", 0.0).toFloat(),
-                                insideZone = p.optBoolean("insideZone", true),
-                                isResident = p.optBoolean("isResident", false),
-                                aiScore = p.optInt("aiScore", 88),
-                                aiMode = p.optString("aiMode", "Spatial RL + 10-Sensor Habit AI Active"),
-                                rlDriftMeters = p.optDouble("rlDriftMeters", 0.0).toFloat(),
-                                rlConfidencePct = p.optInt("rlConfidencePct", 85),
-                                rlWorkVoxels = p.optInt("rlWorkVoxels", 6),
-                                totalUnits = calcUnits,
-                                doubleCount = calcDouble,
-                                shiftChangeCount = calcShift,
-                                absentCount = calcAbsent,
-                                recordsMap = recMap
-                            )
-                        )
+                    prefs.edit().putString("cached_workers_raw_json", raw).apply()
+                    val parsedList = parseWorkersJsonToNodes(raw, performAutoHealWrites = true)
+                    val newSignature = parsedList.joinToString("|") {
+                        "${it.deviceId}:${it.name}:${it.phone}:${it.companyName}:${it.todayBadge}:${it.totalUnits}:${it.doubleCount}:${it.shiftChangeCount}:${it.absentCount}:${it.dutyRadiusMeters}:${it.roomMode}:${it.workerSettingsLockedByMaster}:${it.recordsMap.hashCode()}"
                     }
+                    cachedWorkersMap.clear()
+                    for (w in parsedList) {
+                        cachedWorkersMap[w.deviceId] = w
+                    }
+                    val sorted = getCachedWorkersInstant()
+                    val changed = newSignature != lastPayloadSignature
+                    lastPayloadSignature = newSignature
+                    mainHandler.post {
+                        onResult(sorted)
+                        if (changed) {
+                            notifyAllInterfacesChanged()
+                        }
+                    }
+                    return@execute
                 }
             }
-            resultList.sortByDescending { it.totalUnits }
-            mainHandler.post { onResult(resultList) }
+            mainHandler.post { onResult(getCachedWorkersInstant()) }
         }
     }
 
-    /**
-     * Master App Control 1: Remotely sets a starting Reference Location (Seed) for a specific worker.
-     * The worker's phone immediately activates around this Reference Seed and uses 10-Sensor +
-     * Silicon Step-Hub + Radio Wall-Shadow + 5x5m Q-Learning AI to refine the exact work floor!
-     */
+    private fun parseWorkersJsonToNodes(raw: String, performAutoHealWrites: Boolean): List<FirebaseWorkerNode> {
+        val resultList = mutableListOf<FirebaseWorkerNode>()
+        val root = JSONObject(raw)
+        val keys = root.keys()
+        while (keys.hasNext()) {
+            val wKey = keys.next()
+            val node = root.optJSONObject(wKey) ?: continue
+            val p = node.optJSONObject("profile") ?: JSONObject()
+            val isMasterDevice = p.optBoolean("isMaster", false)
+            if (isMasterDevice && root.length() > 1) continue
+
+            val recsJson = node.optJSONObject("records") ?: JSONObject()
+            val recMap = linkedMapOf<String, HajriRecord>()
+            val rKeys = recsJson.keys()
+            while (rKeys.hasNext()) {
+                val d = rKeys.next()
+                val ro = recsJson.optJSONObject(d) ?: continue
+                var rStatus = ro.optString("status", "PRESENT")
+                var rNightMarked = ro.optBoolean("nightMarked", false)
+                var rNightTime = ro.optString("nightTime", "")
+                var rNote = ro.optString("note", "")
+
+                val wSteps = p.optInt("shiftSteps", 0)
+                val wAiMode = p.optString("aiMode", "")
+                if (rStatus == "DOUBLE" && wSteps == 0 && wAiMode.contains("ROOM/REST CLUSTER", ignoreCase = true)) {
+                    rStatus = "PRESENT"
+                    rNightMarked = false
+                    rNightTime = ""
+                    rNote = "Day Shift P (Auto-Corrected False PP ➔ P: 0 Steps in Company Room)"
+                    if (performAutoHealWrites) {
+                        val fixedRec = HajriRecord(d, true, ro.optString("dayTime", "08:18 AM"), false, "", "PRESENT", rNote)
+                        httpRequest("PUT", "$RTDB_BASE_URL/workers/$wKey/records/$d.json", recordToJson(fixedRec).toString())
+                        val fixedProf = JSONObject().apply {
+                            put("todayStatus", "PRESENT")
+                            put("nightTime", "")
+                        }
+                        httpRequest("PATCH", "$RTDB_BASE_URL/workers/$wKey/profile.json", fixedProf.toString())
+                    }
+                }
+
+                recMap[d] = HajriRecord(
+                    date = d,
+                    dayMarked = ro.optBoolean("dayMarked", false),
+                    dayTime = ro.optString("dayTime", ""),
+                    nightMarked = rNightMarked,
+                    nightTime = rNightTime,
+                    status = rStatus,
+                    note = rNote
+                )
+            }
+
+            val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+            val todayRecFromMap = recMap[todayStr]
+            val rawTodayStatus = todayRecFromMap?.status ?: p.optString("todayStatus", "WAITING")
+            val status = if (rawTodayStatus == "DOUBLE" && p.optInt("shiftSteps", 0) == 0 && p.optString("aiMode", "").contains("ROOM/REST CLUSTER", ignoreCase = true)) {
+                "PRESENT"
+            } else rawTodayStatus
+
+            val badge = statusToBadge(status, p.optBoolean("isResident", false))
+
+            val calcUnits = if (recMap.isNotEmpty()) recMap.values.sumOf { it.hajriUnits() } else p.optInt("totalUnits", 0)
+            val calcDouble = if (recMap.isNotEmpty()) recMap.values.count { it.status == "DOUBLE" } else p.optInt("doubleCount", 0)
+            val calcShift = if (recMap.isNotEmpty()) recMap.values.count { it.status == "SHIFT_CHANGE" } else p.optInt("shiftChangeCount", 0)
+            val calcAbsent = if (recMap.isNotEmpty()) recMap.values.count { it.status == "ABSENT" } else p.optInt("absentCount", 0)
+
+            resultList.add(
+                FirebaseWorkerNode(
+                    deviceId = wKey,
+                    name = p.optString("name", "Worker $wKey").ifBlank { "Worker $wKey" },
+                    phone = p.optString("phone", "No Phone"),
+                    companyName = p.optString("companyName", "Auto Hajri Plant"),
+                    role = p.optString("role", "Worker • Auto Shift"),
+                    deviceModel = p.optString("deviceModel", "Android Phone"),
+                    appVersion = p.optString("appVersion", "10.6"),
+                    lastActiveDate = p.optString("lastActiveDate", ""),
+                    lastSeenTime = p.optString("lastSeenTime", ""),
+                    todayStatus = status,
+                    todayBadge = badge,
+                    inTime = todayRecFromMap?.dayTime?.ifBlank { todayRecFromMap.nightTime } ?: p.optString("inTime", "Waiting"),
+                    nightTime = todayRecFromMap?.nightTime ?: p.optString("nightTime", ""),
+                    lastLat = p.optDouble("lastLat", p.optDouble("dutyLat", 0.0)),
+                    lastLng = p.optDouble("lastLng", p.optDouble("dutyLng", 0.0)),
+                    dutyRadiusMeters = p.optDouble("dutyRadius", 150.0).toFloat(),
+                    remoteRefApplied = p.optBoolean("remoteRefApplied", false),
+                    roomMode = p.optInt("roomMode", 0),
+                    dwellMinutes = p.optInt("dwellMinutes", 15),
+                    weekOffDay = p.optInt("weekOffDay", Calendar.SUNDAY),
+                    workerSettingsLockedByMaster = p.optBoolean("workerSettingsLockedByMaster", false),
+                    shiftSteps = p.optInt("shiftSteps", 0),
+                    distanceMeters = p.optDouble("distanceMeters", 0.0).toFloat(),
+                    insideZone = p.optBoolean("insideZone", true),
+                    isResident = p.optBoolean("isResident", false),
+                    aiScore = p.optInt("aiScore", 88),
+                    aiMode = p.optString("aiMode", "Spatial RL + 10-Sensor Habit AI Active"),
+                    rlDriftMeters = p.optDouble("rlDriftMeters", 0.0).toFloat(),
+                    rlConfidencePct = p.optInt("rlConfidencePct", 85),
+                    rlWorkVoxels = p.optInt("rlWorkVoxels", 6),
+                    totalUnits = calcUnits,
+                    doubleCount = calcDouble,
+                    shiftChangeCount = calcShift,
+                    absentCount = calcAbsent,
+                    recordsMap = recMap
+                )
+            )
+        }
+        resultList.sortByDescending { it.totalUnits }
+        return resultList
+    }
+
+    private fun statusToBadge(status: String, isResident: Boolean): String = when (status) {
+        "DOUBLE" -> "PP"
+        "PRESENT" -> "P"
+        "WORKING" -> "⏳"
+        "WORKING_DOUBLE" -> "P⏳"
+        "SHIFT_CHANGE" -> "⇄"
+        "ABSENT" -> "A"
+        else -> if (isResident) "🏠" else "·"
+    }
+
+    private fun recomputeWorkerNodeTotals(
+        cur: FirebaseWorkerNode,
+        newMap: Map<String, HajriRecord>
+    ): FirebaseWorkerNode {
+        val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        val latestRec = newMap[todayStr] ?: newMap.entries.maxByOrNull { it.key }?.value
+        val newTodayStatus = latestRec?.status ?: "WAITING"
+        val newBadge = statusToBadge(newTodayStatus, cur.isResident)
+        return cur.copy(
+            todayStatus = newTodayStatus,
+            todayBadge = newBadge,
+            inTime = latestRec?.dayTime?.ifBlank { latestRec.nightTime } ?: cur.inTime,
+            nightTime = latestRec?.nightTime ?: "",
+            totalUnits = newMap.values.sumOf { it.hajriUnits() },
+            doubleCount = newMap.values.count { it.status == "DOUBLE" },
+            shiftChangeCount = newMap.values.count { it.status == "SHIFT_CHANGE" },
+            absentCount = newMap.values.count { it.status == "ABSENT" },
+            recordsMap = newMap
+        )
+    }
+
     fun pushRemoteReferenceLocationForWorker(
         targetDeviceId: String,
         refLat: Double,
@@ -808,7 +996,19 @@ class FirebaseSyncManager private constructor(context: Context) {
         radiusMeters: Float = 150f,
         onComplete: (Boolean) -> Unit
     ) {
-        executor.execute {
+        // 1. Instant 0-ms In-Memory Update
+        cachedWorkersMap[targetDeviceId]?.let { cur ->
+            cachedWorkersMap[targetDeviceId] = cur.copy(
+                lastLat = refLat,
+                lastLng = refLng,
+                dutyRadiusMeters = radiusMeters,
+                remoteRefApplied = true
+            )
+        }
+        notifyAllInterfacesChanged()
+
+        // 2. Fast-Lane Firebase Push
+        fastExecutor.execute {
             val now = System.currentTimeMillis()
             val refPayload = JSONObject().apply {
                 put("lat", refLat)
@@ -829,17 +1029,18 @@ class FirebaseSyncManager private constructor(context: Context) {
         }
     }
 
-    /**
-     * Master App Control 2: Broadcasts the Master's Company Reference GPS to ALL worker phones
-     * so no worker ever gets stuck on "Location Not Set" or a wrong gate lock.
-     */
     fun broadcastFleetReferenceLocationToAllWorkers(
         refLat: Double,
         refLng: Double,
         radiusMeters: Float = 150f,
         onComplete: (Boolean) -> Unit
     ) {
-        executor.execute {
+        for ((k, v) in cachedWorkersMap) {
+            cachedWorkersMap[k] = v.copy(dutyRadiusMeters = radiusMeters, remoteRefApplied = true)
+        }
+        notifyAllInterfacesChanged()
+
+        fastExecutor.execute {
             val now = System.currentTimeMillis()
             val prof = getLocalProfile()
             val patch = JSONObject().apply {
@@ -855,10 +1056,6 @@ class FirebaseSyncManager private constructor(context: Context) {
         }
     }
 
-    /**
-     * Master App Control 3: Hot-swaps Live Attendance Engine Rules across all worker phones
-     * in 5 seconds via Firebase without needing an APK update!
-     */
     fun broadcastLiveEngineRules(
         finalCommitRemMins: Int,
         foodBreakMins: Int,
@@ -866,15 +1063,17 @@ class FirebaseSyncManager private constructor(context: Context) {
         minDoubleSteps: Int,
         onComplete: (Boolean) -> Unit
     ) {
-        executor.execute {
-            val rulesObj = JSONObject().apply {
-                put("finalCommitRemainingMins", finalCommitRemMins)
-                put("protectedFoodBreakMins", foodBreakMins)
-                put("handoverBlackoutMins", handoverBlackoutMins)
-                put("minDoubleDutySteps", minDoubleSteps)
-                put("updatedAtMs", System.currentTimeMillis())
-            }
-            OutOfBoxTruthEngine.applyRemoteLiveRulesJson(appContext, rulesObj)
+        val rulesObj = JSONObject().apply {
+            put("finalCommitRemainingMins", finalCommitRemMins)
+            put("protectedFoodBreakMins", foodBreakMins)
+            put("handoverBlackoutMins", handoverBlackoutMins)
+            put("minDoubleDutySteps", minDoubleSteps)
+            put("updatedAtMs", System.currentTimeMillis())
+        }
+        OutOfBoxTruthEngine.applyRemoteLiveRulesJson(appContext, rulesObj)
+        notifyAllInterfacesChanged()
+
+        fastExecutor.execute {
             val (code, _) = httpRequest("PUT", "$RTDB_BASE_URL/meta/company_config/liveRules.json", rulesObj.toString())
             mainHandler.post { onComplete(code in 200..299) }
         }
@@ -888,12 +1087,33 @@ class FirebaseSyncManager private constructor(context: Context) {
         newRole: String,
         onComplete: (Boolean) -> Unit
     ) {
-        executor.execute {
+        val cName = newName.trim()
+        val cPhone = newPhone.trim()
+        val cComp = newCompany.trim()
+        val cRole = newRole.trim()
+
+        // 1. Instant 0-ms In-Memory Update across all screens
+        cachedWorkersMap[targetDeviceId]?.let { cur ->
+            cachedWorkersMap[targetDeviceId] = cur.copy(
+                name = cName.ifBlank { cur.name },
+                phone = cPhone,
+                companyName = cComp.ifBlank { cur.companyName },
+                role = cRole.ifBlank { cur.role }
+            )
+        }
+        if (targetDeviceId == deviceId()) {
+            saveLocalProfile(cName, cPhone, cComp, cRole)
+        } else {
+            notifyAllInterfacesChanged()
+        }
+
+        // 2. Fast-Lane Firebase Push
+        fastExecutor.execute {
             val patch = JSONObject().apply {
-                put("name", newName.trim())
-                put("phone", newPhone.trim())
-                put("companyName", newCompany.trim())
-                put("role", newRole.trim())
+                put("name", cName)
+                put("phone", cPhone)
+                put("companyName", cComp)
+                put("role", cRole)
             }
             val (code, _) = httpRequest("PATCH", "$RTDB_BASE_URL/workers/$targetDeviceId/profile.json", patch.toString())
             mainHandler.post { onComplete(code in 200..299) }
@@ -921,10 +1141,10 @@ class FirebaseSyncManager private constructor(context: Context) {
                 if (method == "PATCH") {
                     setRequestProperty("X-HTTP-Method-Override", "PATCH")
                 }
-                connectTimeout = 7000
-                readTimeout = 7000
+                connectTimeout = 6000
+                readTimeout = 6000
                 setRequestProperty("Accept", "application/json")
-                setRequestProperty("User-Agent", "AutoHajriPro-V10.0-Firebase")
+                setRequestProperty("User-Agent", "AutoHajriPro-V10.6-FastSync")
                 if (jsonBody != null) {
                     doOutput = true
                     setRequestProperty("Content-Type", "application/json; charset=UTF-8")
@@ -942,8 +1162,17 @@ class FirebaseSyncManager private constructor(context: Context) {
         }
     }
 
-    fun startRealtimeListener() {}
-    fun stopRealtimeListener() {}
+    fun startRealtimeListener() {
+        if (realtimeLoopActive) return
+        realtimeLoopActive = true
+        mainHandler.removeCallbacks(realtimePollRunnable)
+        mainHandler.post(realtimePollRunnable)
+    }
+
+    fun stopRealtimeListener() {
+        realtimeLoopActive = false
+        mainHandler.removeCallbacks(realtimePollRunnable)
+    }
 
     companion object {
         private const val PREFS_PROFILE = "auto_hajri_profile_v10"

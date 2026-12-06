@@ -9,6 +9,7 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.location.Location
 import android.os.BatteryManager
+import android.os.Looper
 import android.os.PowerManager
 import org.json.JSONArray
 import java.util.Locale
@@ -45,6 +46,9 @@ object WorkEnvironmentClassifier {
     private const val PREFS_NAME = "auto_hajri_personal_habit_ai_v91"
     private const val NUM_FEATURES = 10
     const val PASS_THRESHOLD = 52
+
+    @Volatile private var cachedAuditResult: EnvironmentAuditResult? = null
+    @Volatile private var cachedAuditTimeMs: Long = 0L
 
     private val FEATURE_NAMES = arrayOf(
         "Micro-GPS", "Motor-EM(µT)", "EM-Jitter", "Tilt(°)", "Floor-Vib",
@@ -97,6 +101,12 @@ object WorkEnvironmentClassifier {
         store: AttendanceStore? = null,
         location: Location? = null
     ): EnvironmentAuditResult {
+        val now = System.currentTimeMillis()
+        val cached = cachedAuditResult
+        val onMainThread = Looper.myLooper() == Looper.getMainLooper()
+        if (cached != null && (now - cachedAuditTimeMs < 12_000L || onMainThread)) {
+            return cached
+        }
         val appCtx = context.applicationContext
         val attStore = store ?: AttendanceStore(appCtx)
         val raw = sampleAllZeroPermSensors(appCtx, attStore, location)
@@ -233,6 +243,8 @@ object WorkEnvironmentClassifier {
             topDiscriminantSensors = topSensorsStr,
             summary = summary
         )
+        cachedAuditResult = res
+        cachedAuditTimeMs = System.currentTimeMillis()
         saveLastAudit(appCtx, res)
         return res
     }
@@ -251,7 +263,8 @@ object WorkEnvironmentClassifier {
         var lastAz = 9.8
         val magMagnitudes = mutableListOf<Double>()
 
-        if (sm != null) {
+        val isMainLooper = Looper.myLooper() == Looper.getMainLooper()
+        if (sm != null && !isMainLooper) {
             val lightSensor = sm.getDefaultSensor(Sensor.TYPE_LIGHT)
             val proxSensor = sm.getDefaultSensor(Sensor.TYPE_PROXIMITY)
             val accelSensor = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
@@ -292,7 +305,7 @@ object WorkEnvironmentClassifier {
             accelSensor?.let { sm.registerListener(listener, it, SensorManager.SENSOR_DELAY_GAME) }
             magSensor?.let { sm.registerListener(listener, it, SensorManager.SENSOR_DELAY_GAME) }
 
-            runCatching { latch.await(850, TimeUnit.MILLISECONDS) }
+            runCatching { latch.await(320, TimeUnit.MILLISECONDS) }
             sm.unregisterListener(listener)
         }
 

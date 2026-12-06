@@ -101,9 +101,35 @@ class MasterExecutiveDashboard(
         rootLayout.addView(viewportScroll)
         rootLayout.addView(bottomNavRow)
 
-        refreshFirebaseData()
+        // 1. Load cached workers in 0ms
+        val instantList = FirebaseSyncManager.get(activity).getCachedWorkersInstant()
+        workersList = if (instantList.isNotEmpty()) instantList else listOf(buildSelfFallbackWorkerNode())
+        selectedWorker = workersList.firstOrNull()
+
+        // 2. Register Reactive Sync Listener so any edit updates all screens in 0ms
+        FirebaseSyncManager.get(activity).registerUiSyncListener {
+            syncInMemoryWorkersAndRender()
+        }
+
         renderCurrentTab()
+        refreshFirebaseData()
         return rootLayout
+    }
+
+    fun syncInMemoryWorkersAndRender() {
+        val instant = FirebaseSyncManager.get(activity).getCachedWorkersInstant()
+        if (instant.isNotEmpty()) {
+            workersList = instant
+            selectedWorker = if (selectedWorker == null) {
+                workersList.firstOrNull()
+            } else {
+                workersList.find { it.deviceId == selectedWorker?.deviceId } ?: workersList.firstOrNull()
+            }
+        } else {
+            workersList = listOf(buildSelfFallbackWorkerNode())
+            selectedWorker = workersList.firstOrNull()
+        }
+        renderCurrentTab(preserveScroll = true)
     }
 
     fun refreshFirebaseData(showToast: Boolean = false) {
@@ -185,7 +211,9 @@ class MasterExecutiveDashboard(
         )
     }
 
-    fun renderCurrentTab() {
+    fun renderCurrentTab(preserveScroll: Boolean = true) {
+        if (!::viewportHost.isInitialized) return
+        val savedScrollY = if (preserveScroll && ::viewportScroll.isInitialized) viewportScroll.scrollY else 0
         viewportHost.removeAllViews()
         when (activeTab) {
             "HOME" -> buildHomeTab(viewportHost)
@@ -197,6 +225,9 @@ class MasterExecutiveDashboard(
             else -> buildHomeTab(viewportHost)
         }
         renderBottomNav()
+        if (preserveScroll && savedScrollY > 0) {
+            viewportScroll.post { viewportScroll.scrollTo(0, savedScrollY) }
+        }
     }
 
     private fun renderBottomNav() {
