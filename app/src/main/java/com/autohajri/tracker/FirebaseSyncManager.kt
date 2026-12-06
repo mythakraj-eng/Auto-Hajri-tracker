@@ -627,7 +627,7 @@ class FirebaseSyncManager private constructor(context: Context) {
             put("shiftSteps", shiftSteps)
             put("dwellMinutes", cfg.dwellMinutes)
             put("weekOffDay", cfg.weekOffDay)
-            put("roomMode", roomCfg.mode)
+            put("roomMode", CompanyRoomGuard.modeToInt(roomCfg.mode))
             put("workerSettingsLockedByMaster", dutyPrefs.getBoolean("worker_settings_locked_by_master", false))
             put("isResident", roomCfg.hasRoomPin || WorkEnvironmentClassifier.isAutoDetectedCompanyResident(appContext))
             put("distanceMeters", if (lastDist >= 0f) lastDist.toDouble() else 0.0)

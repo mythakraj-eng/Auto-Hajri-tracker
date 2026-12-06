@@ -164,7 +164,7 @@ class MasterExecutiveDashboard(
             lastLng = store.getConfig().lng,
             dutyRadiusMeters = store.getConfig().radiusMeters,
             remoteRefApplied = true,
-            roomMode = CompanyRoomGuard.getConfig(activity).mode,
+            roomMode = CompanyRoomGuard.getModeInt(activity),
             dwellMinutes = store.getConfig().dwellMinutes,
             weekOffDay = store.getConfig().weekOffDay,
             workerSettingsLockedByMaster = false,

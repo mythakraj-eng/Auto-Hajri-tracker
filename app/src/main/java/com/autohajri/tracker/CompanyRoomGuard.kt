@@ -32,6 +32,30 @@ object CompanyRoomGuard {
         )
     }
 
+    fun modeToInt(mode: String): Int = when (mode) {
+        MODE_RESIDENT_DAY_ONLY -> 1
+        MODE_RESIDENT_NIGHT_ONLY -> 2
+        MODE_NORMAL_COMMUTER -> 3
+        else -> 0
+    }
+
+    fun intToMode(code: Int): String = when (code) {
+        1 -> MODE_RESIDENT_DAY_ONLY
+        2 -> MODE_RESIDENT_NIGHT_ONLY
+        3 -> MODE_NORMAL_COMMUTER
+        else -> MODE_RESIDENT_SMART_AI
+    }
+
+    fun getModeInt(context: Context): Int = modeToInt(getConfig(context).mode)
+
+    fun setMode(context: Context, code: Int) {
+        setResidentMode(context, intToMode(code))
+    }
+
+    fun saveRoomPin(context: Context, lat: Double, lng: Double, radiusMeters: Float = 26f) {
+        saveRoomExclusionSpot(context, lat, lng, radiusMeters)
+    }
+
     fun setResidentMode(context: Context, mode: String) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putString("resident_mode", mode)
