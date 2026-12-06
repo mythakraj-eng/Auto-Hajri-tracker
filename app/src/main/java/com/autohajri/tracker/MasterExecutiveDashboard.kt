@@ -12,7 +12,9 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -59,6 +61,19 @@ class MasterExecutiveDashboard(
 
     private fun dp(v: Int): Int = (v * activity.resources.displayMetrics.density).toInt()
 
+    private data class WorkerRadarProjection(
+        val worker: FirebaseWorkerNode,
+        val effectiveDistM: Float,
+        val bearingRad: Double, // 0 = North, PI/2 = East, PI = South, 3*PI/2 = West
+        val compassDir: String,
+        val zoneCategory: String, // "FLOOR", "WORKING", "IDLE_FLOOR", "ROOM", "OUTSIDE"
+        val cleanBadge: String,
+        val zoneHeadline: String,
+        val zoneShortTag: String,
+        val zoneColorHex: String,
+        val calibrationLine: String
+    )
+
     fun buildRootView(): View {
         rootLayout = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -102,12 +117,10 @@ class MasterExecutiveDashboard(
         rootLayout.addView(viewportScroll)
         rootLayout.addView(bottomNavRow)
 
-        // 1. Load cached workers in 0ms
         val instantList = FirebaseSyncManager.get(activity).getCachedWorkersInstant()
         workersList = if (instantList.isNotEmpty()) instantList else listOf(buildSelfFallbackWorkerNode())
         selectedWorker = workersList.firstOrNull()
 
-        // 2. Register Reactive Sync Listener so any edit updates all screens in 0ms
         FirebaseSyncManager.get(activity).registerUiSyncListener {
             syncInMemoryWorkersAndRender()
         }
@@ -127,7 +140,8 @@ class MasterExecutiveDashboard(
                 workersList.find { it.deviceId == selectedWorker?.deviceId } ?: workersList.firstOrNull()
             }
         } else {
-            workersList = listOf(buildSelfFallbackWorkerNode())
+            val allUnfiltered = FirebaseSyncManager.get(activity).getCachedWorkersInstant(applyCompanyFilter = false)
+            workersList = if (allUnfiltered.isNotEmpty()) emptyList() else listOf(buildSelfFallbackWorkerNode())
             selectedWorker = workersList.firstOrNull()
         }
         renderCurrentTab(preserveScroll = true)
@@ -140,16 +154,18 @@ class MasterExecutiveDashboard(
             renderCurrentTab()
         }
         FirebaseSyncManager.get(activity).fetchAllWorkersFromFirebase { list ->
-            workersList = if (list.isNotEmpty()) list else listOf(buildSelfFallbackWorkerNode())
+            val allUnfiltered = FirebaseSyncManager.get(activity).getCachedWorkersInstant(applyCompanyFilter = false)
+            workersList = if (list.isNotEmpty()) list else if (allUnfiltered.isNotEmpty()) emptyList() else listOf(buildSelfFallbackWorkerNode())
             if (selectedWorker == null) {
                 selectedWorker = workersList.firstOrNull()
             } else {
                 selectedWorker = workersList.find { it.deviceId == selectedWorker?.deviceId } ?: workersList.firstOrNull()
             }
             if (showToast) {
+                val compCount = FirebaseSyncManager.get(activity).getAllCompaniesInstant().size
                 Toast.makeText(
                     activity,
-                    "Firebase Live Synced: ${workersList.size} Worker Phones",
+                    "Firebase Live Synced: ${allUnfiltered.size} Workers across $compCount Companies",
                     Toast.LENGTH_SHORT
                 ).show()
             }
@@ -177,7 +193,7 @@ class MasterExecutiveDashboard(
             deviceId = prof.deviceId,
             name = prof.name.ifBlank { "Master Owner" },
             phone = prof.phone.ifBlank { "+91 —" },
-            companyName = prof.companyName.ifBlank { "Auto Hajri Plant" },
+            companyName = prof.companyName.ifBlank { "Saboo Silk Mills" },
             role = "Master Admin • Owner",
             deviceModel = prof.deviceModel,
             appVersion = BuildConfig.VERSION_NAME,
@@ -189,6 +205,9 @@ class MasterExecutiveDashboard(
             nightTime = todayRec?.nightTime ?: "",
             lastLat = store.getConfig().lat,
             lastLng = store.getConfig().lng,
+            dutyLat = store.getConfig().lat,
+            dutyLng = store.getConfig().lng,
+            hasRealLiveGps = store.getConfig().isSet,
             dutyRadiusMeters = store.getConfig().radiusMeters,
             remoteRefApplied = true,
             roomMode = CompanyRoomGuard.getModeInt(activity),
@@ -269,11 +288,93 @@ class MasterExecutiveDashboard(
         }
     }
 
+    private fun buildMultiCompanySelectorBar(): View {
+        val fb = FirebaseSyncManager.get(activity)
+        val companies = fb.getAllCompaniesInstant()
+        val allWorkersCount = fb.getCachedWorkersInstant(applyCompanyFilter = false).size
+        val activeSlug = fb.getActiveCompanyFilterSlug()
+        val activeComp = companies.find { it.companySlug == activeSlug }
+
+        val bar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = roundedRect("#EEF2FF", dp(14), "#6366F1", dp(1))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 0, 0, dp(10)) }
+        }
+
+        val infoCol = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { showMultiCompanyDirectoryDialog() }
+        }
+
+        val headlineText = if (activeSlug == "__ALL__" || activeComp == null) {
+            "🌐 All Companies (${companies.size} Units • $allWorkersCount Workers) ▾"
+        } else {
+            "🏭 ${activeComp.companyName} (${activeComp.workerCount} Workers) ▾"
+        }
+        val subText = if (activeSlug == "__ALL__" || activeComp == null) {
+            "Tap to filter by specific company or manage 100+ units"
+        } else {
+            "📍 GPS: ${String.format(Locale.US, "%.4f, %.4f", activeComp.lat, activeComp.lng)} • Radius: ${activeComp.radiusMeters.toInt()}m"
+        }
+
+        infoCol.addView(TextView(activity).apply {
+            text = headlineText
+            setTextColor(Color.parseColor("#1E1B4B"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+            setTypeface(null, Typeface.BOLD)
+        })
+        infoCol.addView(TextView(activity).apply {
+            text = subText
+            setTextColor(Color.parseColor("#4338CA"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9.5f)
+        })
+        bar.addView(infoCol)
+
+        val btnSwitch = TextView(activity).apply {
+            text = "🔄 Switch"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(9), dp(6), dp(9), dp(6))
+            background = roundedRect("#4F46E5", dp(9))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(dp(4), 0, dp(4), 0) }
+            setOnClickListener { showMultiCompanyDirectoryDialog() }
+        }
+        val btnAdd = TextView(activity).apply {
+            text = "➕ Unit"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(9), dp(6), dp(9), dp(6))
+            background = roundedRect("#059669", dp(9))
+            setOnClickListener { showCreateOrEditCompanyDialog(null) }
+        }
+        bar.addView(btnSwitch)
+        bar.addView(btnAdd)
+        return bar
+    }
+
     private fun buildHomeTab(host: LinearLayout) {
-        val prof = FirebaseSyncManager.get(activity).getLocalProfile()
-        val list = if (workersList.isNotEmpty()) workersList else listOf(buildSelfFallbackWorkerNode())
-        val totalWorkers = maxOf(list.size, installStats.workerUniqueInstalls)
-        val presentToday = list.count { it.todayStatus == "PRESENT" || it.todayStatus == "DOUBLE" || it.todayStatus == "SHIFT_CHANGE" || it.todayStatus == "WORKING" || it.todayStatus == "WORKING_DOUBLE" }
+        val fb = FirebaseSyncManager.get(activity)
+        val activeComp = fb.getActiveCompanyProfile()
+        val activeSlug = fb.getActiveCompanyFilterSlug()
+        val list = workersList
+        val totalCompanies = fb.getAllCompaniesInstant().size
+        val totalWorkers = list.size
+        val presentToday = list.count {
+            it.todayStatus == "PRESENT" || it.todayStatus == "DOUBLE" ||
+                it.todayStatus == "SHIFT_CHANGE" || it.todayStatus == "WORKING" ||
+                it.todayStatus == "WORKING_DOUBLE"
+        }
         val doubleToday = list.count { it.todayStatus == "DOUBLE" }
         val absentToday = list.count { it.todayStatus == "ABSENT" }
         val ratePct = if (list.isNotEmpty()) ((presentToday * 100) / list.size).coerceIn(0, 100) else 100
@@ -305,7 +406,8 @@ class MasterExecutiveDashboard(
             setTypeface(null, Typeface.BOLD)
         })
         titleCol.addView(TextView(activity).apply {
-            text = "${prof.companyName.ifBlank { "Track • Manage • Grow" }} • V${BuildConfig.VERSION_NAME} Firebase"
+            val scopeTitle = if (activeSlug == "__ALL__") "All Companies ($totalCompanies Units)" else activeComp.companyName
+            text = "$scopeTitle • V${BuildConfig.VERSION_NAME} Enterprise Cloud"
             setTextColor(Color.parseColor("#C7D2FE"))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
         })
@@ -342,13 +444,13 @@ class MasterExecutiveDashboard(
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         bannerTextCol.addView(TextView(activity).apply {
-            text = "✓ All Systems Active (Tap to Refresh)"
+            text = "✓ Multi-Company Enterprise Engine Active ($totalCompanies Units)"
             setTextColor(Color.parseColor("#022C22"))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
             setTypeface(null, Typeface.BOLD)
         })
         bannerTextCol.addView(TextView(activity).apply {
-            text = "GPS • 10-Sensor Habit AI • Firebase auto-hajri-default-rtdb Live"
+            text = "GPS • Silicon Step-Hub • Radio Wall-Shadow • 6s Live Sync"
             setTextColor(Color.parseColor("#064E3B"))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10f)
         })
@@ -406,6 +508,8 @@ class MasterExecutiveDashboard(
             setPadding(dp(14), dp(14), dp(14), dp(18))
         }
 
+        body.addView(buildMultiCompanySelectorBar())
+
         val donutCard = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -428,7 +532,7 @@ class MasterExecutiveDashboard(
             setTypeface(null, Typeface.BOLD)
         })
         donutInfo.addView(TextView(activity).apply {
-            text = "Active Today: ${installStats.activeToday} Phones • GitHub DLs: ${installStats.githubTotalDownloads}"
+            text = "Registered Units: $totalCompanies Companies • Active Phones: ${maxOf(totalWorkers, installStats.activeToday)}"
             setTextColor(Color.parseColor("#059669"))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
             setTypeface(null, Typeface.BOLD)
@@ -444,7 +548,7 @@ class MasterExecutiveDashboard(
         body.addView(donutCard)
 
         body.addView(TextView(activity).apply {
-            text = "Quick Actions"
+            text = "Quick Executive Actions"
             setTextColor(Color.parseColor("#334155"))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
             setTypeface(null, Typeface.BOLD)
@@ -454,10 +558,10 @@ class MasterExecutiveDashboard(
             orientation = LinearLayout.HORIZONTAL
         }
         val qas = listOf(
+            Triple("🏢", "Companies", "#EEF2FF") to { showMultiCompanyDirectoryDialog() },
             Triple("👥", "Workers", "#ECFDF5") to { activeTab = "WORKERS"; renderCurrentTab() },
-            Triple("📊", "Reports", "#E0F2FE") to { activeTab = "REPORTS"; renderCurrentTab() },
             Triple("📍", "Live Zone", "#FEF3C7") to { activeTab = "MAP"; renderCurrentTab() },
-            Triple("📤", "Share APK", "#F3E8FF") to { shareWorkerApkLink() }
+            Triple("📤", "Invite APK", "#F3E8FF") to { shareWorkerApkLink() }
         )
         for ((meta, action) in qas) {
             val (ic, lbl, bg) = meta
@@ -519,8 +623,17 @@ class MasterExecutiveDashboard(
         })
         feedCard.addView(feedHeader)
 
-        for (w in list.take(6)) {
-            feedCard.addView(buildWorkerRowView(w))
+        if (list.isEmpty()) {
+            feedCard.addView(TextView(activity).apply {
+                text = "Is company unit mein abhi koi worker assigned nahi hai. Upar '🔄 Switch' ya '👤 Worker Profile' se worker assign karein."
+                setTextColor(Color.parseColor("#64748B"))
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+                setPadding(0, dp(8), 0, dp(4))
+            })
+        } else {
+            for (w in list.take(8)) {
+                feedCard.addView(buildWorkerRowView(w))
+            }
         }
         body.addView(feedCard)
         host.addView(body)
@@ -569,7 +682,8 @@ class MasterExecutiveDashboard(
             setTypeface(null, Typeface.BOLD)
         })
         col.addView(TextView(activity).apply {
-            text = "${w.companyName} • In: ${w.inTime} • Month: ${w.totalUnits}P (${w.doubleCount}PP)"
+            val distStr = formatDistanceReadable(w.distanceMeters)
+            text = "🏭 ${w.companyName} • Dist: $distStr • Month: ${w.totalUnits}P (${w.doubleCount}PP)"
             setTextColor(Color.parseColor("#64748B"))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
         })
@@ -597,13 +711,15 @@ class MasterExecutiveDashboard(
     }
 
     private fun buildWorkersTab(host: LinearLayout) {
-        val list = if (workersList.isNotEmpty()) workersList else listOf(buildSelfFallbackWorkerNode())
-        host.addView(buildTopHeader("👥 Firebase Worker Directory (${list.size})", "Tap any worker to view profile, call, or inspect 3×11 calendar"))
+        val list = workersList
+        host.addView(buildTopHeader("👥 Firebase Worker Directory (${list.size})", "Filter by company or status • Tap any worker to inspect & manage"))
 
         val body = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(14), dp(14), dp(18))
         }
+
+        body.addView(buildMultiCompanySelectorBar())
 
         val filterScroll = HorizontalScrollView(activity).apply {
             isHorizontalScrollBarEnabled = false
@@ -643,7 +759,7 @@ class MasterExecutiveDashboard(
 
         val filtered = list.filter { w ->
             when (workerFilter) {
-                "PRESENT" -> w.todayStatus == "PRESENT" || w.todayStatus == "DOUBLE" || w.todayStatus == "SHIFT_CHANGE"
+                "PRESENT" -> w.todayStatus == "PRESENT" || w.todayStatus == "DOUBLE" || w.todayStatus == "SHIFT_CHANGE" || w.todayStatus == "WORKING" || w.todayStatus == "WORKING_DOUBLE"
                 "DOUBLE" -> w.todayStatus == "DOUBLE"
                 "ROOM" -> w.isResident
                 "ABSENT" -> w.todayStatus == "ABSENT"
@@ -651,8 +767,17 @@ class MasterExecutiveDashboard(
             }
         }
 
-        for (w in filtered) {
-            body.addView(buildWorkerRowView(w))
+        if (filtered.isEmpty()) {
+            body.addView(TextView(activity).apply {
+                text = "No workers match this company/status filter. Tap '🔄 Switch' above to view all companies or assign workers."
+                setTextColor(Color.parseColor("#64748B"))
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+                setPadding(dp(8), dp(16), dp(8), dp(8))
+            })
+        } else {
+            for (w in filtered) {
+                body.addView(buildWorkerRowView(w))
+            }
         }
         host.addView(body)
     }
@@ -699,7 +824,7 @@ class MasterExecutiveDashboard(
                 isWorkerEditUnlocked = !isWorkerEditUnlocked
                 Toast.makeText(
                     activity,
-                    if (isWorkerEditUnlocked) "🔓 Edit Mode UNLOCKED: Ab aap Calendar dates, GPS aur Worker Systems edit kar sakte hain"
+                    if (isWorkerEditUnlocked) "🔓 Edit Mode UNLOCKED: Ab aap Calendar, Company Transfer, GPS aur Worker Systems edit kar sakte hain"
                     else "🔒 Scroll-Safe Lock ON: Galti se kuch edit nahi hoga",
                     Toast.LENGTH_SHORT
                 ).show()
@@ -785,7 +910,6 @@ class MasterExecutiveDashboard(
         actionRow.addView(btnWa)
         pCard.addView(actionRow)
 
-        // Scroll-Safe Master Remote System Controls Bar (Protected by 🔒 / 🔓 Lock)
         val sysCard = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(10), dp(12), dp(10))
@@ -819,20 +943,20 @@ class MasterExecutiveDashboard(
         }
         sysCard.addView(sysHeader)
 
-        val sysBtnRow = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(0, dp(8), 0, 0) }
-        }
-
         fun requireUnlocked(action: () -> Unit) {
             if (!isWorkerEditUnlocked) {
                 Toast.makeText(activity, "🔒 Scroll-Safe Lock ON hai! Edit karne ke liye upar '🔒 Locked (Tap to Edit)' dabayein.", Toast.LENGTH_SHORT).show()
             } else {
                 action()
             }
+        }
+
+        val sysBtnRow1 = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(8), 0, 0) }
         }
 
         val btnRefGps = TextView(activity).apply {
@@ -877,10 +1001,48 @@ class MasterExecutiveDashboard(
             setOnClickListener { requireUnlocked { showEditWorkerDialog(w) } }
         }
 
-        sysBtnRow.addView(btnRefGps)
-        sysBtnRow.addView(btnAllSystems)
-        sysBtnRow.addView(btnEditProf)
-        sysCard.addView(sysBtnRow)
+        sysBtnRow1.addView(btnRefGps)
+        sysBtnRow1.addView(btnAllSystems)
+        sysBtnRow1.addView(btnEditProf)
+        sysCard.addView(sysBtnRow1)
+
+        val sysBtnRow2 = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(6), 0, 0) }
+        }
+        val btnTransferCompany = TextView(activity).apply {
+            text = if (isWorkerEditUnlocked) "🏢 Move to Another Company" else "🔒 Move to Another Company"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            background = roundedRect(if (isWorkerEditUnlocked) "#059669" else "#94A3B8", dp(9))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.3f).apply {
+                setMargins(0, 0, dp(3), 0)
+            }
+            setOnClickListener { requireUnlocked { showReassignWorkerCompanyDialog(w) } }
+        }
+        val btnDeleteGhost = TextView(activity).apply {
+            text = if (isWorkerEditUnlocked) "🗑️ Remove Device" else "🔒 Remove Device"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            background = roundedRect(if (isWorkerEditUnlocked) "#E11D48" else "#94A3B8", dp(9))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.9f).apply {
+                setMargins(dp(3), 0, 0, 0)
+            }
+            setOnClickListener { requireUnlocked { confirmDeleteWorkerNodeDialog(w) } }
+        }
+        sysBtnRow2.addView(btnTransferCompany)
+        sysBtnRow2.addView(btnDeleteGhost)
+        sysCard.addView(sysBtnRow2)
+
         pCard.addView(sysCard)
 
         val totalDays = maxOf(1, w.totalUnits + w.absentCount)
@@ -1011,6 +1173,10 @@ class MasterExecutiveDashboard(
         }
         body.addView(calCard)
 
+        val topo = SpatialReinforcementEngine.getTopologySummary(activity, store)
+        val (cLat, cLng) = computeReferenceCenterLatLng(workersList, topo)
+        val proj = computeWorkerRadarProjection(w, 0, cLat, cLng)
+
         val aiCard = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(14), dp(14), dp(14))
@@ -1029,8 +1195,11 @@ class MasterExecutiveDashboard(
         aiCard.addView(TextView(activity).apply {
             val refLabel = if (w.remoteRefApplied) "✓ Master Reference Seed Active" else "Auto Seed Active"
             val coordsStr = if (w.lastLat != 0.0) String.format(Locale.US, "%.5f, %.5f", w.lastLat, w.lastLng) else "Waiting GPS"
-            val zoneVerdict = classifyWorkerZoneLabel(w)
-            text = "• Live Status: $zoneVerdict\n• Silicon Shift Steps: ${w.shiftSteps} steps · Work Match: ${w.aiScore}%\n• Worker Live GPS: $coordsStr (${w.distanceMeters.toInt()}m from Floor Center)\n• Gate-to-Floor Auto-Shift: +${w.rlDriftMeters.toInt()}m (${w.rlConfidencePct}% Accuracy) · $refLabel\n• Today In: ${w.inTime} | Night: ${w.nightTime.ifBlank { "—" }}"
+            text = "• Live Status: ${proj.zoneHeadline}\n" +
+                "• Silicon Shift Steps: ${w.shiftSteps} steps · Work Match: ${w.aiScore}%\n" +
+                "• Worker Live GPS: $coordsStr (${formatDistanceReadable(proj.effectiveDistM)} · ${proj.compassDir})\n" +
+                "• ${proj.calibrationLine} · $refLabel\n" +
+                "• Today In: ${w.inTime} | Night: ${w.nightTime.ifBlank { "—" }}"
             setTextColor(Color.parseColor("#475569"))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
             setPadding(0, dp(4), 0, 0)
@@ -1040,13 +1209,15 @@ class MasterExecutiveDashboard(
     }
 
     private fun buildReportsTab(host: LinearLayout) {
-        val list = if (workersList.isNotEmpty()) workersList else listOf(buildSelfFallbackWorkerNode())
-        host.addView(buildTopHeader("📊 Attendance Analytics & Reports", "30-Day Trend, Shift Breakdown & 1-Tap Excel/HTML/WhatsApp Export"))
+        val list = workersList
+        host.addView(buildTopHeader("📊 Attendance Analytics & Reports", "Per-Company or Enterprise-Wide 30-Day Trend & 1-Tap Excel/WhatsApp Export"))
 
         val body = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(14), dp(14), dp(18))
         }
+
+        body.addView(buildMultiCompanySelectorBar())
 
         val chartCard = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -1077,7 +1248,7 @@ class MasterExecutiveDashboard(
             ).apply { setMargins(0, dp(12), 0, 0) }
         }
         expCard.addView(TextView(activity).apply {
-            text = "Export All Workers Monthly Hajri Report"
+            text = "Export Scoped Workers Monthly Hajri Report (${list.size} Workers)"
             setTextColor(Color.parseColor("#0F172A"))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
             setTypeface(null, Typeface.BOLD)
@@ -1120,28 +1291,6 @@ class MasterExecutiveDashboard(
         host.addView(body)
     }
 
-    private fun classifyWorkerZoneCategory(w: FirebaseWorkerNode): String {
-        val isSleepingOrRoom = w.todayBadge == "🏠" ||
-            (w.shiftSteps == 0 && w.aiMode.contains("ROOM/REST CLUSTER", ignoreCase = true)) ||
-            (w.isResident && w.aiScore < 55 && w.shiftSteps < 60)
-        val isOutside = !w.insideZone || w.distanceMeters > (w.dutyRadiusMeters.coerceAtLeast(150f) * 1.45f)
-        return when {
-            isOutside -> "OUTSIDE"
-            isSleepingOrRoom -> "ROOM"
-            w.todayStatus == "WORKING" || w.todayStatus == "WORKING_DOUBLE" -> "WORKING"
-            else -> "FLOOR"
-        }
-    }
-
-    private fun classifyWorkerZoneLabel(w: FirebaseWorkerNode): String {
-        return when (classifyWorkerZoneCategory(w)) {
-            "OUTSIDE" -> "🔴 Outside Factory (${formatDistanceReadable(w.distanceMeters)} away)"
-            "ROOM" -> "🟠 In Company Room (${w.distanceMeters.toInt()}m · ${w.shiftSteps} Steps)"
-            "WORKING" -> "⏳ Working Shift on Floor (${w.distanceMeters.toInt()}m from Center)"
-            else -> "🟢 Active on Machine Floor (${w.distanceMeters.toInt()}m from Center)"
-        }
-    }
-
     private fun formatDistanceReadable(meters: Float): String {
         return if (meters >= 1000f) {
             String.format(Locale.US, "%.1f km", meters / 1000f)
@@ -1154,27 +1303,140 @@ class MasterExecutiveDashboard(
         list: List<FirebaseWorkerNode>,
         topo: SpatialTopologySummary
     ): Pair<Double, Double> {
-        if (topo.convergedLat != 0.0 && topo.convergedLng != 0.0) {
+        val fb = FirebaseSyncManager.get(activity)
+        val activeComp = fb.getActiveCompanyProfile()
+        if (activeComp.floorLat > 1.0 && activeComp.floorLng > 1.0) {
+            return activeComp.floorLat to activeComp.floorLng
+        }
+        if (topo.convergedLat > 1.0 && topo.convergedLng > 1.0) {
             return topo.convergedLat to topo.convergedLng
         }
-        val valid = list.filter { it.lastLat != 0.0 && it.lastLng != 0.0 }
-        if (valid.isNotEmpty()) {
-            val avgLat = valid.map { it.lastLat }.average()
-            val avgLng = valid.map { it.lastLng }.average()
-            return avgLat to avgLng
+        val inZoneValid = list.filter { it.insideZone && it.hasRealLiveGps && it.lastLat > 1.0 && it.lastLng > 1.0 }
+        if (inZoneValid.isNotEmpty()) {
+            return inZoneValid.map { it.lastLat }.average() to inZoneValid.map { it.lastLng }.average()
         }
         return 21.39701 to 72.93793
     }
 
-    private fun compassDirectionBetween(centerLat: Double, centerLng: Double, targetLat: Double, targetLng: Double): String {
-        if (targetLat == 0.0 || targetLng == 0.0) return "Center"
-        val dN = (targetLat - centerLat) * 111_320.0
-        val dE = (targetLng - centerLng) * 111_320.0 * kotlin.math.cos(centerLat * Math.PI / 180.0)
-        if (kotlin.math.hypot(dN, dE) < 5.0) return "At Center"
-        val deg = ((kotlin.math.atan2(dE, dN) * 180.0 / Math.PI) + 360.0) % 360.0
-        val dirs = arrayOf("North", "North-East", "East", "South-East", "South", "South-West", "West", "North-West")
-        val idx = (((deg + 22.5) % 360.0) / 45.0).toInt().coerceIn(0, 7)
-        return dirs[idx]
+    private fun computeWorkerRadarProjection(
+        w: FirebaseWorkerNode,
+        index: Int,
+        centerLat: Double,
+        centerLng: Double
+    ): WorkerRadarProjection {
+        val dN = if (w.lastLat > 1.0) (w.lastLat - centerLat) * 111_320.0 else 0.0
+        val dE = if (w.lastLng > 1.0) (w.lastLng - centerLng) * 111_320.0 * kotlin.math.cos(centerLat * Math.PI / 180.0) else 0.0
+        val rawGpsDistM = kotlin.math.hypot(dE, dN).toFloat()
+
+        val isStaticDutyFallback = !w.hasRealLiveGps || (rawGpsDistM < 35f && w.distanceMeters > 40f)
+        val isCrossContinentGps = rawGpsDistM > 50_000f
+
+        val effectiveDistM = when {
+            isCrossContinentGps -> w.distanceMeters.coerceAtLeast(0f)
+            isStaticDutyFallback -> if (w.distanceMeters > 0f) w.distanceMeters else rawGpsDistM
+            w.distanceMeters > 0f -> w.distanceMeters
+            else -> rawGpsDistM
+        }
+
+        val bearingRad = if (!isCrossContinentGps && rawGpsDistM >= 4f && (!isStaticDutyFallback || rawGpsDistM >= 12f)) {
+            ((kotlin.math.atan2(dE, dN) + 2.0 * Math.PI) % (2.0 * Math.PI))
+        } else {
+            val hashAngDeg = ((w.deviceId.hashCode() and 0x7FFFFFFF) % 360 + index * 67) % 360
+            hashAngDeg * Math.PI / 180.0
+        }
+
+        val compassDir = if (effectiveDistM < 6f) {
+            "Floor Center"
+        } else {
+            val deg = ((bearingRad * 180.0 / Math.PI) + 360.0) % 360.0
+            val dirs = arrayOf("North", "North-East", "East", "South-East", "South", "South-West", "West", "North-West")
+            val idx = (((deg + 22.5) % 360.0) / 45.0).toInt().coerceIn(0, 7)
+            dirs[idx]
+        }
+
+        val maxAllowedFence = w.dutyRadiusMeters.coerceAtLeast(150f) * 1.45f
+        val isOutside = !w.insideZone || effectiveDistM > 260f || effectiveDistM > maxAllowedFence
+        val isSleepingOrRoom = !isOutside && (
+            w.todayBadge == "🏠" ||
+                (w.shiftSteps == 0 && w.aiMode.contains("ROOM/REST CLUSTER", ignoreCase = true)) ||
+                (w.isResident && w.aiScore < 55 && w.shiftSteps < 60)
+            )
+        val isWorkingNow = !isOutside && !isSleepingOrRoom && (
+            w.todayStatus == "WORKING" || w.todayStatus == "WORKING_DOUBLE"
+            )
+        val isIdleZeroSteps = !isOutside && !isSleepingOrRoom && w.shiftSteps == 0 &&
+            w.todayStatus != "PRESENT" && w.todayStatus != "DOUBLE"
+
+        val zoneCat = when {
+            isOutside -> "OUTSIDE"
+            isSleepingOrRoom -> "ROOM"
+            isWorkingNow -> "WORKING"
+            isIdleZeroSteps -> "IDLE_FLOOR"
+            else -> "FLOOR"
+        }
+
+        val cleanBadge = if (isOutside && (w.todayBadge == "⏳" || w.todayStatus == "WORKING")) {
+            "·"
+        } else if (isOutside && (w.todayBadge == "P⏳" || w.todayStatus == "WORKING_DOUBLE")) {
+            "P"
+        } else {
+            w.todayBadge
+        }
+
+        val distFormatted = formatDistanceReadable(effectiveDistM)
+        val (headline, shortTag, colorHex) = when (zoneCat) {
+            "OUTSIDE" -> Triple(
+                "🔴 Outside Factory ($distFormatted away · Dwelling Paused)",
+                "Outside Gate",
+                "#E11D48"
+            )
+            "ROOM" -> Triple(
+                "🟠 In Company Room ($distFormatted · ${w.shiftSteps} Steps)",
+                "Company Room",
+                "#D97706"
+            )
+            "WORKING" -> Triple(
+                "⏳ Working Shift on Floor ($distFormatted from Center)",
+                "Working Floor",
+                "#0284C7"
+            )
+            "IDLE_FLOOR" -> Triple(
+                "🟡 Inside Premises ($distFormatted · 0 Steps / Idle)",
+                "Inside (0 Steps)",
+                "#0D9488"
+            )
+            else -> Triple(
+                "🟢 Verified on Machine Floor ($distFormatted from Center)",
+                "Machine Floor",
+                "#059669"
+            )
+        }
+
+        val calibrationLine = when (zoneCat) {
+            "OUTSIDE" -> "🚫 Outside Factory Perimeter ($distFormatted away) — Auto-Dwelling Paused until Gate Re-Entry"
+            "ROOM" -> "🛏️ Sleeping Room / Rest Zone ($distFormatted) — Protected against False Double PP"
+            else -> {
+                val shiftM = w.rlDriftMeters.toInt()
+                if (shiftM > 0) {
+                    "🎯 AI Floor Calibration: Gate Lock se +${shiftM}m andar Machine Floor par auto-corrected (${w.rlConfidencePct}% Accuracy)"
+                } else {
+                    "🎯 AI Floor Calibration: Direct Machine Floor GPS Locked (${w.rlConfidencePct}% Accuracy)"
+                }
+            }
+        }
+
+        return WorkerRadarProjection(
+            worker = w,
+            effectiveDistM = effectiveDistM,
+            bearingRad = bearingRad,
+            compassDir = compassDir,
+            zoneCategory = zoneCat,
+            cleanBadge = cleanBadge,
+            zoneHeadline = headline,
+            zoneShortTag = shortTag,
+            zoneColorHex = colorHex,
+            calibrationLine = calibrationLine
+        )
     }
 
     private fun openCoordinateInGoogleMaps(lat: Double, lng: Double, label: String) {
@@ -1199,15 +1461,20 @@ class MasterExecutiveDashboard(
     }
 
     private fun buildMapTab(host: LinearLayout) {
-        val list = if (workersList.isNotEmpty()) workersList else listOf(buildSelfFallbackWorkerNode())
-        val sel = selectedWorker ?: list.first()
+        val rawList = if (workersList.isNotEmpty()) workersList else listOf(buildSelfFallbackWorkerNode())
         val topo = SpatialReinforcementEngine.getTopologySummary(activity, store)
-        val (centerLat, centerLng) = computeReferenceCenterLatLng(list, topo)
+        val (centerLat, centerLng) = computeReferenceCenterLatLng(rawList, topo)
+
+        val projections = rawList.mapIndexed { idx, wk ->
+            computeWorkerRadarProjection(wk, idx, centerLat, centerLng)
+        }
+        val selProj = projections.find { it.worker.deviceId == selectedWorker?.deviceId } ?: projections.first()
+        val sel = selProj.worker
 
         host.addView(
             buildTopHeader(
                 "📍 Live Factory Compass Radar & Zone Map",
-                "True GPS Direction (N·E·S·W) • Tap Any Worker Pin on Radar or List Below"
+                "3 Concentric Zones (150m Floor • 260m Buffer • Outside) • Tap Any Worker Pin"
             )
         )
 
@@ -1216,11 +1483,12 @@ class MasterExecutiveDashboard(
             setPadding(dp(14), dp(12), dp(14), dp(18))
         }
 
-        // 1. 4-Zone Human-Understandable Live Counter Strip
-        val floorCount = list.count { classifyWorkerZoneCategory(it) == "FLOOR" }
-        val workingCount = list.count { classifyWorkerZoneCategory(it) == "WORKING" }
-        val roomCount = list.count { classifyWorkerZoneCategory(it) == "ROOM" }
-        val outsideCount = list.count { classifyWorkerZoneCategory(it) == "OUTSIDE" }
+        body.addView(buildMultiCompanySelectorBar())
+
+        val floorCount = projections.count { it.zoneCategory == "FLOOR" || it.zoneCategory == "IDLE_FLOOR" }
+        val workingCount = projections.count { it.zoneCategory == "WORKING" }
+        val roomCount = projections.count { it.zoneCategory == "ROOM" }
+        val outsideCount = projections.count { it.zoneCategory == "OUTSIDE" }
 
         val zoneStrip = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1264,10 +1532,9 @@ class MasterExecutiveDashboard(
         }
         body.addView(zoneStrip)
 
-        // 2. Interactive True-GPS Compass Radar with Anti-Overlap Pins & Tap-to-Select
         val radarView = RadarZoneView(
             context = activity,
-            workers = list,
+            projections = projections,
             selectedId = sel.deviceId,
             topo = topo,
             centerLat = centerLat,
@@ -1279,29 +1546,25 @@ class MasterExecutiveDashboard(
         ).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(300)
+                dp(330)
             )
         }
         body.addView(radarView)
 
-        // Legend row right under Radar
         val legendRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             setPadding(dp(6), dp(6), dp(6), dp(2))
         }
         legendRow.addView(TextView(activity).apply {
-            text = "🎯 Green Center = Machine Floor   •   🟠 Orange Dot = Gate Lock   •   Tap any worker circle on radar"
+            text = "🟢 Inner = 150m Floor  •  🟣 Dashed = 260m Buffer  •  🔴 Outer Band = Outside (>260m)"
             setTextColor(Color.parseColor("#475569"))
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10f)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9.5f)
             setTypeface(null, Typeface.BOLD)
             gravity = Gravity.CENTER
         })
         body.addView(legendRow)
 
-        // 3. Selected Worker Spotlight Card (Zero Repeated Text, Clear Metrics + 1-Tap Google Maps)
-        val compassDir = compassDirectionBetween(centerLat, centerLng, sel.lastLat, sel.lastLng)
-        val cleanZoneLabel = classifyWorkerZoneLabel(sel)
         val selCard = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(14), dp(14), dp(14))
@@ -1317,14 +1580,14 @@ class MasterExecutiveDashboard(
             gravity = Gravity.CENTER_VERTICAL
         }
         selHeader.addView(TextView(activity).apply {
-            text = "👤 ${sel.name}  [${sel.todayBadge}]"
+            text = "👤 ${sel.name}  [${selProj.cleanBadge}]"
             setTextColor(Color.parseColor("#0F172A"))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f)
             setTypeface(null, Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         })
         selHeader.addView(TextView(activity).apply {
-            text = "${formatDistanceReadable(sel.distanceMeters)} ($compassDir)"
+            text = "${formatDistanceReadable(selProj.effectiveDistM)} (${selProj.compassDir})"
             setTextColor(Color.parseColor("#4F46E5"))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
             setTypeface(null, Typeface.BOLD)
@@ -1332,24 +1595,17 @@ class MasterExecutiveDashboard(
         selCard.addView(selHeader)
 
         selCard.addView(TextView(activity).apply {
-            text = cleanZoneLabel
-            setTextColor(Color.parseColor("#047857"))
+            text = selProj.zoneHeadline
+            setTextColor(Color.parseColor(selProj.zoneColorHex))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
             setTypeface(null, Typeface.BOLD)
             setPadding(0, dp(4), 0, 0)
         })
 
-        val gateShiftMeters = sel.rlDriftMeters.toInt()
-        val gateShiftText = if (gateShiftMeters > 0) {
-            "Gate Lock se +${gateShiftMeters}m andar Machine Floor par auto-corrected (${sel.rlConfidencePct}% Accuracy)"
-        } else {
-            "Direct Machine Floor GPS Locked (${sel.rlConfidencePct}% Accuracy)"
-        }
-
         selCard.addView(TextView(activity).apply {
-            text = "• 📞 ${sel.phone}  |  🕒 In: ${sel.inTime}${if (sel.nightTime.isNotBlank()) " · Night: ${sel.nightTime}" else ""}\n" +
+            text = "• 📞 ${sel.phone}  |  🏭 ${sel.companyName}  |  🕒 In: ${sel.inTime}\n" +
                 "• 👣 Physical Shift Steps: ${sel.shiftSteps} steps  |  🤖 Work Floor Sensor Match: ${sel.aiScore}%\n" +
-                "• 🎯 AI Location Calibration: $gateShiftText"
+                "• ${selProj.calibrationLine}"
             setTextColor(Color.parseColor("#334155"))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
             setPadding(0, dp(6), 0, 0)
@@ -1374,7 +1630,7 @@ class MasterExecutiveDashboard(
                 setMargins(0, 0, dp(4), 0)
             }
             setOnClickListener {
-                openCoordinateInGoogleMaps(sel.lastLat, sel.lastLng, "${sel.name} (${sel.todayBadge})")
+                openCoordinateInGoogleMaps(sel.lastLat, sel.lastLng, "${sel.name} (${selProj.cleanBadge})")
             }
         }
         val btnOpenProfile = TextView(activity).apply {
@@ -1400,7 +1656,6 @@ class MasterExecutiveDashboard(
         selCard.addView(selBtnRow)
         body.addView(selCard)
 
-        // 4. All Workers Tappable Live Distance List (Tap any worker to focus on radar!)
         val listCard = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(12), dp(14), dp(12))
@@ -1418,16 +1673,9 @@ class MasterExecutiveDashboard(
             setPadding(0, 0, 0, dp(6))
         })
 
-        for (wk in list) {
+        for (p in projections) {
+            val wk = p.worker
             val isSel = wk.deviceId == sel.deviceId
-            val wkDir = compassDirectionBetween(centerLat, centerLng, wk.lastLat, wk.lastLng)
-            val wkZoneCat = classifyWorkerZoneCategory(wk)
-            val (dotHex, zoneShort) = when (wkZoneCat) {
-                "OUTSIDE" -> "#E11D48" to "Outside Gate"
-                "ROOM" -> "#D97706" to "Company Room"
-                "WORKING" -> "#0284C7" to "Working Floor"
-                else -> "#059669" to "Machine Floor"
-            }
             val itemRow = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -1448,12 +1696,12 @@ class MasterExecutiveDashboard(
                 }
             }
             itemRow.addView(TextView(activity).apply {
-                text = wk.todayBadge
+                text = p.cleanBadge
                 setTextColor(Color.WHITE)
                 setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
                 setTypeface(null, Typeface.BOLD)
                 gravity = Gravity.CENTER
-                background = roundedRect(dotHex, dp(8))
+                background = roundedRect(p.zoneColorHex, dp(8))
                 layoutParams = LinearLayout.LayoutParams(dp(32), dp(26)).apply {
                     setMargins(0, 0, dp(10), 0)
                 }
@@ -1463,13 +1711,13 @@ class MasterExecutiveDashboard(
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
             infoCol.addView(TextView(activity).apply {
-                text = "${wk.name} • $zoneShort"
+                text = "${wk.name} • ${p.zoneShortTag}"
                 setTextColor(Color.parseColor("#0F172A"))
                 setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
                 setTypeface(null, Typeface.BOLD)
             })
             infoCol.addView(TextView(activity).apply {
-                text = "Dist: ${formatDistanceReadable(wk.distanceMeters)} ($wkDir) • Steps: ${wk.shiftSteps} • AI: ${wk.aiScore}%"
+                text = "Dist: ${formatDistanceReadable(p.effectiveDistM)} (${p.compassDir}) • Steps: ${wk.shiftSteps} • AI: ${wk.aiScore}%"
                 setTextColor(Color.parseColor("#64748B"))
                 setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10f)
             })
@@ -1486,7 +1734,7 @@ class MasterExecutiveDashboard(
         }
         body.addView(listCard)
 
-        // 5. Clean, Understandable Factory AI Calibration Summary Card
+        val activeComp = FirebaseSyncManager.get(activity).getActiveCompanyProfile()
         val rlCard = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(14), dp(14), dp(14))
@@ -1497,7 +1745,7 @@ class MasterExecutiveDashboard(
             ).apply { setMargins(0, dp(12), 0, 0) }
         }
         rlCard.addView(TextView(activity).apply {
-            text = "🏭 Company Building & Gate Auto-Calibration Summary"
+            text = "🏭 ${activeComp.companyName} — Building & Gate Calibration"
             setTextColor(Color.parseColor("#FDE047"))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
             setTypeface(null, Typeface.BOLD)
@@ -1526,106 +1774,769 @@ class MasterExecutiveDashboard(
     }
 
     private fun buildSettingsTab(host: LinearLayout) {
-        val prof = FirebaseSyncManager.get(activity).getLocalProfile()
+        val fb = FirebaseSyncManager.get(activity)
+        val prof = fb.getLocalProfile()
         val cfg = store.getConfig()
-        host.addView(buildTopHeader("⚙️ Master Settings & Management", "Company Profile, Geofence Rules, 10-Sensor Habit AI & Firebase Sync"))
+        val companies = fb.getAllCompaniesInstant()
+        val activeComp = fb.getActiveCompanyProfile()
+        val activeSlug = fb.getActiveCompanyFilterSlug()
+        val allWorkersCount = fb.getCachedWorkersInstant(applyCompanyFilter = false).size
+        val hideGhost = fb.isHideMasterAndGhostDevicesEnabled()
+        val liveRules = OutOfBoxTruthEngine.getLiveRules(activity)
+
+        host.addView(
+            buildTopHeader(
+                "⚙️ Executive Settings & Multi-Company Hub",
+                "100+ Company Directory • Per-Unit GPS Command • Zero-APK Live Rules • OTA"
+            )
+        )
 
         val body = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(14), dp(14), dp(18))
+            setPadding(dp(14), dp(14), dp(14), dp(22))
         }
 
-        val items = listOf(
-            Triple("👤", "My Master Profile & Company Name", "${prof.name} • ${prof.phone} • ${prof.companyName.ifBlank { "Set Company Name" }}") to {
+        val masterHero = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(Color.parseColor("#1E1B4B"), Color.parseColor("#312E81"))
+            ).apply { cornerRadius = dp(18).toFloat() }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 0, 0, dp(12)) }
+        }
+
+        val mTop = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val mCol = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        mCol.addView(TextView(activity).apply {
+            text = "👑 ${prof.name.ifBlank { "Master Executive" }}"
+            setTextColor(Color.parseColor("#FDE047"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15.5f)
+            setTypeface(null, Typeface.BOLD)
+        })
+        mCol.addView(TextView(activity).apply {
+            text = "📞 ${prof.phone.ifBlank { "Tap Edit to set phone" }} • 🏭 ${prof.companyName.ifBlank { "Saboo Silk Mills" }}"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+            setPadding(0, dp(2), 0, 0)
+        })
+        mCol.addView(TextView(activity).apply {
+            text = "📱 ${prof.deviceModel} • Enterprise Super-Admin"
+            setTextColor(Color.parseColor("#C7D2FE"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10f)
+            setPadding(0, dp(2), 0, 0)
+        })
+
+        val btnEditMaster = TextView(activity).apply {
+            text = "✏️ Edit Profile"
+            setTextColor(Color.parseColor("#1E1B4B"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            background = roundedRect("#FDE047", dp(10))
+            setOnClickListener {
                 showSmartProfileOnboardingIfNeeded(activity, store, forceEdit = true) {
                     renderCurrentTab()
                 }
-            },
-            Triple("📍", "Lock Current GPS as Company Duty Center", if (cfg.isSet) "Locked: ${String.format(Locale.US, "%.5f, %.5f", cfg.lat, cfg.lng)}" else "Tap to lock current GPS") to {
-                onLockGps()
-            },
-            Triple("🌐", "Push Company Reference GPS to ALL Workers", "Remotely sets starting Reference Seed for all workers (+ AI Auto-Learn)") to {
-                showFleetReferencePushDialog()
-            },
-            Triple("⚡", "Live Engine Rules (Zero-APK Instant Hot-Update)", "Change Last-40m Commit, Food Break & Step Thresholds remotely via Firebase") to {
-                showLiveEngineRulesDialog()
-            },
-            Triple("🧭", "Enter Company Lat / Lng Manually", "Set exact Google Maps coordinates") to {
-                onSetLatLng()
-            },
-            Triple("🛡️", "Geofence Radius, Dwell & Weekly Off Rules", "Radius: ${cfg.radiusMeters.toInt()}m • Dwell: ${cfg.dwellMinutes}m") to {
-                onOpenGeofenceRules()
-            },
-            Triple("🏠", "Company Room Resident Shield & 10-Sensor Habit AI", CompanyRoomGuard.modeDisplayName(activity)) to {
-                onOpenRoomGuard()
-            },
-            Triple("🔬", "Run Live 10-Sensor Personal Habit AI Diagnostic", "Inspect Fisher weights & Work vs Room Cluster score") to {
-                onRunHabitAiDiag()
-            },
-            Triple("☁️", "Force Sync Firebase Realtime DB & Local Vault", "Project: auto-hajri-default-rtdb + Documents/AutoHajriVault") to {
-                FirebaseSyncManager.get(activity).syncAllLocalRecords()
-                PermanentHajriVault.backupAsync(activity)
-                refreshFirebaseData(showToast = true)
-            },
-            Triple("📤", "Share Worker APK Link via WhatsApp", "Send AutoHajriPro_Worker.apk download link to workers") to {
-                shareWorkerApkLink()
-            },
-            Triple("🔄", "Check for App Update (v${BuildConfig.VERSION_NAME})", "2020–2061 Permanent Signing Key • In-App 0%–100% OTA") to {
-                onCheckOtaUpdate()
-            },
-            Triple("📅", "Switch to Compact 3-Row Pop-Up Calendar Card", "View your personal 3×11 floating attendance card") to {
-                onSwitchToCalendarPopup()
             }
-        )
+        }
+        mTop.addView(mCol)
+        mTop.addView(btnEditMaster)
+        masterHero.addView(mTop)
 
-        for ((meta, act) in items) {
-            val (ic, title, sub) = meta
-            val row = LinearLayout(activity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(12), dp(12), dp(12), dp(12))
-                background = roundedRect("#FFFFFF", dp(16), "#E2E8F0", dp(1))
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { setMargins(0, 0, 0, dp(8)) }
-                setOnClickListener { act() }
+        val hideToggleBar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            background = roundedRect(
+                if (hideGhost) "#065F46" else "#334155",
+                dp(12),
+                if (hideGhost) "#10B981" else "#64748B",
+                dp(1)
+            )
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(12), 0, 0) }
+            setOnClickListener {
+                fb.setHideMasterAndGhostDevicesEnabled(!hideGhost)
+                Toast.makeText(
+                    activity,
+                    if (!hideGhost) "🛡️ Master phone & idle test devices hidden from Worker Radar!"
+                    else "👁️ Showing all devices (including Master phone) on Worker Radar",
+                    Toast.LENGTH_SHORT
+                ).show()
             }
-            val iconBox = TextView(activity).apply {
-                text = ic
-                gravity = Gravity.CENTER
-                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16f)
-                background = roundedRect("#EEF2FF", dp(12))
-                layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply {
-                    setMargins(0, 0, dp(12), 0)
+        }
+        hideToggleBar.addView(TextView(activity).apply {
+            text = if (hideGhost) "🛡️ Hide Master Phone from Worker Attendance & Radar: ON ✓"
+            else "👁️ Hide Master Phone from Worker Attendance & Radar: OFF (Tap)"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+            setTypeface(null, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        masterHero.addView(hideToggleBar)
+        body.addView(masterHero)
+
+        val compHubCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            background = roundedRect("#FFFFFF", dp(18), "#6366F1", dp(2))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 0, 0, dp(12)) }
+        }
+        compHubCard.addView(TextView(activity).apply {
+            text = "🏢 Multi-Company Enterprise Hub (Built for 100s of Companies)"
+            setTextColor(Color.parseColor("#1E1B4B"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
+            setTypeface(null, Typeface.BOLD)
+        })
+        compHubCard.addView(TextView(activity).apply {
+            val activeLabel = if (activeSlug == "__ALL__") "All Companies (${companies.size} Units)" else activeComp.companyName
+            text = "Active Scope: $activeLabel • Total Units: ${companies.size} • Total Fleet: $allWorkersCount Workers"
+            setTextColor(Color.parseColor("#4F46E5"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, dp(3), 0, dp(10))
+        })
+
+        val compScroll = HorizontalScrollView(activity).apply {
+            isHorizontalScrollBarEnabled = false
+        }
+        val compPillRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, dp(10))
+        }
+        val allActive = activeSlug == "__ALL__"
+        compPillRow.addView(TextView(activity).apply {
+            text = "🌐 All Units (${companies.size})"
+            setTextColor(Color.parseColor(if (allActive) "#FFFFFF" else "#1E1B4B"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(11), dp(6), dp(11), dp(6))
+            background = roundedRect(if (allActive) "#4F46E5" else "#EEF2FF", dp(14), "#6366F1", dp(1))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 0, dp(6), 0) }
+            setOnClickListener {
+                fb.setActiveCompanyFilterSlug("__ALL__")
+            }
+        })
+        for (c in companies.take(12)) {
+            val isSel = activeSlug == c.companySlug
+            compPillRow.addView(TextView(activity).apply {
+                text = "🏭 ${c.companyName} (${c.workerCount})"
+                setTextColor(Color.parseColor(if (isSel) "#FFFFFF" else "#1E1B4B"))
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+                setTypeface(null, Typeface.BOLD)
+                setPadding(dp(11), dp(6), dp(11), dp(6))
+                background = roundedRect(if (isSel) "#059669" else "#F8FAFC", dp(14), "#CBD5E1", dp(1))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { setMargins(0, 0, dp(6), 0) }
+                setOnClickListener {
+                    fb.setActiveCompanyFilterSlug(c.companySlug)
+                }
+            })
+        }
+        compScroll.addView(compPillRow)
+        compHubCard.addView(compScroll)
+
+        val compBtnRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val btnDir = TextView(activity).apply {
+            text = "📂 Search 100+ Companies"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(8), dp(9), dp(8), dp(9))
+            background = roundedRect("#4F46E5", dp(10))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.15f).apply {
+                setMargins(0, 0, dp(4), 0)
+            }
+            setOnClickListener { showMultiCompanyDirectoryDialog() }
+        }
+        val btnNewComp = TextView(activity).apply {
+            text = "➕ Add New Company"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(8), dp(9), dp(8), dp(9))
+            background = roundedRect("#059669", dp(10))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                setMargins(dp(4), 0, 0, 0)
+            }
+            setOnClickListener { showCreateOrEditCompanyDialog(null) }
+        }
+        compBtnRow.addView(btnDir)
+        compBtnRow.addView(btnNewComp)
+        compHubCard.addView(compBtnRow)
+        body.addView(compHubCard)
+
+        val gpsCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            background = roundedRect("#FFFFFF", dp(18), "#E2E8F0", dp(1))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 0, 0, dp(12)) }
+        }
+        gpsCard.addView(TextView(activity).apply {
+            text = "📍 ${activeComp.companyName} — GPS & Geofence Command"
+            setTextColor(Color.parseColor("#0F172A"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
+            setTypeface(null, Typeface.BOLD)
+        })
+        val displayLat = if (cfg.isSet) cfg.lat else activeComp.lat
+        val displayLng = if (cfg.isSet) cfg.lng else activeComp.lng
+        gpsCard.addView(TextView(activity).apply {
+            text = String.format(
+                Locale.US,
+                "Locked Center: %.5f, %.5f • Radius: %dm • Start Dwell: %dm",
+                displayLat, displayLng, cfg.radiusMeters.toInt(), cfg.dwellMinutes
+            )
+            setTextColor(Color.parseColor("#047857"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, dp(3), 0, dp(10))
+        })
+
+        val gpsBtnRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 0, 0, dp(8)) }
+        }
+        val btnLockLive = TextView(activity).apply {
+            text = "📍 Lock Live GPS"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(6), dp(9), dp(6), dp(9))
+            background = roundedRect("#059669", dp(10))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                setMargins(0, 0, dp(3), 0)
+            }
+            setOnClickListener { onLockGps() }
+        }
+        val btnManualGps = TextView(activity).apply {
+            text = "🧭 Manual Lat/Lng"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(6), dp(9), dp(6), dp(9))
+            background = roundedRect("#0284C7", dp(10))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                setMargins(dp(3), 0, dp(3), 0)
+            }
+            setOnClickListener { onSetLatLng() }
+        }
+        val btnPushFleet = TextView(activity).apply {
+            text = "📡 Push to Workers"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(6), dp(9), dp(6), dp(9))
+            background = roundedRect("#D97706", dp(10))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.05f).apply {
+                setMargins(dp(3), 0, 0, 0)
+            }
+            setOnClickListener { showFleetReferencePushDialog() }
+        }
+        gpsBtnRow.addView(btnLockLive)
+        gpsBtnRow.addView(btnManualGps)
+        gpsBtnRow.addView(btnPushFleet)
+        gpsCard.addView(gpsBtnRow)
+
+        gpsCard.addView(
+            buildExecutiveSettingRow(
+                icon = "🛡️",
+                iconBgHex = "#ECFDF5",
+                title = "Geofence Radius, Dwell & Weekly Off Rules",
+                subtitle = "Radius: ${cfg.radiusMeters.toInt()}m • Arrival Dwell: ${cfg.dwellMinutes}m • Exit-Stop Active",
+                onClick = { onOpenGeofenceRules() }
+            )
+        )
+        body.addView(gpsCard)
+
+        val aiSectionCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(10))
+            background = roundedRect("#FFFFFF", dp(18), "#E2E8F0", dp(1))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 0, 0, dp(12)) }
+        }
+        aiSectionCard.addView(TextView(activity).apply {
+            text = "🧠 Out-of-the-Box Truth Engine & 12-Hour Shift Rules"
+            setTextColor(Color.parseColor("#0F172A"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, 0, 0, dp(8))
+        })
+        aiSectionCard.addView(
+            buildExecutiveSettingRow(
+                icon = "⚡",
+                iconBgHex = "#FEF3C7",
+                title = "Live Engine Rules (Zero-APK Instant Hot-Update)",
+                subtitle = "Last-${liveRules.finalCommitRemainingMins}m Lock • ${liveRules.protectedFoodBreakMins}m Food Break • Min ${liveRules.minDoubleDutySteps} Steps PP",
+                onClick = { showLiveEngineRulesDialog() }
+            )
+        )
+        aiSectionCard.addView(
+            buildExecutiveSettingRow(
+                icon = "🏠",
+                iconBgHex = "#E0F2FE",
+                title = "Company Room Resident Shield & Sleeping Pin",
+                subtitle = CompanyRoomGuard.modeDisplayName(activity),
+                onClick = { onOpenRoomGuard() }
+            )
+        )
+        aiSectionCard.addView(
+            buildExecutiveSettingRow(
+                icon = "🔬",
+                iconBgHex = "#F3E8FF",
+                title = "Run Live 10-Sensor & Silicon Step-Hub Diagnostic",
+                subtitle = "Inspect physical step cadence, Wi-Fi Wall-Shadow & Work vs Room score",
+                onClick = { onRunHabitAiDiag() }
+            )
+        )
+        body.addView(aiSectionCard)
+
+        val cloudCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(10))
+            background = roundedRect("#FFFFFF", dp(18), "#E2E8F0", dp(1))
+        }
+        cloudCard.addView(TextView(activity).apply {
+            text = "☁️ Cloud Sync, Worker Onboarding & OTA System"
+            setTextColor(Color.parseColor("#0F172A"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, 0, 0, dp(8))
+        })
+        cloudCard.addView(
+            buildExecutiveSettingRow(
+                icon = "📤",
+                iconBgHex = "#ECFDF5",
+                title = "Share Worker APK & Company Invite via WhatsApp",
+                subtitle = "Send AutoHajriPro_Worker.apk link for ${activeComp.companyName}",
+                onClick = { shareWorkerApkLink() }
+            )
+        )
+        cloudCard.addView(
+            buildExecutiveSettingRow(
+                icon = "☁️",
+                iconBgHex = "#EEF2FF",
+                title = "Force Sync Firebase Realtime DB & Local Vault",
+                subtitle = "Project: auto-hajri-default-rtdb + /meta/companies + AutoHajriVault",
+                onClick = {
+                    fb.syncAllLocalRecords()
+                    PermanentHajriVault.backupAsync(activity)
+                    refreshFirebaseData(showToast = true)
+                }
+            )
+        )
+        cloudCard.addView(
+            buildExecutiveSettingRow(
+                icon = "🔄",
+                iconBgHex = "#FEF3C7",
+                title = "Check for App Update (v${BuildConfig.VERSION_NAME})",
+                subtitle = "2020–2061 Permanent Signing Key • In-App 0%–100% Live OTA",
+                onClick = { onCheckOtaUpdate() }
+            )
+        )
+        cloudCard.addView(
+            buildExecutiveSettingRow(
+                icon = "📅",
+                iconBgHex = "#FFE4E6",
+                title = "Switch to Compact 3-Row Pop-Up Calendar Card",
+                subtitle = "View your personal 3×11 floating attendance card",
+                onClick = { onSwitchToCalendarPopup() }
+            )
+        )
+        body.addView(cloudCard)
+        host.addView(body)
+    }
+
+    private fun buildExecutiveSettingRow(
+        icon: String,
+        iconBgHex: String,
+        title: String,
+        subtitle: String,
+        onClick: () -> Unit
+    ): View {
+        val row = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            background = roundedRect("#F8FAFC", dp(14), "#E2E8F0", dp(1))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 0, 0, dp(6)) }
+            setOnClickListener { onClick() }
+        }
+        val iconBox = TextView(activity).apply {
+            text = icon
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f)
+            background = roundedRect(iconBgHex, dp(10))
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(38)).apply {
+                setMargins(0, 0, dp(10), 0)
+            }
+        }
+        val textCol = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        textCol.addView(TextView(activity).apply {
+            text = title
+            setTextColor(Color.parseColor("#0F172A"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+            setTypeface(null, Typeface.BOLD)
+        })
+        textCol.addView(TextView(activity).apply {
+            text = subtitle
+            setTextColor(Color.parseColor("#64748B"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10f)
+        })
+        row.addView(iconBox)
+        row.addView(textCol)
+        row.addView(TextView(activity).apply {
+            text = "›"
+            setTextColor(Color.parseColor("#94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16f)
+            setTypeface(null, Typeface.BOLD)
+        })
+        return row
+    }
+
+    private fun showMultiCompanyDirectoryDialog() {
+        val fb = FirebaseSyncManager.get(activity)
+        val companies = fb.getAllCompaniesInstant()
+        val activeSlug = fb.getActiveCompanyFilterSlug()
+        val allWorkersCount = fb.getCachedWorkersInstant(applyCompanyFilter = false).size
+
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(8))
+        }
+
+        val etSearch = EditText(activity).apply {
+            hint = "🔍 Search ${companies.size} companies / units..."
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = roundedRect("#F1F5F9", dp(12), "#CBD5E1", dp(1))
+        }
+        root.addView(etSearch)
+
+        val scroll = ScrollView(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(340)
+            ).apply { setMargins(0, dp(10), 0, 0) }
+        }
+        val listContainer = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        scroll.addView(listContainer)
+        root.addView(scroll)
+
+        var dialogRef: AlertDialog? = null
+
+        fun populateCompanyRows(query: String) {
+            listContainer.removeAllViews()
+            val q = query.trim().lowercase(Locale.US)
+
+            if (q.isEmpty() || "all companies".contains(q)) {
+                val isAllSelected = activeSlug == "__ALL__"
+                val allRow = LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                    background = roundedRect(
+                        if (isAllSelected) "#EEF2FF" else "#F8FAFC",
+                        dp(12),
+                        if (isAllSelected) "#4F46E5" else "#E2E8F0",
+                        dp(if (isAllSelected) 2 else 1)
+                    )
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { setMargins(0, 0, 0, dp(6)) }
+                    setOnClickListener {
+                        fb.setActiveCompanyFilterSlug("__ALL__")
+                        dialogRef?.dismiss()
+                    }
+                }
+                allRow.addView(TextView(activity).apply {
+                    text = "🌐 All Companies Overview (${companies.size} Units • $allWorkersCount Workers)"
+                    setTextColor(Color.parseColor("#1E1B4B"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
+                    setTypeface(null, Typeface.BOLD)
+                })
+                allRow.addView(TextView(activity).apply {
+                    text = "View enterprise-wide totals across every factory unit"
+                    setTextColor(Color.parseColor("#64748B"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10f)
+                })
+                listContainer.addView(allRow)
+            }
+
+            val matches = companies.filter {
+                q.isEmpty() || it.companyName.lowercase(Locale.US).contains(q) ||
+                    it.branchUnit.lowercase(Locale.US).contains(q)
+            }
+
+            for (comp in matches) {
+                val isSel = activeSlug == comp.companySlug
+                val row = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                    background = roundedRect(
+                        if (isSel) "#ECFDF5" else "#FFFFFF",
+                        dp(12),
+                        if (isSel) "#059669" else "#E2E8F0",
+                        dp(if (isSel) 2 else 1)
+                    )
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { setMargins(0, 0, 0, dp(6)) }
+                    setOnClickListener {
+                        fb.setActiveCompanyFilterSlug(comp.companySlug)
+                        Toast.makeText(activity, "Switched to ${comp.companyName}", Toast.LENGTH_SHORT).show()
+                        dialogRef?.dismiss()
+                    }
+                }
+                val col = LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                col.addView(TextView(activity).apply {
+                    text = "🏭 ${comp.companyName}${if (isSel) "  [ACTIVE ✓]" else ""}"
+                    setTextColor(Color.parseColor("#0F172A"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
+                    setTypeface(null, Typeface.BOLD)
+                })
+                col.addView(TextView(activity).apply {
+                    text = "👥 ${comp.workerCount} Workers • 🟢 ${comp.presentCount} Present • ⏳ ${comp.workingCount} Working"
+                    setTextColor(Color.parseColor("#047857"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+                    setTypeface(null, Typeface.BOLD)
+                })
+                col.addView(TextView(activity).apply {
+                    text = String.format(
+                        Locale.US,
+                        "📍 %.5f, %.5f • Radius: %dm • %s",
+                        comp.lat, comp.lng, comp.radiusMeters.toInt(), comp.branchUnit
+                    )
+                    setTextColor(Color.parseColor("#64748B"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9.5f)
+                })
+                row.addView(col)
+
+                val btnEdit = TextView(activity).apply {
+                    text = "✏️ Edit"
+                    setTextColor(Color.parseColor("#4F46E5"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+                    setTypeface(null, Typeface.BOLD)
+                    setPadding(dp(8), dp(6), dp(8), dp(6))
+                    background = roundedRect("#EEF2FF", dp(8))
+                    setOnClickListener {
+                        dialogRef?.dismiss()
+                        showCreateOrEditCompanyDialog(comp)
+                    }
+                }
+                row.addView(btnEdit)
+                listContainer.addView(row)
+            }
+        }
+
+        populateCompanyRows("")
+        etSearch.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                populateCompanyRows(s?.toString().orEmpty())
+            }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+
+        dialogRef = AlertDialog.Builder(activity)
+            .setTitle("🏢 Multi-Company Enterprise Directory")
+            .setView(root)
+            .setPositiveButton("➕ New Company / Unit") { _, _ ->
+                showCreateOrEditCompanyDialog(null)
+            }
+            .setNegativeButton("Close", null)
+            .create()
+        dialogRef.show()
+    }
+
+    private fun showCreateOrEditCompanyDialog(existing: CompanyEnterpriseProfile?) {
+        val fb = FirebaseSyncManager.get(activity)
+        val cfg = store.getConfig()
+        val layout = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(8))
+        }
+        val etName = EditText(activity).apply {
+            hint = "Company / Mill Name (e.g. Saboo Silk Mills Unit 2)"
+            setText(existing?.companyName ?: "")
+        }
+        val etBranch = EditText(activity).apply {
+            hint = "Branch / Area / Division (e.g. GIDC Sachin • Weaving)"
+            setText(existing?.branchUnit ?: "Main Factory Unit")
+        }
+        val defaultLat = existing?.lat ?: (if (cfg.isSet) cfg.lat else 21.397224)
+        val defaultLng = existing?.lng ?: (if (cfg.isSet) cfg.lng else 72.937668)
+        val etLat = EditText(activity).apply {
+            hint = "Factory GPS Latitude"
+            setText(String.format(Locale.US, "%.6f", defaultLat))
+        }
+        val etLng = EditText(activity).apply {
+            hint = "Factory GPS Longitude"
+            setText(String.format(Locale.US, "%.6f", defaultLng))
+        }
+        val etRadius = EditText(activity).apply {
+            hint = "Geofence Radius Meters (Default 150)"
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText((existing?.radiusMeters?.toInt() ?: 150).toString())
+        }
+        val etDwell = EditText(activity).apply {
+            hint = "Start Dwell Minutes (Default 15)"
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText((existing?.dwellMinutes ?: 15).toString())
+        }
+
+        layout.addView(TextView(activity).apply { text = "Company / Factory Name:"; textSize = 11f })
+        layout.addView(etName)
+        layout.addView(TextView(activity).apply { text = "Unit / Branch Description:"; textSize = 11f })
+        layout.addView(etBranch)
+        layout.addView(TextView(activity).apply { text = "Factory GPS Latitude & Longitude:"; textSize = 11f })
+        layout.addView(etLat)
+        layout.addView(etLng)
+        layout.addView(TextView(activity).apply { text = "Geofence Radius (Meters) & Dwell (Mins):"; textSize = 11f })
+        layout.addView(etRadius)
+        layout.addView(etDwell)
+
+        AlertDialog.Builder(activity)
+            .setTitle(if (existing == null) "➕ Add New Company / Factory Unit" else "✏️ Edit ${existing.companyName}")
+            .setView(layout)
+            .setPositiveButton("Save Company to Cloud") { _, _ ->
+                val name = etName.text.toString().trim()
+                if (name.isBlank()) {
+                    Toast.makeText(activity, "Company ka naam zaroor daalein", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                val lat = etLat.text.toString().trim().toDoubleOrNull() ?: defaultLat
+                val lng = etLng.text.toString().trim().toDoubleOrNull() ?: defaultLng
+                val rad = etRadius.text.toString().trim().toFloatOrNull() ?: 150f
+                val dw = etDwell.text.toString().trim().toIntOrNull() ?: 15
+                fb.saveOrUpdateCompanyInRegistry(
+                    companyName = name,
+                    branchUnit = etBranch.text.toString().trim(),
+                    lat = lat,
+                    lng = lng,
+                    radiusMeters = rad,
+                    dwellMinutes = dw,
+                    setAsActiveFilter = true
+                ) { ok ->
+                    Toast.makeText(
+                        activity,
+                        if (ok) "Company '$name' saved & synced to Firebase!" else "Saved locally",
+                        Toast.LENGTH_SHORT
+                    ).show()
                 }
             }
-            val textCol = LinearLayout(activity).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showReassignWorkerCompanyDialog(w: FirebaseWorkerNode) {
+        val fb = FirebaseSyncManager.get(activity)
+        val companies = fb.getAllCompaniesInstant()
+        val names = companies.map { "🏭 ${it.companyName} (${it.workerCount} workers)" } + listOf("➕ Type a New Company Name...")
+
+        AlertDialog.Builder(activity)
+            .setTitle("🏢 Move ${w.name} to Company")
+            .setItems(names.toTypedArray()) { _, which ->
+                if (which < companies.size) {
+                    val chosen = companies[which]
+                    fb.reassignWorkerCompany(w.deviceId, chosen.companyName, pushCompanyGpsSeed = true) { ok ->
+                        Toast.makeText(
+                            activity,
+                            if (ok) "${w.name} moved to ${chosen.companyName} (+ GPS Seed Pushed)!" else "Sync error",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                } else {
+                    val et = EditText(activity).apply {
+                        hint = "Enter New Company / Unit Name"
+                        setText(w.companyName)
+                    }
+                    AlertDialog.Builder(activity)
+                        .setTitle("➕ Move ${w.name} to New Company")
+                        .setView(et)
+                        .setPositiveButton("Save & Move") { _, _ ->
+                            val newComp = et.text.toString().trim()
+                            if (newComp.isNotBlank()) {
+                                val cfg = store.getConfig()
+                                fb.saveOrUpdateCompanyInRegistry(newComp, "Main Unit", cfg.lat, cfg.lng, cfg.radiusMeters, cfg.dwellMinutes)
+                                fb.reassignWorkerCompany(w.deviceId, newComp, pushCompanyGpsSeed = true) { _ ->
+                                    Toast.makeText(activity, "${w.name} moved to $newComp!", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }
+                        .setNegativeButton("Cancel", null)
+                        .show()
+                }
             }
-            textCol.addView(TextView(activity).apply {
-                text = title
-                setTextColor(Color.parseColor("#0F172A"))
-                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
-                setTypeface(null, Typeface.BOLD)
-            })
-            textCol.addView(TextView(activity).apply {
-                text = sub
-                setTextColor(Color.parseColor("#64748B"))
-                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
-            })
-            row.addView(iconBox)
-            row.addView(textCol)
-            row.addView(TextView(activity).apply {
-                text = "›"
-                setTextColor(Color.parseColor("#94A3B8"))
-                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16f)
-                setTypeface(null, Typeface.BOLD)
-            })
-            body.addView(row)
-        }
-        host.addView(body)
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun confirmDeleteWorkerNodeDialog(w: FirebaseWorkerNode) {
+        AlertDialog.Builder(activity)
+            .setTitle("🗑️ Remove Device (${w.name})")
+            .setMessage("Kya aap '${w.name}' (${w.deviceModel}) ko Firebase worker directory se hatana chahte hain?\n\n(Agar yeh purana test phone ya duplicate device hai toh Remove dabayein)")
+            .setPositiveButton("Remove from Firebase") { _, _ ->
+                FirebaseSyncManager.get(activity).deleteWorkerNodeFromFirebase(w.deviceId) { ok ->
+                    Toast.makeText(
+                        activity,
+                        if (ok) "Removed ${w.name} from Firebase!" else "Could not remove",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    activeTab = "WORKERS"
+                    renderCurrentTab()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun buildTopHeader(title: String, subtitle: String): View {
@@ -1794,17 +2705,18 @@ class MasterExecutiveDashboard(
 
     private fun showRemoteWorkerReferenceLockDialog(w: FirebaseWorkerNode) {
         val cfg = store.getConfig()
+        val activeComp = FirebaseSyncManager.get(activity).getActiveCompanyProfile()
         val hasWorkerLive = w.lastLat != 0.0 && w.lastLng != 0.0
         val workerLiveStr = if (hasWorkerLive) {
             String.format(Locale.US, "%.5f, %.5f", w.lastLat, w.lastLng)
         } else "Not reported yet"
-        val masterCfgStr = if (cfg.isSet) {
-            String.format(Locale.US, "%.5f, %.5f", cfg.lat, cfg.lng)
-        } else "Not set on Master yet"
+        val compLat = if (cfg.isSet) cfg.lat else activeComp.lat
+        val compLng = if (cfg.isSet) cfg.lng else activeComp.lng
+        val masterCfgStr = String.format(Locale.US, "%.5f, %.5f", compLat, compLng)
 
         val options = arrayOf(
             "📍 Use Worker's Current Live GPS ($workerLiveStr) as Reference",
-            "👑 Push My Master Company GPS ($masterCfgStr) as Reference",
+            "🏭 Push ${activeComp.companyName} GPS ($masterCfgStr) as Reference",
             "🧭 Enter Custom Google Maps Lat / Lng Reference"
         )
 
@@ -1814,7 +2726,7 @@ class MasterExecutiveDashboard(
                 when (which) {
                     0 -> {
                         if (!hasWorkerLive) {
-                            Toast.makeText(activity, "Worker live GPS abhi nahi aaya; Master GPS ya Custom Lat/Lng chunein", Toast.LENGTH_LONG).show()
+                            Toast.makeText(activity, "Worker live GPS abhi nahi aaya; Company GPS ya Custom Lat/Lng chunein", Toast.LENGTH_LONG).show()
                         } else {
                             FirebaseSyncManager.get(activity).pushRemoteReferenceLocationForWorker(
                                 w.deviceId, w.lastLat, w.lastLng, w.dutyRadiusMeters.coerceAtLeast(150f)
@@ -1829,19 +2741,15 @@ class MasterExecutiveDashboard(
                         }
                     }
                     1 -> {
-                        if (!cfg.isSet) {
-                            Toast.makeText(activity, "Pehle Master App mein Company GPS lock karein", Toast.LENGTH_LONG).show()
-                        } else {
-                            FirebaseSyncManager.get(activity).pushRemoteReferenceLocationForWorker(
-                                w.deviceId, cfg.lat, cfg.lng, cfg.radiusMeters
-                            ) { ok ->
-                                Toast.makeText(
-                                    activity,
-                                    if (ok) "Master Reference GPS pushed to ${w.name}! AI Sensor Learning active." else "Firebase sync error",
-                                    Toast.LENGTH_LONG
-                                ).show()
-                                refreshFirebaseData()
-                            }
+                        FirebaseSyncManager.get(activity).pushRemoteReferenceLocationForWorker(
+                            w.deviceId, compLat, compLng, activeComp.radiusMeters
+                        ) { ok ->
+                            Toast.makeText(
+                                activity,
+                                if (ok) "${activeComp.companyName} Reference GPS pushed to ${w.name}!" else "Firebase sync error",
+                                Toast.LENGTH_LONG
+                            ).show()
+                            refreshFirebaseData()
                         }
                     }
                     2 -> showCustomReferenceLatLngDialog(w)
@@ -1859,11 +2767,11 @@ class MasterExecutiveDashboard(
         val defaultLat = if (w.lastLat != 0.0) w.lastLat else store.getConfig().lat
         val defaultLng = if (w.lastLng != 0.0) w.lastLng else store.getConfig().lng
         val etLat = EditText(activity).apply {
-            hint = "Latitude (e.g. 21.17024)"
+            hint = "Latitude (e.g. 21.39701)"
             setText(if (defaultLat != 0.0) defaultLat.toString() else "")
         }
         val etLng = EditText(activity).apply {
-            hint = "Longitude (e.g. 72.83106)"
+            hint = "Longitude (e.g. 72.93793)"
             setText(if (defaultLng != 0.0) defaultLng.toString() else "")
         }
         val etRad = EditText(activity).apply {
@@ -1903,27 +2811,31 @@ class MasterExecutiveDashboard(
     }
 
     private fun showFleetReferencePushDialog() {
+        val fb = FirebaseSyncManager.get(activity)
+        val activeComp = fb.getActiveCompanyProfile()
         val cfg = store.getConfig()
-        if (!cfg.isSet) {
-            Toast.makeText(activity, "Pehle Master App mein 'Lock Current GPS' ya 'Enter Lat/Lng' se Company GPS set karein", Toast.LENGTH_LONG).show()
-            return
-        }
+        val pushLat = if (cfg.isSet) cfg.lat else activeComp.lat
+        val pushLng = if (cfg.isSet) cfg.lng else activeComp.lng
+        val pushRad = if (cfg.isSet) cfg.radiusMeters else activeComp.radiusMeters
+        val activeSlug = fb.getActiveCompanyFilterSlug()
+        val scopeLabel = if (activeSlug == "__ALL__") "ALL Companies" else activeComp.companyName
+
         AlertDialog.Builder(activity)
-            .setTitle("🌐 Push Reference GPS to ALL Workers")
+            .setTitle("📡 Push Reference GPS to $scopeLabel")
             .setMessage(
                 String.format(
                     Locale.US,
-                    "Kya aap apni Company Reference Location (%.5f, %.5f · %dm) sabhi workers ke phone par bhejna chahte hain?\n\n• Workers ko koi setting nahi karni padegi.\n• AI + Sensors + Silicon Step-Hub is reference ke aas-paas exact machine floor khud map karenge.",
-                    cfg.lat, cfg.lng, cfg.radiusMeters.toInt()
+                    "Kya aap Reference Location (%.5f, %.5f · %dm) '%s' ke sabhi workers ke phone par bhejna chahte hain?\n\n• Workers ko koi setting nahi karni padegi.\n• AI + Silicon Step-Hub is reference ke aas-paas exact machine floor khud map karenge.",
+                    pushLat, pushLng, pushRad.toInt(), scopeLabel
                 )
             )
-            .setPositiveButton("Push to All Workers") { _, _ ->
-                FirebaseSyncManager.get(activity).broadcastFleetReferenceLocationToAllWorkers(
-                    cfg.lat, cfg.lng, cfg.radiusMeters
+            .setPositiveButton("Push Reference GPS") { _, _ ->
+                fb.broadcastFleetReferenceLocationToAllWorkers(
+                    pushLat, pushLng, pushRad, activeSlug
                 ) { ok ->
                     Toast.makeText(
                         activity,
-                        if (ok) "Company Reference GPS sabhi workers ke liye Firebase par update ho gaya!" else "Firebase sync error",
+                        if (ok) "Reference GPS '$scopeLabel' ke workers ke liye Firebase par push ho gaya!" else "Firebase sync error",
                         Toast.LENGTH_LONG
                     ).show()
                 }
@@ -2059,12 +2971,13 @@ class MasterExecutiveDashboard(
     }
 
     private fun shareSummaryReportViaWhatsApp(list: List<FirebaseWorkerNode>) {
+        val activeComp = FirebaseSyncManager.get(activity).getActiveCompanyProfile()
         val sb = StringBuilder()
-        sb.append("👑 *Master Auto Hajri — Live Fleet Report*\n")
+        sb.append("👑 *Master Auto Hajri — ${activeComp.companyName} Live Report*\n")
         sb.append("Date: ${SimpleDateFormat("dd MMM yyyy", Locale.US).format(Date())}\n")
         sb.append("Total Workers: ${list.size}\n\n")
         for ((i, w) in list.withIndex()) {
-            sb.append("${i + 1}. *${w.name}* (${w.phone})\n")
+            sb.append("${i + 1}. *${w.name}* (${w.phone}) — ${w.companyName}\n")
             sb.append("   Today: [${w.todayBadge}] • Month: *${w.totalUnits} Hajri* (${w.doubleCount} PP, ${w.absentCount} A)\n")
         }
         val intent = Intent(Intent.ACTION_SEND).apply {
@@ -2075,7 +2988,8 @@ class MasterExecutiveDashboard(
     }
 
     private fun shareWorkerApkLink() {
-        val shareText = "Auto Hajri Pro (100% Automatic GPS Attendance App) yahan se download aur install karein:\n" +
+        val activeComp = FirebaseSyncManager.get(activity).getActiveCompanyProfile()
+        val shareText = "🏭 *${activeComp.companyName}* — Auto Hajri Pro (100% Automatic GPS Attendance App) yahan se download aur install karein:\n" +
             InstallTelemetryManager.WORKER_APK_DIRECT_URL
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
@@ -2168,7 +3082,7 @@ class MasterExecutiveDashboard(
 
     private class RadarZoneView(
         context: Context,
-        private val workers: List<FirebaseWorkerNode>,
+        private val projections: List<WorkerRadarProjection>,
         private val selectedId: String,
         private val topo: SpatialTopologySummary,
         private val centerLat: Double,
@@ -2177,12 +3091,16 @@ class MasterExecutiveDashboard(
     ) : View(context) {
 
         private data class PinHitTarget(
-            val worker: FirebaseWorkerNode,
+            val proj: WorkerRadarProjection,
             var drawX: Float,
             var drawY: Float,
             val trueX: Float,
             val trueY: Float,
-            val radius: Float
+            val radius: Float,
+            val labelText: String,
+            val labelWidth: Float,
+            val minRingPx: Float,
+            val maxRingPx: Float
         )
 
         private val pinTargets = mutableListOf<PinHitTarget>()
@@ -2210,17 +3128,17 @@ class MasterExecutiveDashboard(
             strokeWidth = 3.5f
             color = Color.parseColor("#10B981")
         }
-        private val innerRingStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = 2f
-            color = Color.parseColor("#4410B981")
-            pathEffect = DashPathEffect(floatArrayOf(6f, 6f), 0f)
-        }
         private val bufferStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = 2.8f
             color = Color.parseColor("#818CF8")
             pathEffect = DashPathEffect(floatArrayOf(12f, 8f), 0f)
+        }
+        private val outerRedBandStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 2.2f
+            color = Color.parseColor("#66F43F5E")
+            pathEffect = DashPathEffect(floatArrayOf(6f, 8f), 0f)
         }
         private val voxelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
@@ -2241,13 +3159,14 @@ class MasterExecutiveDashboard(
             style = Paint.Style.STROKE
             strokeWidth = 2f
             color = Color.parseColor("#94A3B8")
+            pathEffect = DashPathEffect(floatArrayOf(4f, 4f), 0f)
         }
         private val pinPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
         }
         private val pinBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 3.5f
+            strokeWidth = 3.2f
             color = Color.WHITE
         }
         private val selectedHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -2257,29 +3176,34 @@ class MasterExecutiveDashboard(
         }
         private val txtPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
-            textSize = 20f
+            textSize = 18.5f
             typeface = Typeface.DEFAULT_BOLD
             textAlign = Paint.Align.CENTER
         }
         private val labelBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
-            color = Color.parseColor("#CC0F172A")
+            color = Color.parseColor("#DD0F172A")
+        }
+        private val labelBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 1.5f
+            color = Color.parseColor("#475569")
         }
         private val labelTxtPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#F8FAFC")
-            textSize = 17f
+            textSize = 15.5f
             typeface = Typeface.DEFAULT_BOLD
             textAlign = Paint.Align.CENTER
         }
         private val compassPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#94A3B8")
-            textSize = 20f
+            textSize = 19f
             typeface = Typeface.DEFAULT_BOLD
             textAlign = Paint.Align.CENTER
         }
         private val ringLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#6EE7B7")
-            textSize = 16f
+            textSize = 14.5f
             typeface = Typeface.DEFAULT_BOLD
             textAlign = Paint.Align.CENTER
         }
@@ -2290,15 +3214,14 @@ class MasterExecutiveDashboard(
             val h = height.toFloat()
             val cx = w / 2f
             val cy = h / 2f
-            // rMax represents 260m buffer radius
-            val rMax = minOf(w, h) * 0.42f
-            val rCore = rMax * (150f / 260f) // 150m core boundary
-            val rInner = rMax * (50f / 260f) // 50m inner machine floor ring
-            val scalePxPerMeter = rMax / 260f
+
+            val rOuterLimit = minOf(w, h) * 0.44f
+            val r150 = rOuterLimit * 0.50f
+            val r260 = rOuterLimit * 0.74f
+            val rOutsideMax = rOuterLimit * 0.94f
 
             canvas.drawRoundRect(RectF(0f, 0f, w, h), 28f, 28f, bgPaint)
 
-            // Draw 5m x 5m background lattice
             val step = 26f
             var gx = step
             while (gx < w) {
@@ -2311,154 +3234,177 @@ class MasterExecutiveDashboard(
                 gy += step
             }
 
-            // Draw Compass Crosshairs (North-South / East-West)
-            canvas.drawLine(cx, 18f, cx, h - 18f, axisPaint)
-            canvas.drawLine(18f, cy, w - 18f, cy, axisPaint)
+            canvas.drawLine(cx, 20f, cx, h - 20f, axisPaint)
+            canvas.drawLine(20f, cy, w - 20f, cy, axisPaint)
 
-            // Draw Distance Rings (260m Buffer, 150m Factory Zone, 50m Core)
-            canvas.drawCircle(cx, cy, rMax, bufferStroke)
-            canvas.drawCircle(cx, cy, rCore, coreFill)
-            canvas.drawCircle(cx, cy, rCore, coreStroke)
-            canvas.drawCircle(cx, cy, rInner, innerRingStroke)
+            canvas.drawCircle(cx, cy, rOutsideMax, outerRedBandStroke)
+            canvas.drawCircle(cx, cy, r260, bufferStroke)
+            canvas.drawCircle(cx, cy, r150, coreFill)
+            canvas.drawCircle(cx, cy, r150, coreStroke)
 
-            // Ring distance labels
-            canvas.drawText("150m Factory Zone", cx, cy - rCore - 6f, ringLabelPaint)
-            ringLabelPaint.color = Color.parseColor("#A5B4FC")
-            canvas.drawText("260m Buffer", cx, cy - rMax - 6f, ringLabelPaint)
             ringLabelPaint.color = Color.parseColor("#6EE7B7")
+            canvas.drawText("150m Factory Zone", cx, cy - r150 - 5f, ringLabelPaint)
+            ringLabelPaint.color = Color.parseColor("#A5B4FC")
+            canvas.drawText("260m Buffer", cx, cy - r260 - 5f, ringLabelPaint)
+            ringLabelPaint.color = Color.parseColor("#FDA4AF")
+            canvas.drawText("Outside (>260m)", cx, cy - rOutsideMax - 5f, ringLabelPaint)
 
-            // Compass Labels (N, S, E, W)
             compassPaint.color = Color.parseColor("#FDE047")
-            canvas.drawText("N ▲", cx, 22f, compassPaint)
+            canvas.drawText("N ▲", cx, 18f, compassPaint)
             compassPaint.color = Color.parseColor("#94A3B8")
-            canvas.drawText("S", cx, h - 8f, compassPaint)
-            canvas.drawText("W", 18f, cy + 6f, compassPaint)
-            canvas.drawText("E", w - 18f, cy + 6f, compassPaint)
+            canvas.drawText("S", cx, h - 6f, compassPaint)
+            canvas.drawText("W", 16f, cy + 6f, compassPaint)
+            canvas.drawText("E", w - 16f, cy + 6f, compassPaint)
 
-            // Render learned 5m x 5m Q-Learning Voxels around center
-            for (v in topo.voxels.take(80)) {
-                val vx = (cx + v.gridJ * 5f * scalePxPerMeter).coerceIn(24f, w - 24f)
-                val vy = (cy - v.gridI * 5f * scalePxPerMeter).coerceIn(24f, h - 24f)
+            val scaleCorePxPerM = r150 / 150f
+
+            for (v in topo.voxels.take(60)) {
+                val vx = (cx + v.gridJ * 5f * scaleCorePxPerM).coerceIn(cx - r150, cx + r150)
+                val vy = (cy - v.gridI * 5f * scaleCorePxPerM).coerceIn(cy - r150, cy + r150)
                 voxelPaint.color = when (v.zoneType()) {
-                    "CORE_WORK_FLOOR" -> Color.parseColor("#7710B981")
-                    "COMPANY_ROOM" -> Color.parseColor("#BBFB923C")
-                    "GATE_BUFFER" -> Color.parseColor("#666366F1")
-                    else -> Color.parseColor("#33F43F5E")
+                    "CORE_WORK_FLOOR" -> Color.parseColor("#6610B981")
+                    "COMPANY_ROOM" -> Color.parseColor("#AAFB923C")
+                    "GATE_BUFFER" -> Color.parseColor("#556366F1")
+                    else -> Color.parseColor("#22F43F5E")
                 }
-                canvas.drawRoundRect(RectF(vx - 6f, vy - 6f, vx + 6f, vy + 6f), 3f, 3f, voxelPaint)
+                canvas.drawRoundRect(RectF(vx - 5f, vy - 5f, vx + 5f, vy + 5f), 2.5f, 2.5f, voxelPaint)
             }
 
-            // Render True GPS Gate Seed Pin -> AI Floor Center Drift Arrow
             if (topo.seedLat != 0.0 && topo.seedLng != 0.0 && topo.driftCorrectedMeters >= 4f) {
                 val dNorthGate = ((topo.seedLat - centerLat) * 111_320.0).toFloat()
                 val dEastGate = ((topo.seedLng - centerLng) * 111_320.0 * kotlin.math.cos(centerLat * Math.PI / 180.0)).toFloat()
-                val gateX = (cx + dEastGate * scalePxPerMeter).coerceIn(36f, w - 36f)
-                val gateY = (cy - dNorthGate * scalePxPerMeter).coerceIn(36f, h - 36f)
+                val gateX = (cx + dEastGate * scaleCorePxPerM).coerceIn(cx - r260, cx + r260)
+                val gateY = (cy - dNorthGate * scaleCorePxPerM).coerceIn(cy - r260, cy + r260)
                 canvas.drawLine(gateX, gateY, cx, cy, driftLinePaint)
                 pinPaint.color = Color.parseColor("#F59E0B")
-                canvas.drawCircle(gateX, gateY, 11f, pinPaint)
-                canvas.drawText("Gate", gateX, gateY - 14f, labelTxtPaint)
+                canvas.drawCircle(gateX, gateY, 9f, pinPaint)
             }
 
-            // Draw Factory Center Target Beacon
             pinPaint.color = Color.parseColor("#10B981")
-            canvas.drawCircle(cx, cy, 10f, pinPaint)
-            canvas.drawCircle(cx, cy, 10f, pinBorderPaint)
+            canvas.drawCircle(cx, cy, 8f, pinPaint)
+            canvas.drawCircle(cx, cy, 8f, pinBorderPaint)
 
-            // Compute TRUE GPS (North/East) Canvas Coordinates for Each Worker
             pinTargets.clear()
-            for ((idx, wk) in workers.withIndex()) {
-                val hasGps = wk.lastLat != 0.0 && wk.lastLng != 0.0
-                val (rawDxMeters, rawDyNorthMeters) = if (hasGps) {
-                    val dN = ((wk.lastLat - centerLat) * 111_320.0).toFloat()
-                    val dE = ((wk.lastLng - centerLng) * 111_320.0 * kotlin.math.cos(centerLat * Math.PI / 180.0)).toFloat()
-                    dE to dN
-                } else {
-                    val angle = idx * 1.25
-                    val d = wk.distanceMeters.coerceIn(15f, 240f)
-                    (kotlin.math.cos(angle) * d).toFloat() to (kotlin.math.sin(angle) * d).toFloat()
+            for (p in projections) {
+                val wk = p.worker
+                val dM = p.effectiveDistM
+
+                val (targetRadiusPx, minBandPx, maxBandPx) = when {
+                    dM <= 150f -> {
+                        val frac = (dM / 150f).coerceIn(0f, 1f)
+                        val rPx = r150 * (0.30f + 0.56f * frac)
+                        Triple(rPx, 24f, (r150 - 14f).coerceAtLeast(28f))
+                    }
+                    dM <= 260f -> {
+                        val frac = ((dM - 150f) / 110f).coerceIn(0f, 1f)
+                        val bandMin = r150 + 16f
+                        val bandMax = (r260 - 14f).coerceAtLeast(bandMin + 4f)
+                        val rPx = bandMin + frac * (bandMax - bandMin)
+                        Triple(rPx, bandMin, bandMax)
+                    }
+                    else -> {
+                        val frac = ((dM - 260f) / 1200f).coerceIn(0f, 1f)
+                        val bandMin = r260 + 20f
+                        val bandMax = rOutsideMax.coerceAtLeast(bandMin + 6f)
+                        val rPx = bandMin + frac * (bandMax - bandMin)
+                        Triple(rPx, bandMin, bandMax)
+                    }
                 }
 
-                // Clamp distance to radar edge (255m visual max) while preserving exact compass bearing!
-                val trueDistM = kotlin.math.hypot(rawDxMeters.toDouble(), rawDyNorthMeters.toDouble()).toFloat().coerceAtLeast(1f)
-                val clampedDistM = trueDistM.coerceIn(14f, 252f)
-                val unitE = rawDxMeters / trueDistM
-                val unitN = rawDyNorthMeters / trueDistM
+                val unitE = kotlin.math.sin(p.bearingRad).toFloat()
+                val unitN = kotlin.math.cos(p.bearingRad).toFloat()
+                val tx = cx + unitE * targetRadiusPx
+                val ty = cy - unitN * targetRadiusPx
+                val pinRad = if (wk.deviceId == selectedId) 22f else 18.5f
 
-                val tx = (cx + unitE * clampedDistM * scalePxPerMeter).coerceIn(42f, w - 42f)
-                val ty = (cy - unitN * clampedDistM * scalePxPerMeter).coerceIn(42f, h - 48f)
-                val rad = if (wk.deviceId == selectedId) 24f else 20f
+                val firstName = wk.name.trim().split("\\s+".toRegex()).firstOrNull()?.take(7) ?: "Worker"
+                val distShort = if (dM >= 1000f) {
+                    String.format(Locale.US, "%.1fkm", dM / 1000f)
+                } else {
+                    "${dM.toInt()}m"
+                }
+                val labelStr = "$firstName·$distShort"
+                val lblW = labelTxtPaint.measureText(labelStr) + 14f
 
                 pinTargets.add(
                     PinHitTarget(
-                        worker = wk,
+                        proj = p,
                         drawX = tx,
                         drawY = ty,
                         trueX = tx,
                         trueY = ty,
-                        radius = rad
+                        radius = pinRad,
+                        labelText = labelStr,
+                        labelWidth = lblW,
+                        minRingPx = minBandPx,
+                        maxRingPx = maxBandPx
                     )
                 )
             }
 
-            // 6-Pass Anti-Collision Pin Separation so nearby workers NEVER overlap!
-            val minSepPx = 54f
-            for (pass in 0 until 6) {
+            for (pass in 0 until 10) {
                 for (i in 0 until pinTargets.size) {
                     for (j in i + 1 until pinTargets.size) {
                         val a = pinTargets[i]
                         val b = pinTargets[j]
+                        val minXSep = (a.labelWidth + b.labelWidth) * 0.52f + 8f
+                        val minYSep = a.radius + b.radius + 26f
                         var dx = b.drawX - a.drawX
                         var dy = b.drawY - a.drawY
-                        var dist = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
-                        if (dist < minSepPx) {
-                            if (dist < 1f) {
-                                val ang = (i * 1.1 + j * 0.7)
-                                dx = kotlin.math.cos(ang).toFloat()
-                                dy = kotlin.math.sin(ang).toFloat()
-                                dist = 1f
+
+                        if (kotlin.math.abs(dx) < minXSep && kotlin.math.abs(dy) < minYSep) {
+                            if (kotlin.math.abs(dx) < 1f && kotlin.math.abs(dy) < 1f) {
+                                val ang = (i * 1.3 + j * 0.9)
+                                dx = kotlin.math.cos(ang).toFloat() * 4f
+                                dy = kotlin.math.sin(ang).toFloat() * 4f
                             }
-                            val push = (minSepPx - dist) * 0.52f
-                            val ux = dx / dist
-                            val uy = dy / dist
-                            a.drawX = (a.drawX - ux * push).coerceIn(44f, w - 44f)
-                            a.drawY = (a.drawY - uy * push).coerceIn(40f, h - 52f)
-                            b.drawX = (b.drawX + ux * push).coerceIn(44f, w - 44f)
-                            b.drawY = (b.drawY + uy * push).coerceIn(40f, h - 52f)
+                            val overlapX = minXSep - kotlin.math.abs(dx)
+                            val overlapY = minYSep - kotlin.math.abs(dy)
+
+                            if (overlapX < overlapY * 1.3f) {
+                                val signX = if (dx >= 0f) 1f else -1f
+                                val pushX = overlapX * 0.54f * signX
+                                a.drawX -= pushX
+                                b.drawX += pushX
+                            } else {
+                                val signY = if (dy >= 0f) 1f else -1f
+                                val pushY = overlapY * 0.54f * signY
+                                a.drawY -= pushY
+                                b.drawY += pushY
+                            }
                         }
                     }
                 }
+
+                for (t in pinTargets) {
+                    val vx = t.drawX - cx
+                    val vy = t.drawY - cy
+                    val curR = kotlin.math.hypot(vx.toDouble(), vy.toDouble()).toFloat().coerceAtLeast(1f)
+                    val clampedR = curR.coerceIn(t.minRingPx, t.maxRingPx)
+                    t.drawX = (cx + (vx / curR) * clampedR).coerceIn(t.labelWidth / 2f + 8f, w - t.labelWidth / 2f - 8f)
+                    t.drawY = (cy + (vy / curR) * clampedR).coerceIn(t.radius + 22f, h - t.radius - 30f)
+                }
             }
 
-            // Draw Selected Worker Distance Ray from Center
-            pinTargets.find { it.worker.deviceId == selectedId }?.let { selPin ->
+            pinTargets.find { it.proj.worker.deviceId == selectedId }?.let { selPin ->
                 canvas.drawLine(cx, cy, selPin.drawX, selPin.drawY, selectedRayPaint)
             }
 
-            // Draw Worker Pins & Name+Distance Labels
             for (t in pinTargets) {
-                val wk = t.worker
+                if (kotlin.math.hypot((t.drawX - t.trueX).toDouble(), (t.drawY - t.trueY).toDouble()) > 7.0) {
+                    canvas.drawLine(t.trueX, t.trueY, t.drawX, t.drawY, leaderLinePaint)
+                    pinPaint.color = Color.parseColor(t.proj.zoneColorHex)
+                    canvas.drawCircle(t.trueX, t.trueY, 3.5f, pinPaint)
+                }
+            }
+
+            for (t in pinTargets) {
+                val wk = t.proj.worker
                 val isSel = wk.deviceId == selectedId
 
-                // If pin was nudged away from true GPS spot to avoid overlap, draw a subtle leader line
-                if (kotlin.math.hypot((t.drawX - t.trueX).toDouble(), (t.drawY - t.trueY).toDouble()) > 6.0) {
-                    canvas.drawLine(t.trueX, t.trueY, t.drawX, t.drawY, leaderLinePaint)
-                }
-
-                val isRoomSleep = wk.todayBadge == "🏠" ||
-                    (wk.shiftSteps == 0 && wk.aiMode.contains("ROOM/REST CLUSTER", ignoreCase = true))
-                val isOutside = !wk.insideZone || wk.distanceMeters > (wk.dutyRadiusMeters.coerceAtLeast(150f) * 1.45f)
-
-                pinPaint.color = when {
-                    isOutside -> Color.parseColor("#E11D48")
-                    isRoomSleep -> Color.parseColor("#D97706")
-                    wk.todayBadge == "PP" -> Color.parseColor("#4F46E5")
-                    wk.todayBadge == "⏳" || wk.todayBadge == "P⏳" -> Color.parseColor("#0284C7")
-                    else -> Color.parseColor("#059669")
-                }
-
+                pinPaint.color = Color.parseColor(t.proj.zoneColorHex)
                 if (isSel) {
-                    canvas.drawCircle(t.drawX, t.drawY, t.radius + 5f, selectedHaloPaint)
+                    canvas.drawCircle(t.drawX, t.drawY, t.radius + 4.5f, selectedHaloPaint)
                 }
                 canvas.drawCircle(t.drawX, t.drawY, t.radius, pinPaint)
                 canvas.drawCircle(t.drawX, t.drawY, t.radius, pinBorderPaint)
@@ -2467,21 +3413,18 @@ class MasterExecutiveDashboard(
                     .mapNotNull { it.firstOrNull()?.uppercaseChar() }
                     .take(2).joinToString("")
                     .ifBlank { wk.name.take(2).uppercase() }
-                canvas.drawText(initials, t.drawX, t.drawY + 7f, txtPaint)
+                canvas.drawText(initials, t.drawX, t.drawY + 6.5f, txtPaint)
 
-                // Draw Compact First-Name + Meter Tag under each pin
-                val firstName = wk.name.trim().split("\\s+".toRegex()).firstOrNull()?.take(7) ?: "Worker"
-                val distShort = if (wk.distanceMeters >= 1000f) {
-                    String.format(Locale.US, "%.1fkm", wk.distanceMeters / 1000f)
-                } else {
-                    "${wk.distanceMeters.toInt()}m"
-                }
-                val tagText = "$firstName·$distShort"
-                val tagWidth = labelTxtPaint.measureText(tagText) + 14f
                 val tagTop = t.drawY + t.radius + 3f
-                val tagRect = RectF(t.drawX - tagWidth / 2f, tagTop, t.drawX + tagWidth / 2f, tagTop + 21f)
+                val tagRect = RectF(
+                    t.drawX - t.labelWidth / 2f,
+                    tagTop,
+                    t.drawX + t.labelWidth / 2f,
+                    tagTop + 20f
+                )
                 canvas.drawRoundRect(tagRect, 6f, 6f, labelBgPaint)
-                canvas.drawText(tagText, t.drawX, tagTop + 16f, labelTxtPaint)
+                canvas.drawRoundRect(tagRect, 6f, 6f, labelBorderPaint)
+                canvas.drawText(t.labelText, t.drawX, tagTop + 15f, labelTxtPaint)
             }
         }
 
@@ -2493,7 +3436,7 @@ class MasterExecutiveDashboard(
                     kotlin.math.hypot((it.drawX - tx).toDouble(), (it.drawY - ty).toDouble())
                 }
                 if (hit != null && kotlin.math.hypot((hit.drawX - tx).toDouble(), (hit.drawY - ty).toDouble()) <= hit.radius + 28f) {
-                    onWorkerPinTapped(hit.worker)
+                    onWorkerPinTapped(hit.proj.worker)
                     return true
                 }
             }
@@ -2565,7 +3508,7 @@ class MasterExecutiveDashboard(
                     .setPositiveButton("Save & Activate") { _, _ ->
                         val name = etName.text.toString().trim().ifBlank { refreshed.name }
                         val phone = etPhone.text.toString().trim()
-                        val comp = etCompany.text.toString().trim().ifBlank { autoCompany.ifBlank { "Auto Hajri Plant" } }
+                        val comp = etCompany.text.toString().trim().ifBlank { autoCompany.ifBlank { "Saboo Silk Mills" } }
                         fb.saveLocalProfile(
                             name = name,
                             phone = phone,
