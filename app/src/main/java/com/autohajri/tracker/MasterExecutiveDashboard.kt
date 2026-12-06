@@ -15,6 +15,7 @@ import android.os.Environment
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
@@ -1026,9 +1027,10 @@ class MasterExecutiveDashboard(
             setTypeface(null, Typeface.BOLD)
         })
         aiCard.addView(TextView(activity).apply {
-            val refLabel = if (w.remoteRefApplied) "✓ Master Reference Seed Active (+ AI Learning)" else "Auto Seed Active"
+            val refLabel = if (w.remoteRefApplied) "✓ Master Reference Seed Active" else "Auto Seed Active"
             val coordsStr = if (w.lastLat != 0.0) String.format(Locale.US, "%.5f, %.5f", w.lastLat, w.lastLng) else "Waiting GPS"
-            text = "• Silicon Shift Steps: ${w.shiftSteps} steps · $refLabel\n• Worker Live GPS: $coordsStr (${w.distanceMeters.toInt()}m from Floor Center)\n• ${w.aiMode}\n• Today In: ${w.inTime} | Night: ${w.nightTime.ifBlank { "—" }}"
+            val zoneVerdict = classifyWorkerZoneLabel(w)
+            text = "• Live Status: $zoneVerdict\n• Silicon Shift Steps: ${w.shiftSteps} steps · Work Match: ${w.aiScore}%\n• Worker Live GPS: $coordsStr (${w.distanceMeters.toInt()}m from Floor Center)\n• Gate-to-Floor Auto-Shift: +${w.rlDriftMeters.toInt()}m (${w.rlConfidencePct}% Accuracy) · $refLabel\n• Today In: ${w.inTime} | Night: ${w.nightTime.ifBlank { "—" }}"
             setTextColor(Color.parseColor("#475569"))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
             setPadding(0, dp(4), 0, 0)
@@ -1118,25 +1120,373 @@ class MasterExecutiveDashboard(
         host.addView(body)
     }
 
+    private fun classifyWorkerZoneCategory(w: FirebaseWorkerNode): String {
+        val isSleepingOrRoom = w.todayBadge == "🏠" ||
+            (w.shiftSteps == 0 && w.aiMode.contains("ROOM/REST CLUSTER", ignoreCase = true)) ||
+            (w.isResident && w.aiScore < 55 && w.shiftSteps < 60)
+        val isOutside = !w.insideZone || w.distanceMeters > (w.dutyRadiusMeters.coerceAtLeast(150f) * 1.45f)
+        return when {
+            isOutside -> "OUTSIDE"
+            isSleepingOrRoom -> "ROOM"
+            w.todayStatus == "WORKING" || w.todayStatus == "WORKING_DOUBLE" -> "WORKING"
+            else -> "FLOOR"
+        }
+    }
+
+    private fun classifyWorkerZoneLabel(w: FirebaseWorkerNode): String {
+        return when (classifyWorkerZoneCategory(w)) {
+            "OUTSIDE" -> "🔴 Outside Factory (${formatDistanceReadable(w.distanceMeters)} away)"
+            "ROOM" -> "🟠 In Company Room (${w.distanceMeters.toInt()}m · ${w.shiftSteps} Steps)"
+            "WORKING" -> "⏳ Working Shift on Floor (${w.distanceMeters.toInt()}m from Center)"
+            else -> "🟢 Active on Machine Floor (${w.distanceMeters.toInt()}m from Center)"
+        }
+    }
+
+    private fun formatDistanceReadable(meters: Float): String {
+        return if (meters >= 1000f) {
+            String.format(Locale.US, "%.1f km", meters / 1000f)
+        } else {
+            "${meters.toInt()}m"
+        }
+    }
+
+    private fun computeReferenceCenterLatLng(
+        list: List<FirebaseWorkerNode>,
+        topo: SpatialTopologySummary
+    ): Pair<Double, Double> {
+        if (topo.convergedLat != 0.0 && topo.convergedLng != 0.0) {
+            return topo.convergedLat to topo.convergedLng
+        }
+        val valid = list.filter { it.lastLat != 0.0 && it.lastLng != 0.0 }
+        if (valid.isNotEmpty()) {
+            val avgLat = valid.map { it.lastLat }.average()
+            val avgLng = valid.map { it.lastLng }.average()
+            return avgLat to avgLng
+        }
+        return 21.39701 to 72.93793
+    }
+
+    private fun compassDirectionBetween(centerLat: Double, centerLng: Double, targetLat: Double, targetLng: Double): String {
+        if (targetLat == 0.0 || targetLng == 0.0) return "Center"
+        val dN = (targetLat - centerLat) * 111_320.0
+        val dE = (targetLng - centerLng) * 111_320.0 * kotlin.math.cos(centerLat * Math.PI / 180.0)
+        if (kotlin.math.hypot(dN, dE) < 5.0) return "At Center"
+        val deg = ((kotlin.math.atan2(dE, dN) * 180.0 / Math.PI) + 360.0) % 360.0
+        val dirs = arrayOf("North", "North-East", "East", "South-East", "South", "South-West", "West", "North-West")
+        val idx = (((deg + 22.5) % 360.0) / 45.0).toInt().coerceIn(0, 7)
+        return dirs[idx]
+    }
+
+    private fun openCoordinateInGoogleMaps(lat: Double, lng: Double, label: String) {
+        if (lat == 0.0 && lng == 0.0) {
+            Toast.makeText(activity, "GPS coordinate abhi available nahi hai", Toast.LENGTH_SHORT).show()
+            return
+        }
+        runCatching {
+            val encoded = Uri.encode(label)
+            val uri = Uri.parse("geo:$lat,$lng?q=$lat,$lng($encoded)")
+            val mapIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+                setPackage("com.google.android.apps.maps")
+            }
+            if (mapIntent.resolveActivity(activity.packageManager) != null) {
+                activity.startActivity(mapIntent)
+            } else {
+                activity.startActivity(
+                    Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/maps/search/?api=1&query=$lat,$lng"))
+                )
+            }
+        }
+    }
+
     private fun buildMapTab(host: LinearLayout) {
         val list = if (workersList.isNotEmpty()) workersList else listOf(buildSelfFallbackWorkerNode())
         val sel = selectedWorker ?: list.first()
         val topo = SpatialReinforcementEngine.getTopologySummary(activity, store)
-        host.addView(buildTopHeader("📍 AI Spatial RL & Swarm Topology Map", "Gate-Seed Drift Correction • 5m×5m Q-Learning Voxel Grid • Swarm Consensus"))
+        val (centerLat, centerLng) = computeReferenceCenterLatLng(list, topo)
+
+        host.addView(
+            buildTopHeader(
+                "📍 Live Factory Compass Radar & Zone Map",
+                "True GPS Direction (N·E·S·W) • Tap Any Worker Pin on Radar or List Below"
+            )
+        )
 
         val body = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(14), dp(14), dp(18))
+            setPadding(dp(14), dp(12), dp(14), dp(18))
         }
 
-        val radarView = RadarZoneView(activity, list, sel.deviceId, topo).apply {
+        // 1. 4-Zone Human-Understandable Live Counter Strip
+        val floorCount = list.count { classifyWorkerZoneCategory(it) == "FLOOR" }
+        val workingCount = list.count { classifyWorkerZoneCategory(it) == "WORKING" }
+        val roomCount = list.count { classifyWorkerZoneCategory(it) == "ROOM" }
+        val outsideCount = list.count { classifyWorkerZoneCategory(it) == "OUTSIDE" }
+
+        val zoneStrip = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(265)
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 0, 0, dp(10)) }
+        }
+        val zoneSummaryItems = listOf(
+            Triple("$floorCount", "🟢 Floor Verified", "#ECFDF5" to "#047857"),
+            Triple("$workingCount", "⏳ Working Now", "#E0F2FE" to "#0369A1"),
+            Triple("$roomCount", "🟠 In Room", "#FEF3C7" to "#B45309"),
+            Triple("$outsideCount", "🔴 Outside", "#FFE4E6" to "#BE123C")
+        )
+        for ((cnt, lbl, colors) in zoneSummaryItems) {
+            val (bg, fg) = colors
+            val pill = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(4), dp(8), dp(4), dp(8))
+                background = roundedRect(bg, dp(12), fg, dp(1))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    setMargins(dp(2), 0, dp(2), 0)
+                }
+            }
+            pill.addView(TextView(activity).apply {
+                text = cnt
+                setTextColor(Color.parseColor(fg))
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f)
+                setTypeface(null, Typeface.BOLD)
+                gravity = Gravity.CENTER
+            })
+            pill.addView(TextView(activity).apply {
+                text = lbl
+                setTextColor(Color.parseColor(fg))
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9f)
+                setTypeface(null, Typeface.BOLD)
+                gravity = Gravity.CENTER
+            })
+            zoneStrip.addView(pill)
+        }
+        body.addView(zoneStrip)
+
+        // 2. Interactive True-GPS Compass Radar with Anti-Overlap Pins & Tap-to-Select
+        val radarView = RadarZoneView(
+            context = activity,
+            workers = list,
+            selectedId = sel.deviceId,
+            topo = topo,
+            centerLat = centerLat,
+            centerLng = centerLng,
+            onWorkerPinTapped = { tappedWorker ->
+                selectedWorker = tappedWorker
+                renderCurrentTab(preserveScroll = true)
+            }
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(300)
             )
         }
         body.addView(radarView)
 
+        // Legend row right under Radar
+        val legendRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(dp(6), dp(6), dp(6), dp(2))
+        }
+        legendRow.addView(TextView(activity).apply {
+            text = "🎯 Green Center = Machine Floor   •   🟠 Orange Dot = Gate Lock   •   Tap any worker circle on radar"
+            setTextColor(Color.parseColor("#475569"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10f)
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+        })
+        body.addView(legendRow)
+
+        // 3. Selected Worker Spotlight Card (Zero Repeated Text, Clear Metrics + 1-Tap Google Maps)
+        val compassDir = compassDirectionBetween(centerLat, centerLng, sel.lastLat, sel.lastLng)
+        val cleanZoneLabel = classifyWorkerZoneLabel(sel)
+        val selCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            background = roundedRect("#FFFFFF", dp(18), "#4F46E5", dp(2))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(8), 0, 0) }
+        }
+
+        val selHeader = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        selHeader.addView(TextView(activity).apply {
+            text = "👤 ${sel.name}  [${sel.todayBadge}]"
+            setTextColor(Color.parseColor("#0F172A"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f)
+            setTypeface(null, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        selHeader.addView(TextView(activity).apply {
+            text = "${formatDistanceReadable(sel.distanceMeters)} ($compassDir)"
+            setTextColor(Color.parseColor("#4F46E5"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+            setTypeface(null, Typeface.BOLD)
+        })
+        selCard.addView(selHeader)
+
+        selCard.addView(TextView(activity).apply {
+            text = cleanZoneLabel
+            setTextColor(Color.parseColor("#047857"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, dp(4), 0, 0)
+        })
+
+        val gateShiftMeters = sel.rlDriftMeters.toInt()
+        val gateShiftText = if (gateShiftMeters > 0) {
+            "Gate Lock se +${gateShiftMeters}m andar Machine Floor par auto-corrected (${sel.rlConfidencePct}% Accuracy)"
+        } else {
+            "Direct Machine Floor GPS Locked (${sel.rlConfidencePct}% Accuracy)"
+        }
+
+        selCard.addView(TextView(activity).apply {
+            text = "• 📞 ${sel.phone}  |  🕒 In: ${sel.inTime}${if (sel.nightTime.isNotBlank()) " · Night: ${sel.nightTime}" else ""}\n" +
+                "• 👣 Physical Shift Steps: ${sel.shiftSteps} steps  |  🤖 Work Floor Sensor Match: ${sel.aiScore}%\n" +
+                "• 🎯 AI Location Calibration: $gateShiftText"
+            setTextColor(Color.parseColor("#334155"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+            setPadding(0, dp(6), 0, 0)
+        })
+
+        val selBtnRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(10), 0, 0) }
+        }
+        val btnGoogleMaps = TextView(activity).apply {
+            text = "🗺️ Open Worker on Google Maps"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            background = roundedRect("#059669", dp(10))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.2f).apply {
+                setMargins(0, 0, dp(4), 0)
+            }
+            setOnClickListener {
+                openCoordinateInGoogleMaps(sel.lastLat, sel.lastLng, "${sel.name} (${sel.todayBadge})")
+            }
+        }
+        val btnOpenProfile = TextView(activity).apply {
+            text = "👤 Profile & Edit"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            background = roundedRect("#4F46E5", dp(10))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.9f).apply {
+                setMargins(dp(4), 0, 0, 0)
+            }
+            setOnClickListener {
+                selectedWorker = sel
+                isWorkerEditUnlocked = false
+                activeTab = "PROFILE"
+                renderCurrentTab(preserveScroll = false)
+            }
+        }
+        selBtnRow.addView(btnGoogleMaps)
+        selBtnRow.addView(btnOpenProfile)
+        selCard.addView(selBtnRow)
+        body.addView(selCard)
+
+        // 4. All Workers Tappable Live Distance List (Tap any worker to focus on radar!)
+        val listCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = roundedRect("#FFFFFF", dp(18), "#E2E8F0", dp(1))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(12), 0, 0) }
+        }
+        listCard.addView(TextView(activity).apply {
+            text = "👥 All Workers Live Radar Positions (Tap to Focus on Map)"
+            setTextColor(Color.parseColor("#0F172A"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, 0, 0, dp(6))
+        })
+
+        for (wk in list) {
+            val isSel = wk.deviceId == sel.deviceId
+            val wkDir = compassDirectionBetween(centerLat, centerLng, wk.lastLat, wk.lastLng)
+            val wkZoneCat = classifyWorkerZoneCategory(wk)
+            val (dotHex, zoneShort) = when (wkZoneCat) {
+                "OUTSIDE" -> "#E11D48" to "Outside Gate"
+                "ROOM" -> "#D97706" to "Company Room"
+                "WORKING" -> "#0284C7" to "Working Floor"
+                else -> "#059669" to "Machine Floor"
+            }
+            val itemRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                background = roundedRect(
+                    if (isSel) "#EEF2FF" else "#F8FAFC",
+                    dp(12),
+                    if (isSel) "#4F46E5" else "#E2E8F0",
+                    dp(if (isSel) 2 else 1)
+                )
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { setMargins(0, dp(4), 0, 0) }
+                setOnClickListener {
+                    selectedWorker = wk
+                    renderCurrentTab(preserveScroll = true)
+                }
+            }
+            itemRow.addView(TextView(activity).apply {
+                text = wk.todayBadge
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+                setTypeface(null, Typeface.BOLD)
+                gravity = Gravity.CENTER
+                background = roundedRect(dotHex, dp(8))
+                layoutParams = LinearLayout.LayoutParams(dp(32), dp(26)).apply {
+                    setMargins(0, 0, dp(10), 0)
+                }
+            })
+            val infoCol = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            infoCol.addView(TextView(activity).apply {
+                text = "${wk.name} • $zoneShort"
+                setTextColor(Color.parseColor("#0F172A"))
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+                setTypeface(null, Typeface.BOLD)
+            })
+            infoCol.addView(TextView(activity).apply {
+                text = "Dist: ${formatDistanceReadable(wk.distanceMeters)} ($wkDir) • Steps: ${wk.shiftSteps} • AI: ${wk.aiScore}%"
+                setTextColor(Color.parseColor("#64748B"))
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10f)
+            })
+            itemRow.addView(infoCol)
+            itemRow.addView(TextView(activity).apply {
+                text = "🗺️"
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f)
+                setPadding(dp(8), dp(4), dp(4), dp(4))
+                setOnClickListener {
+                    openCoordinateInGoogleMaps(wk.lastLat, wk.lastLng, wk.name)
+                }
+            })
+            listCard.addView(itemRow)
+        }
+        body.addView(listCard)
+
+        // 5. Clean, Understandable Factory AI Calibration Summary Card
         val rlCard = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(14), dp(14), dp(14))
@@ -1147,54 +1497,31 @@ class MasterExecutiveDashboard(
             ).apply { setMargins(0, dp(12), 0, 0) }
         }
         rlCard.addView(TextView(activity).apply {
-            text = "🧠 Autonomous Spatial RL & Gate-Lock Auto-Correction"
+            text = "🏭 Company Building & Gate Auto-Calibration Summary"
             setTextColor(Color.parseColor("#FDE047"))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
             setTypeface(null, Typeface.BOLD)
         })
-        rlCard.addView(TextView(activity).apply {
-            text = topo.statusHeadline
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
-            setTypeface(null, Typeface.BOLD)
-            setPadding(0, dp(4), 0, 0)
-        })
+        val floorSqMeters = maxOf(1, topo.coreWorkVoxelCount) * 25
+        val gateSqMeters = topo.gateBufferVoxelCount * 25
+        val roomSqMeters = topo.roomVoxelCount * 25
         rlCard.addView(TextView(activity).apply {
             text = String.format(
                 Locale.US,
-                "• Gate/Seed Ref: %.5f, %.5f ➔ AI Floor Center: %.5f, %.5f (+%.0fm Shift)\n• 5m×5m Q-Grid: 🟢 %d Work Voxels | 🟡 %d Gate Buffer | 🟠 %d Room Voxels\n• Learned Shed Footprint: %.0fm × %.0fm (Angle %.0f°) · Swarm Samples: %d",
-                topo.seedLat, topo.seedLng, topo.convergedLat, topo.convergedLng, topo.driftCorrectedMeters,
-                maxOf(1, topo.coreWorkVoxelCount), topo.gateBufferVoxelCount, topo.roomVoxelCount,
-                topo.shedMajorAxisMeters, topo.shedMinorAxisMeters, topo.shedOrientationDeg, topo.totalReinforcedSamples
+                "• AI Locked Machine Floor Center: %.5f, %.5f\n" +
+                    "• Initial Gate Lock Reference: %.5f, %.5f (Auto-shifted +%.0fm inside shed)\n" +
+                    "• Mapped Factory Areas: 🟢 Machine Floor (~%d sq.m) | 🟡 Gate Entry (~%d sq.m) | 🟠 Company Room (~%d sq.m)\n" +
+                    "• Learned Building Shape: %.0fm Length × %.0fm Width (%d%% AI Map Confidence)",
+                centerLat, centerLng,
+                topo.seedLat, topo.seedLng, topo.driftCorrectedMeters,
+                floorSqMeters, gateSqMeters, roomSqMeters,
+                topo.shedMajorAxisMeters, topo.shedMinorAxisMeters, topo.confidencePct
             )
-            setTextColor(Color.parseColor("#C7D2FE"))
+            setTextColor(Color.parseColor("#E0E7FF"))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
-            setPadding(0, dp(5), 0, 0)
+            setPadding(0, dp(6), 0, 0)
         })
         body.addView(rlCard)
-
-        val selCard = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(14), dp(14), dp(14))
-            background = roundedRect("#FFFFFF", dp(18), "#E2E8F0", dp(1))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(0, dp(10), 0, 0) }
-        }
-        selCard.addView(TextView(activity).apply {
-            text = "${sel.name} [${sel.todayBadge}] • ${sel.distanceMeters.toInt()}m from AI Work-Floor Center"
-            setTextColor(Color.parseColor("#0F172A"))
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f)
-            setTypeface(null, Typeface.BOLD)
-        })
-        selCard.addView(TextView(activity).apply {
-            text = "📞 ${sel.phone} • Gate Drift Corrected: +${sel.rlDriftMeters.toInt()}m (${sel.rlConfidencePct}% RL Conf) • ${sel.aiMode}"
-            setTextColor(Color.parseColor("#475569"))
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
-            setPadding(0, dp(3), 0, 0)
-        })
-        body.addView(selCard)
         host.addView(body)
     }
 
@@ -1843,29 +2170,55 @@ class MasterExecutiveDashboard(
         context: Context,
         private val workers: List<FirebaseWorkerNode>,
         private val selectedId: String,
-        private val topo: SpatialTopologySummary
+        private val topo: SpatialTopologySummary,
+        private val centerLat: Double,
+        private val centerLng: Double,
+        private val onWorkerPinTapped: (FirebaseWorkerNode) -> Unit
     ) : View(context) {
+
+        private data class PinHitTarget(
+            val worker: FirebaseWorkerNode,
+            var drawX: Float,
+            var drawY: Float,
+            val trueX: Float,
+            val trueY: Float,
+            val radius: Float
+        )
+
+        private val pinTargets = mutableListOf<PinHitTarget>()
+
         private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
-            color = Color.parseColor("#0F172A")
+            color = Color.parseColor("#0B1120")
         }
         private val gridLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 1.5f
+            strokeWidth = 1.2f
             color = Color.parseColor("#1E293B")
+        }
+        private val axisPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 1.8f
+            color = Color.parseColor("#334155")
         }
         private val coreFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
-            color = Color.parseColor("#2E10B981")
+            color = Color.parseColor("#2410B981")
         }
         private val coreStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 4f
+            strokeWidth = 3.5f
             color = Color.parseColor("#10B981")
+        }
+        private val innerRingStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 2f
+            color = Color.parseColor("#4410B981")
+            pathEffect = DashPathEffect(floatArrayOf(6f, 6f), 0f)
         }
         private val bufferStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 3f
+            strokeWidth = 2.8f
             color = Color.parseColor("#818CF8")
             pathEffect = DashPathEffect(floatArrayOf(12f, 8f), 0f)
         }
@@ -1874,16 +2227,59 @@ class MasterExecutiveDashboard(
         }
         private val driftLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 4f
+            strokeWidth = 3.5f
             color = Color.parseColor("#FDE047")
             pathEffect = DashPathEffect(floatArrayOf(8f, 6f), 0f)
+        }
+        private val selectedRayPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 3f
+            color = Color.parseColor("#38BDF8")
+            pathEffect = DashPathEffect(floatArrayOf(6f, 5f), 0f)
+        }
+        private val leaderLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 2f
+            color = Color.parseColor("#94A3B8")
         }
         private val pinPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
         }
+        private val pinBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 3.5f
+            color = Color.WHITE
+        }
+        private val selectedHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 5f
+            color = Color.parseColor("#FDE047")
+        }
         private val txtPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
-            textSize = 21f
+            textSize = 20f
+            typeface = Typeface.DEFAULT_BOLD
+            textAlign = Paint.Align.CENTER
+        }
+        private val labelBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.parseColor("#CC0F172A")
+        }
+        private val labelTxtPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#F8FAFC")
+            textSize = 17f
+            typeface = Typeface.DEFAULT_BOLD
+            textAlign = Paint.Align.CENTER
+        }
+        private val compassPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#94A3B8")
+            textSize = 20f
+            typeface = Typeface.DEFAULT_BOLD
+            textAlign = Paint.Align.CENTER
+        }
+        private val ringLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#6EE7B7")
+            textSize = 16f
             typeface = Typeface.DEFAULT_BOLD
             textAlign = Paint.Align.CENTER
         }
@@ -1894,13 +2290,16 @@ class MasterExecutiveDashboard(
             val h = height.toFloat()
             val cx = w / 2f
             val cy = h / 2f
-            val rMax = minOf(w, h) * 0.44f
-            val rCore = rMax * 0.62f
+            // rMax represents 260m buffer radius
+            val rMax = minOf(w, h) * 0.42f
+            val rCore = rMax * (150f / 260f) // 150m core boundary
+            val rInner = rMax * (50f / 260f) // 50m inner machine floor ring
+            val scalePxPerMeter = rMax / 260f
 
             canvas.drawRoundRect(RectF(0f, 0f, w, h), 28f, 28f, bgPaint)
 
-            // Draw 5m x 5m Spatial Q-Grid background lattice
-            val step = 24f
+            // Draw 5m x 5m background lattice
+            val step = 26f
             var gx = step
             while (gx < w) {
                 canvas.drawLine(gx, 0f, gx, h, gridLinePaint)
@@ -1912,49 +2311,193 @@ class MasterExecutiveDashboard(
                 gy += step
             }
 
+            // Draw Compass Crosshairs (North-South / East-West)
+            canvas.drawLine(cx, 18f, cx, h - 18f, axisPaint)
+            canvas.drawLine(18f, cy, w - 18f, cy, axisPaint)
+
+            // Draw Distance Rings (260m Buffer, 150m Factory Zone, 50m Core)
             canvas.drawCircle(cx, cy, rMax, bufferStroke)
             canvas.drawCircle(cx, cy, rCore, coreFill)
             canvas.drawCircle(cx, cy, rCore, coreStroke)
+            canvas.drawCircle(cx, cy, rInner, innerRingStroke)
 
-            // Render learned 5m x 5m Q-Learning Voxels (Green = Work Floor, Amber = Company Room, Indigo = Gate Buffer)
-            for (v in topo.voxels.take(90)) {
-                val vx = (cx + v.gridJ * 8f).coerceIn(24f, w - 24f)
-                val vy = (cy - v.gridI * 8f).coerceIn(24f, h - 24f)
+            // Ring distance labels
+            canvas.drawText("150m Factory Zone", cx, cy - rCore - 6f, ringLabelPaint)
+            ringLabelPaint.color = Color.parseColor("#A5B4FC")
+            canvas.drawText("260m Buffer", cx, cy - rMax - 6f, ringLabelPaint)
+            ringLabelPaint.color = Color.parseColor("#6EE7B7")
+
+            // Compass Labels (N, S, E, W)
+            compassPaint.color = Color.parseColor("#FDE047")
+            canvas.drawText("N ▲", cx, 22f, compassPaint)
+            compassPaint.color = Color.parseColor("#94A3B8")
+            canvas.drawText("S", cx, h - 8f, compassPaint)
+            canvas.drawText("W", 18f, cy + 6f, compassPaint)
+            canvas.drawText("E", w - 18f, cy + 6f, compassPaint)
+
+            // Render learned 5m x 5m Q-Learning Voxels around center
+            for (v in topo.voxels.take(80)) {
+                val vx = (cx + v.gridJ * 5f * scalePxPerMeter).coerceIn(24f, w - 24f)
+                val vy = (cy - v.gridI * 5f * scalePxPerMeter).coerceIn(24f, h - 24f)
                 voxelPaint.color = when (v.zoneType()) {
-                    "CORE_WORK_FLOOR" -> Color.parseColor("#8810B981")
-                    "COMPANY_ROOM" -> Color.parseColor("#AAFB923C")
+                    "CORE_WORK_FLOOR" -> Color.parseColor("#7710B981")
+                    "COMPANY_ROOM" -> Color.parseColor("#BBFB923C")
                     "GATE_BUFFER" -> Color.parseColor("#666366F1")
-                    else -> Color.parseColor("#44F43F5E")
+                    else -> Color.parseColor("#33F43F5E")
                 }
-                canvas.drawRoundRect(RectF(vx - 7f, vy - 7f, vx + 7f, vy + 7f), 4f, 4f, voxelPaint)
+                canvas.drawRoundRect(RectF(vx - 6f, vy - 6f, vx + 6f, vy + 6f), 3f, 3f, voxelPaint)
             }
 
-            // Render Gate Seed Pin vs AI-Converged Shop Floor Center
-            val gateX = cx - rCore * 0.68f
-            val gateY = cy + rCore * 0.52f
-            canvas.drawLine(gateX, gateY, cx, cy, driftLinePaint)
-            pinPaint.color = Color.parseColor("#F59E0B")
-            canvas.drawCircle(gateX, gateY, 13f, pinPaint)
-            pinPaint.color = Color.parseColor("#10B981")
-            canvas.drawCircle(cx, cy, 14f, pinPaint)
+            // Render True GPS Gate Seed Pin -> AI Floor Center Drift Arrow
+            if (topo.seedLat != 0.0 && topo.seedLng != 0.0 && topo.driftCorrectedMeters >= 4f) {
+                val dNorthGate = ((topo.seedLat - centerLat) * 111_320.0).toFloat()
+                val dEastGate = ((topo.seedLng - centerLng) * 111_320.0 * kotlin.math.cos(centerLat * Math.PI / 180.0)).toFloat()
+                val gateX = (cx + dEastGate * scalePxPerMeter).coerceIn(36f, w - 36f)
+                val gateY = (cy - dNorthGate * scalePxPerMeter).coerceIn(36f, h - 36f)
+                canvas.drawLine(gateX, gateY, cx, cy, driftLinePaint)
+                pinPaint.color = Color.parseColor("#F59E0B")
+                canvas.drawCircle(gateX, gateY, 11f, pinPaint)
+                canvas.drawText("Gate", gateX, gateY - 14f, labelTxtPaint)
+            }
 
-            // Render Live Worker Pins
+            // Draw Factory Center Target Beacon
+            pinPaint.color = Color.parseColor("#10B981")
+            canvas.drawCircle(cx, cy, 10f, pinPaint)
+            canvas.drawCircle(cx, cy, 10f, pinBorderPaint)
+
+            // Compute TRUE GPS (North/East) Canvas Coordinates for Each Worker
+            pinTargets.clear()
             for ((idx, wk) in workers.withIndex()) {
-                val angle = (idx * 1.15)
-                val normDist = (wk.distanceMeters / 250f).coerceIn(0.14f, 0.90f)
-                val px = cx + (kotlin.math.cos(angle) * rMax * normDist).toFloat()
-                val py = cy + (kotlin.math.sin(angle) * rMax * normDist).toFloat()
-                pinPaint.color = when (wk.todayBadge) {
-                    "PP" -> Color.parseColor("#4F46E5")
-                    "A" -> Color.parseColor("#E11D48")
-                    "🏠" -> Color.parseColor("#D97706")
+                val hasGps = wk.lastLat != 0.0 && wk.lastLng != 0.0
+                val (rawDxMeters, rawDyNorthMeters) = if (hasGps) {
+                    val dN = ((wk.lastLat - centerLat) * 111_320.0).toFloat()
+                    val dE = ((wk.lastLng - centerLng) * 111_320.0 * kotlin.math.cos(centerLat * Math.PI / 180.0)).toFloat()
+                    dE to dN
+                } else {
+                    val angle = idx * 1.25
+                    val d = wk.distanceMeters.coerceIn(15f, 240f)
+                    (kotlin.math.cos(angle) * d).toFloat() to (kotlin.math.sin(angle) * d).toFloat()
+                }
+
+                // Clamp distance to radar edge (255m visual max) while preserving exact compass bearing!
+                val trueDistM = kotlin.math.hypot(rawDxMeters.toDouble(), rawDyNorthMeters.toDouble()).toFloat().coerceAtLeast(1f)
+                val clampedDistM = trueDistM.coerceIn(14f, 252f)
+                val unitE = rawDxMeters / trueDistM
+                val unitN = rawDyNorthMeters / trueDistM
+
+                val tx = (cx + unitE * clampedDistM * scalePxPerMeter).coerceIn(42f, w - 42f)
+                val ty = (cy - unitN * clampedDistM * scalePxPerMeter).coerceIn(42f, h - 48f)
+                val rad = if (wk.deviceId == selectedId) 24f else 20f
+
+                pinTargets.add(
+                    PinHitTarget(
+                        worker = wk,
+                        drawX = tx,
+                        drawY = ty,
+                        trueX = tx,
+                        trueY = ty,
+                        radius = rad
+                    )
+                )
+            }
+
+            // 6-Pass Anti-Collision Pin Separation so nearby workers NEVER overlap!
+            val minSepPx = 54f
+            for (pass in 0 until 6) {
+                for (i in 0 until pinTargets.size) {
+                    for (j in i + 1 until pinTargets.size) {
+                        val a = pinTargets[i]
+                        val b = pinTargets[j]
+                        var dx = b.drawX - a.drawX
+                        var dy = b.drawY - a.drawY
+                        var dist = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                        if (dist < minSepPx) {
+                            if (dist < 1f) {
+                                val ang = (i * 1.1 + j * 0.7)
+                                dx = kotlin.math.cos(ang).toFloat()
+                                dy = kotlin.math.sin(ang).toFloat()
+                                dist = 1f
+                            }
+                            val push = (minSepPx - dist) * 0.52f
+                            val ux = dx / dist
+                            val uy = dy / dist
+                            a.drawX = (a.drawX - ux * push).coerceIn(44f, w - 44f)
+                            a.drawY = (a.drawY - uy * push).coerceIn(40f, h - 52f)
+                            b.drawX = (b.drawX + ux * push).coerceIn(44f, w - 44f)
+                            b.drawY = (b.drawY + uy * push).coerceIn(40f, h - 52f)
+                        }
+                    }
+                }
+            }
+
+            // Draw Selected Worker Distance Ray from Center
+            pinTargets.find { it.worker.deviceId == selectedId }?.let { selPin ->
+                canvas.drawLine(cx, cy, selPin.drawX, selPin.drawY, selectedRayPaint)
+            }
+
+            // Draw Worker Pins & Name+Distance Labels
+            for (t in pinTargets) {
+                val wk = t.worker
+                val isSel = wk.deviceId == selectedId
+
+                // If pin was nudged away from true GPS spot to avoid overlap, draw a subtle leader line
+                if (kotlin.math.hypot((t.drawX - t.trueX).toDouble(), (t.drawY - t.trueY).toDouble()) > 6.0) {
+                    canvas.drawLine(t.trueX, t.trueY, t.drawX, t.drawY, leaderLinePaint)
+                }
+
+                val isRoomSleep = wk.todayBadge == "🏠" ||
+                    (wk.shiftSteps == 0 && wk.aiMode.contains("ROOM/REST CLUSTER", ignoreCase = true))
+                val isOutside = !wk.insideZone || wk.distanceMeters > (wk.dutyRadiusMeters.coerceAtLeast(150f) * 1.45f)
+
+                pinPaint.color = when {
+                    isOutside -> Color.parseColor("#E11D48")
+                    isRoomSleep -> Color.parseColor("#D97706")
+                    wk.todayBadge == "PP" -> Color.parseColor("#4F46E5")
+                    wk.todayBadge == "⏳" || wk.todayBadge == "P⏳" -> Color.parseColor("#0284C7")
                     else -> Color.parseColor("#059669")
                 }
-                val rad = if (wk.deviceId == selectedId) 25f else 20f
-                canvas.drawCircle(px, py, rad, pinPaint)
-                val init = wk.name.take(2).uppercase()
-                canvas.drawText(init, px, py + 7f, txtPaint)
+
+                if (isSel) {
+                    canvas.drawCircle(t.drawX, t.drawY, t.radius + 5f, selectedHaloPaint)
+                }
+                canvas.drawCircle(t.drawX, t.drawY, t.radius, pinPaint)
+                canvas.drawCircle(t.drawX, t.drawY, t.radius, pinBorderPaint)
+
+                val initials = wk.name.trim().split("\\s+".toRegex())
+                    .mapNotNull { it.firstOrNull()?.uppercaseChar() }
+                    .take(2).joinToString("")
+                    .ifBlank { wk.name.take(2).uppercase() }
+                canvas.drawText(initials, t.drawX, t.drawY + 7f, txtPaint)
+
+                // Draw Compact First-Name + Meter Tag under each pin
+                val firstName = wk.name.trim().split("\\s+".toRegex()).firstOrNull()?.take(7) ?: "Worker"
+                val distShort = if (wk.distanceMeters >= 1000f) {
+                    String.format(Locale.US, "%.1fkm", wk.distanceMeters / 1000f)
+                } else {
+                    "${wk.distanceMeters.toInt()}m"
+                }
+                val tagText = "$firstName·$distShort"
+                val tagWidth = labelTxtPaint.measureText(tagText) + 14f
+                val tagTop = t.drawY + t.radius + 3f
+                val tagRect = RectF(t.drawX - tagWidth / 2f, tagTop, t.drawX + tagWidth / 2f, tagTop + 21f)
+                canvas.drawRoundRect(tagRect, 6f, 6f, labelBgPaint)
+                canvas.drawText(tagText, t.drawX, tagTop + 16f, labelTxtPaint)
             }
+        }
+
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            if (event.action == MotionEvent.ACTION_DOWN) {
+                val tx = event.x
+                val ty = event.y
+                val hit = pinTargets.minByOrNull {
+                    kotlin.math.hypot((it.drawX - tx).toDouble(), (it.drawY - ty).toDouble())
+                }
+                if (hit != null && kotlin.math.hypot((hit.drawX - tx).toDouble(), (hit.drawY - ty).toDouble()) <= hit.radius + 28f) {
+                    onWorkerPinTapped(hit.worker)
+                    return true
+                }
+            }
+            return super.onTouchEvent(event)
         }
     }
 

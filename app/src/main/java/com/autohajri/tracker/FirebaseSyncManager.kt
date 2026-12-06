@@ -723,7 +723,7 @@ class FirebaseSyncManager private constructor(context: Context) {
         val (curShift, curDutyDate) = store.resolveShiftAndDutyDate()
         val shiftSteps = OutOfBoxTruthEngine.getShiftSteps(appContext, curDutyDate, curShift)
         val oobSummary = OutOfBoxTruthEngine.getLastSummary(appContext)
-        val aiSummary = "${rlTopo.statusHeadline} · $oobSummary"
+        val aiSummary = "${WorkEnvironmentClassifier.getLastAuditSummary(appContext)} · $oobSummary"
 
         val cal = Calendar.getInstance()
         val monthMap = store.getMonthRecords(cal.get(Calendar.YEAR), cal.get(Calendar.MONTH))
