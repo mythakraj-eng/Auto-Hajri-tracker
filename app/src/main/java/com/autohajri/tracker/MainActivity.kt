@@ -338,6 +338,16 @@ class MainActivity : AppCompatActivity() {
      * Compact popup menu for Worker App so the Worker App NEVER expands into a full-screen interface.
      */
     private fun showWorkerQuickSetupDialog() {
+        val dutyPrefs = getSharedPreferences("auto_hajri_pro_prefs", Context.MODE_PRIVATE)
+        if (!BuildConfig.IS_MASTER_APP && dutyPrefs.getBoolean("worker_settings_locked_by_master", false)) {
+            Toast.makeText(
+                this,
+                "🔒 Aapki GPS aur Attendance settings Master Admin ne set aur lock kar di hain (100% Automatic).",
+                Toast.LENGTH_LONG
+            ).show()
+            checkForOtaUpdateAutomatically(manualCheck = true)
+            return
+        }
         val cfg = store.getConfig()
         val locStatus = if (cfg.isSet) {
             String.format(Locale.US, "Locked (%.5f, %.5f)", cfg.lat, cfg.lng)

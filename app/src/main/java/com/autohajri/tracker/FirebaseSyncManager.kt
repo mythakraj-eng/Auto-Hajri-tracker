@@ -47,6 +47,10 @@ data class FirebaseWorkerNode(
     val lastLng: Double,
     val dutyRadiusMeters: Float,
     val remoteRefApplied: Boolean,
+    val roomMode: Int,
+    val dwellMinutes: Int,
+    val weekOffDay: Int,
+    val workerSettingsLockedByMaster: Boolean,
     val shiftSteps: Int,
     val distanceMeters: Float,
     val insideZone: Boolean,
@@ -304,6 +308,129 @@ class FirebaseSyncManager private constructor(context: Context) {
         }
     }
 
+    fun deleteRemoteRecord(dateStr: String) {
+        executor.execute {
+            runCatching {
+                val devId = deviceId()
+                httpRequest("DELETE", "$RTDB_BASE_URL/workers/$devId/records/$dateStr.json", null)
+                pushProfileSummaryNow()
+            }
+        }
+    }
+
+    /**
+     * Master Control: Remotely edits or clears any date (1..31) on a worker's 3x11 Hajri calendar!
+     */
+    fun overrideRemoteWorkerDateRecord(
+        targetDeviceId: String,
+        dateStr: String,
+        newStatus: String, // "PRESENT_DAY", "PRESENT_NIGHT", "DOUBLE", "SHIFT_CHANGE", "ABSENT", "CLEAR"
+        existingInTime: String,
+        onComplete: (Boolean) -> Unit
+    ) {
+        executor.execute {
+            val now = System.currentTimeMillis()
+            if (newStatus == "CLEAR") {
+                httpRequest("DELETE", "$RTDB_BASE_URL/workers/$targetDeviceId/records/$dateStr.json", null)
+                val ov = JSONObject().apply {
+                    put("action", "CLEAR")
+                    put("overrideAtMs", now)
+                }
+                val (c, _) = httpRequest("PUT", "$RTDB_BASE_URL/workers/$targetDeviceId/record_overrides/$dateStr.json", ov.toString())
+                mainHandler.post { onComplete(c in 200..299) }
+                return@execute
+            }
+
+            val dayMarked = newStatus == "PRESENT_DAY" || newStatus == "DOUBLE" || newStatus == "SHIFT_CHANGE"
+            val nightMarked = newStatus == "PRESENT_NIGHT" || newStatus == "DOUBLE"
+            val cleanStatus = when (newStatus) {
+                "PRESENT_DAY", "PRESENT_NIGHT" -> "PRESENT"
+                else -> newStatus
+            }
+            val dTime = if (dayMarked) existingInTime.takeIf { it.isNotBlank() && it != "Waiting" } ?: "08:05 AM" else ""
+            val nTime = if (nightMarked) "08:15 PM" else ""
+            val note = when (newStatus) {
+                "DOUBLE" -> "Double Hajri PP (Verified by Master Admin)"
+                "PRESENT_DAY" -> "Day Shift P (Verified by Master Admin)"
+                "PRESENT_NIGHT" -> "Night Shift P (Verified by Master Admin)"
+                "SHIFT_CHANGE" -> "Shift Change ⇄ (Verified by Master Admin)"
+                "ABSENT" -> "Absent A (Marked by Master Admin)"
+                else -> "Updated by Master Admin"
+            }
+
+            val rec = HajriRecord(
+                date = dateStr,
+                dayMarked = dayMarked,
+                dayTime = dTime,
+                nightMarked = nightMarked,
+                nightTime = nTime,
+                status = cleanStatus,
+                note = note
+            )
+            val recJson = recordToJson(rec)
+            val (code1, _) = httpRequest("PUT", "$RTDB_BASE_URL/workers/$targetDeviceId/records/$dateStr.json", recJson.toString())
+
+            val ovJson = JSONObject(recJson.toString()).apply {
+                put("action", "SET")
+                put("overrideAtMs", now)
+            }
+            httpRequest("PUT", "$RTDB_BASE_URL/workers/$targetDeviceId/record_overrides/$dateStr.json", ovJson.toString())
+
+            val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+            if (dateStr == todayStr || rec.status == "PRESENT") {
+                val profPatch = JSONObject().apply {
+                    put("todayStatus", cleanStatus)
+                    put("nightTime", nTime)
+                }
+                httpRequest("PATCH", "$RTDB_BASE_URL/workers/$targetDeviceId/profile.json", profPatch.toString())
+            }
+            mainHandler.post { onComplete(code1 in 200..299) }
+        }
+    }
+
+    /**
+     * Master Control: Remotely configures a worker's Room Resident Mode, Sleeping Room Pin,
+     * Geofence Radius, Dwell Minutes, Weekly Off Day, and Freeze-Worker-Settings lock!
+     */
+    fun pushRemoteWorkerSystemSettings(
+        targetDeviceId: String,
+        roomMode: Int,
+        lockCurrentSpotAsRoomPin: Boolean,
+        workerLiveLat: Double,
+        workerLiveLng: Double,
+        radiusMeters: Float,
+        dwellMinutes: Int,
+        weekOffDay: Int,
+        freezeWorkerEdit: Boolean,
+        onComplete: (Boolean) -> Unit
+    ) {
+        executor.execute {
+            val now = System.currentTimeMillis()
+            val payload = JSONObject().apply {
+                put("roomMode", roomMode)
+                put("lockCurrentAsRoomPin", lockCurrentSpotAsRoomPin)
+                put("roomPinLat", workerLiveLat)
+                put("roomPinLng", workerLiveLng)
+                put("radiusMeters", radiusMeters.toDouble())
+                put("dwellMinutes", dwellMinutes)
+                put("weekOffDay", weekOffDay)
+                put("freezeWorkerEdit", freezeWorkerEdit)
+                put("pushedAtMs", now)
+            }
+            val (code, _) = httpRequest("PUT", "$RTDB_BASE_URL/workers/$targetDeviceId/remote_settings.json", payload.toString())
+            val profPatch = JSONObject().apply {
+                put("roomMode", roomMode)
+                put("isResident", roomMode != 0 || lockCurrentSpotAsRoomPin)
+                put("dutyRadius", radiusMeters.toDouble())
+                put("dwellMinutes", dwellMinutes)
+                put("weekOffDay", weekOffDay)
+                put("workerSettingsLockedByMaster", freezeWorkerEdit)
+            }
+            httpRequest("PATCH", "$RTDB_BASE_URL/workers/$targetDeviceId/profile.json", profPatch.toString())
+            mainHandler.post { onComplete(code in 200..299) }
+        }
+    }
+
     fun syncRecord(record: HajriRecord) {
         executor.execute {
             runCatching {
@@ -343,6 +470,65 @@ class FirebaseSyncManager private constructor(context: Context) {
             val store = AttendanceStore(appContext)
             val dutyPrefs = appContext.getSharedPreferences("auto_hajri_pro_prefs", Context.MODE_PRIVATE)
             val lastAppliedRefEpoch = dutyPrefs.getLong("applied_remote_ref_epoch", 0L)
+
+            // 0. Check Per-Worker Remote System Settings & Record Overrides pushed by Master
+            val (sCode, sRaw) = httpRequest("GET", "$RTDB_BASE_URL/workers/$devId/remote_settings.json", null)
+            if (sCode in 200..299 && !sRaw.isNullOrBlank() && sRaw != "null") {
+                val sObj = JSONObject(sRaw)
+                val sEpoch = sObj.optLong("pushedAtMs", 0L)
+                if (sEpoch > dutyPrefs.getLong("applied_remote_settings_epoch", 0L)) {
+                    val newRoomMode = sObj.optInt("roomMode", -1)
+                    if (newRoomMode in 0..3) {
+                        CompanyRoomGuard.setMode(appContext, newRoomMode)
+                    }
+                    if (sObj.optBoolean("lockCurrentAsRoomPin", false)) {
+                        val rPinLat = sObj.optDouble("roomPinLat", 0.0)
+                        val rPinLng = sObj.optDouble("roomPinLng", 0.0)
+                        if (rPinLat != 0.0 && rPinLng != 0.0) {
+                            CompanyRoomGuard.saveRoomPin(appContext, rPinLat, rPinLng, 26f)
+                        }
+                    }
+                    val newDwell = sObj.optInt("dwellMinutes", store.getConfig().dwellMinutes)
+                    val newWeekOff = sObj.optInt("weekOffDay", store.getConfig().weekOffDay)
+                    val newRad = sObj.optDouble("radiusMeters", store.getConfig().radiusMeters.toDouble()).toFloat()
+                    store.saveProtectionRules(newRad, newDwell, newWeekOff)
+                    dutyPrefs.edit()
+                        .putBoolean("worker_settings_locked_by_master", sObj.optBoolean("freezeWorkerEdit", false))
+                        .putLong("applied_remote_settings_epoch", sEpoch)
+                        .apply()
+                }
+            }
+
+            val (oCode, oRaw) = httpRequest("GET", "$RTDB_BASE_URL/workers/$devId/record_overrides.json", null)
+            if (oCode in 200..299 && !oRaw.isNullOrBlank() && oRaw != "null") {
+                val oRoot = JSONObject(oRaw)
+                val oKeys = oRoot.keys()
+                while (oKeys.hasNext()) {
+                    val dKey = oKeys.next()
+                    val oItem = oRoot.optJSONObject(dKey) ?: continue
+                    val oEpoch = oItem.optLong("overrideAtMs", 0L)
+                    val appliedKey = "applied_override_${dKey}"
+                    if (oEpoch > dutyPrefs.getLong(appliedKey, 0L)) {
+                        val action = oItem.optString("action", "SET")
+                        if (action == "CLEAR") {
+                            store.deleteRecordLocallyOnly(dKey)
+                        } else {
+                            store.applyMasterRecordOverride(
+                                HajriRecord(
+                                    date = dKey,
+                                    dayMarked = oItem.optBoolean("dayMarked", true),
+                                    dayTime = oItem.optString("dayTime", "08:00 AM"),
+                                    nightMarked = oItem.optBoolean("nightMarked", false),
+                                    nightTime = oItem.optString("nightTime", ""),
+                                    status = oItem.optString("status", "PRESENT"),
+                                    note = oItem.optString("note", "Edited by Master Admin")
+                                )
+                            )
+                        }
+                        dutyPrefs.edit().putLong(appliedKey, oEpoch).apply()
+                    }
+                }
+            }
 
             // 1. Check Per-Worker Remote Reference Location pushed by Master
             val (wCode, wRaw) = httpRequest("GET", "$RTDB_BASE_URL/workers/$devId/remote_ref.json", null)
@@ -442,6 +628,7 @@ class FirebaseSyncManager private constructor(context: Context) {
             put("dwellMinutes", cfg.dwellMinutes)
             put("weekOffDay", cfg.weekOffDay)
             put("roomMode", roomCfg.mode)
+            put("workerSettingsLockedByMaster", dutyPrefs.getBoolean("worker_settings_locked_by_master", false))
             put("isResident", roomCfg.hasRoomPin || WorkEnvironmentClassifier.isAutoDetectedCompanyResident(appContext))
             put("distanceMeters", if (lastDist >= 0f) lastDist.toDouble() else 0.0)
             put("insideZone", insideZone)
@@ -510,18 +697,43 @@ class FirebaseSyncManager private constructor(context: Context) {
                         while (rKeys.hasNext()) {
                             val d = rKeys.next()
                             val ro = recsJson.optJSONObject(d) ?: continue
+                            var rStatus = ro.optString("status", "PRESENT")
+                            var rNightMarked = ro.optBoolean("nightMarked", false)
+                            var rNightTime = ro.optString("nightTime", "")
+                            var rNote = ro.optString("note", "")
+
+                            // V10.5 Auto-Heal: If worker has 0 steps and ROOM/REST CLUSTER, downgrade false PP -> P automatically!
+                            val wSteps = p.optInt("shiftSteps", 0)
+                            val wAiMode = p.optString("aiMode", "")
+                            if (rStatus == "DOUBLE" && wSteps == 0 && wAiMode.contains("ROOM/REST CLUSTER", ignoreCase = true)) {
+                                rStatus = "PRESENT"
+                                rNightMarked = false
+                                rNightTime = ""
+                                rNote = "Day Shift P (Auto-Corrected False PP ➔ P: 0 Steps in Company Room)"
+                                val fixedRec = HajriRecord(d, true, ro.optString("dayTime", "08:18 AM"), false, "", "PRESENT", rNote)
+                                httpRequest("PUT", "$RTDB_BASE_URL/workers/$wKey/records/$d.json", recordToJson(fixedRec).toString())
+                                val fixedProf = JSONObject().apply {
+                                    put("todayStatus", "PRESENT")
+                                    put("nightTime", "")
+                                }
+                                httpRequest("PATCH", "$RTDB_BASE_URL/workers/$wKey/profile.json", fixedProf.toString())
+                            }
+
                             recMap[d] = HajriRecord(
                                 date = d,
                                 dayMarked = ro.optBoolean("dayMarked", false),
                                 dayTime = ro.optString("dayTime", ""),
-                                nightMarked = ro.optBoolean("nightMarked", false),
-                                nightTime = ro.optString("nightTime", ""),
-                                status = ro.optString("status", "PRESENT"),
-                                note = ro.optString("note", "")
+                                nightMarked = rNightMarked,
+                                nightTime = rNightTime,
+                                status = rStatus,
+                                note = rNote
                             )
                         }
 
-                        val status = p.optString("todayStatus", "WAITING")
+                        val rawTodayStatus = p.optString("todayStatus", "WAITING")
+                        val status = if (rawTodayStatus == "DOUBLE" && p.optInt("shiftSteps", 0) == 0 && p.optString("aiMode", "").contains("ROOM/REST CLUSTER", ignoreCase = true)) {
+                            "PRESENT"
+                        } else rawTodayStatus
                         val badge = when (status) {
                             "DOUBLE" -> "PP"
                             "PRESENT" -> "P"
@@ -556,6 +768,10 @@ class FirebaseSyncManager private constructor(context: Context) {
                                 lastLng = p.optDouble("lastLng", p.optDouble("dutyLng", 0.0)),
                                 dutyRadiusMeters = p.optDouble("dutyRadius", 150.0).toFloat(),
                                 remoteRefApplied = p.optBoolean("remoteRefApplied", false),
+                                roomMode = p.optInt("roomMode", 0),
+                                dwellMinutes = p.optInt("dwellMinutes", 15),
+                                weekOffDay = p.optInt("weekOffDay", Calendar.SUNDAY),
+                                workerSettingsLockedByMaster = p.optBoolean("workerSettingsLockedByMaster", false),
                                 shiftSteps = p.optInt("shiftSteps", 0),
                                 distanceMeters = p.optDouble("distanceMeters", 0.0).toFloat(),
                                 insideZone = p.optBoolean("insideZone", true),

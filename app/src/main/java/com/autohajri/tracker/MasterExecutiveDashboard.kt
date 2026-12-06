@@ -46,6 +46,7 @@ class MasterExecutiveDashboard(
 
     private var activeTab: String = "HOME"
     private var workerFilter: String = "ALL"
+    private var isWorkerEditUnlocked: Boolean = false
     private var workersList: List<FirebaseWorkerNode> = emptyList()
     private var selectedWorker: FirebaseWorkerNode? = null
     private var installStats: MasterInstallStats = InstallTelemetryManager.getCachedStats(activity)
@@ -163,6 +164,10 @@ class MasterExecutiveDashboard(
             lastLng = store.getConfig().lng,
             dutyRadiusMeters = store.getConfig().radiusMeters,
             remoteRefApplied = true,
+            roomMode = CompanyRoomGuard.getConfig(activity).mode,
+            dwellMinutes = store.getConfig().dwellMinutes,
+            weekOffDay = store.getConfig().weekOffDay,
+            workerSettingsLockedByMaster = false,
             shiftSteps = OutOfBoxTruthEngine.getShiftSteps(activity, dutyDate, store.resolveShiftAndDutyDate().first),
             distanceMeters = if (dist >= 0f) dist else 0f,
             insideZone = inZone,
@@ -501,6 +506,7 @@ class MasterExecutiveDashboard(
             ).apply { setMargins(0, dp(8), 0, 0) }
             setOnClickListener {
                 selectedWorker = w
+                isWorkerEditUnlocked = false
                 activeTab = "PROFILE"
                 renderCurrentTab()
             }
@@ -645,13 +651,30 @@ class MasterExecutiveDashboard(
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         })
-        topBar.addView(TextView(activity).apply {
-            text = "✏️ Edit"
-            setTextColor(Color.parseColor("#FDE047"))
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+        val lockToggleBtn = TextView(activity).apply {
+            text = if (isWorkerEditUnlocked) "🔓 Edit Unlocked (Tap to Lock)" else "🔒 Locked (Tap to Edit)"
+            setTextColor(Color.parseColor(if (isWorkerEditUnlocked) "#022C22" else "#FDE047"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
             setTypeface(null, Typeface.BOLD)
-            setOnClickListener { showEditWorkerDialog(w) }
-        })
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = roundedRect(
+                if (isWorkerEditUnlocked) "#10B981" else "#33FFFFFF",
+                dp(12),
+                if (isWorkerEditUnlocked) "#059669" else "#FDE047",
+                dp(1)
+            )
+            setOnClickListener {
+                isWorkerEditUnlocked = !isWorkerEditUnlocked
+                Toast.makeText(
+                    activity,
+                    if (isWorkerEditUnlocked) "🔓 Edit Mode UNLOCKED: Ab aap Calendar dates, GPS aur Worker Systems edit kar sakte hain"
+                    else "🔒 Scroll-Safe Lock ON: Galti se kuch edit nahi hoga",
+                    Toast.LENGTH_SHORT
+                ).show()
+                renderCurrentTab()
+            }
+        }
+        topBar.addView(lockToggleBtn)
         host.addView(topBar)
 
         val body = LinearLayout(activity).apply {
@@ -726,25 +749,107 @@ class MasterExecutiveDashboard(
                 }
             }
         }
-        val btnLockRef = TextView(activity).apply {
-            text = "📍 Set Reference GPS"
-            gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
-            setTypeface(null, Typeface.BOLD)
-            setPadding(dp(10), dp(9), dp(10), dp(9))
-            background = roundedRect("#D97706", dp(10))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.2f).apply {
-                setMargins(dp(4), 0, 0, 0)
-            }
-            setOnClickListener {
-                showRemoteWorkerReferenceLockDialog(w)
-            }
-        }
         actionRow.addView(btnCall)
         actionRow.addView(btnWa)
-        actionRow.addView(btnLockRef)
         pCard.addView(actionRow)
+
+        // Scroll-Safe Master Remote System Controls Bar (Protected by 🔒 / 🔓 Lock)
+        val sysCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = roundedRect(
+                if (isWorkerEditUnlocked) "#ECFDF5" else "#F8FAFC",
+                dp(14),
+                if (isWorkerEditUnlocked) "#10B981" else "#CBD5E1",
+                dp(1)
+            )
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(10), 0, 0) }
+        }
+
+        val sysHeader = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        sysHeader.addView(TextView(activity).apply {
+            text = if (isWorkerEditUnlocked) "🔓 Master Controls UNLOCKED (Tap below or any Calendar Date)"
+            else "🔒 Master Controls LOCKED (Scroll Safe · Tap to Unlock)"
+            setTextColor(Color.parseColor(if (isWorkerEditUnlocked) "#047857" else "#475569"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+            setTypeface(null, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        sysHeader.setOnClickListener {
+            isWorkerEditUnlocked = !isWorkerEditUnlocked
+            renderCurrentTab()
+        }
+        sysCard.addView(sysHeader)
+
+        val sysBtnRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(8), 0, 0) }
+        }
+
+        fun requireUnlocked(action: () -> Unit) {
+            if (!isWorkerEditUnlocked) {
+                Toast.makeText(activity, "🔒 Scroll-Safe Lock ON hai! Edit karne ke liye upar '🔒 Locked (Tap to Edit)' dabayein.", Toast.LENGTH_SHORT).show()
+            } else {
+                action()
+            }
+        }
+
+        val btnRefGps = TextView(activity).apply {
+            text = if (isWorkerEditUnlocked) "📍 Reference GPS" else "🔒 Reference GPS"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(6), dp(8), dp(6), dp(8))
+            background = roundedRect(if (isWorkerEditUnlocked) "#D97706" else "#94A3B8", dp(9))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                setMargins(0, 0, dp(3), 0)
+            }
+            setOnClickListener { requireUnlocked { showRemoteWorkerReferenceLockDialog(w) } }
+        }
+
+        val btnAllSystems = TextView(activity).apply {
+            text = if (isWorkerEditUnlocked) "⚙️ Room & Systems" else "🔒 Room & Systems"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(6), dp(8), dp(6), dp(8))
+            background = roundedRect(if (isWorkerEditUnlocked) "#4F46E5" else "#94A3B8", dp(9))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.15f).apply {
+                setMargins(dp(3), 0, dp(3), 0)
+            }
+            setOnClickListener { requireUnlocked { showRemoteWorkerAllSystemsDialog(w) } }
+        }
+
+        val btnEditProf = TextView(activity).apply {
+            text = if (isWorkerEditUnlocked) "✏️ Name/Role" else "🔒 Name/Role"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(6), dp(8), dp(6), dp(8))
+            background = roundedRect(if (isWorkerEditUnlocked) "#0284C7" else "#94A3B8", dp(9))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.9f).apply {
+                setMargins(dp(3), 0, 0, 0)
+            }
+            setOnClickListener { requireUnlocked { showEditWorkerDialog(w) } }
+        }
+
+        sysBtnRow.addView(btnRefGps)
+        sysBtnRow.addView(btnAllSystems)
+        sysBtnRow.addView(btnEditProf)
+        sysCard.addView(sysBtnRow)
+        pCard.addView(sysCard)
 
         val totalDays = maxOf(1, w.totalUnits + w.absentCount)
         val attRate = ((w.totalUnits * 100) / totalDays).coerceIn(0, 100)
@@ -856,6 +961,17 @@ class MasterExecutiveDashboard(
                         gravity = Gravity.CENTER
                         includeFontPadding = false
                     })
+                    cell.setOnClickListener {
+                        if (!isWorkerEditUnlocked) {
+                            Toast.makeText(
+                                activity,
+                                "🔒 Scroll-Safe Lock ON: Date $dStr ($mk) edit karne ke liye upar '🔒 Locked (Tap to Edit)' dabayein",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        } else {
+                            showMasterOverrideDateDialog(w, dStr, rec)
+                        }
+                    }
                 }
                 row.addView(cell)
             }
@@ -1171,6 +1287,151 @@ class MasterExecutiveDashboard(
                 setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
             })
         }
+    }
+
+    private fun showMasterOverrideDateDialog(w: FirebaseWorkerNode, dateStr: String, currentRec: HajriRecord?) {
+        val curLabel = currentRec?.status ?: "EMPTY"
+        val options = arrayOf(
+            "✅ Set Single P — Day Shift (1 Hajri · Fix False PP)",
+            "🌙 Set Single P — Night Shift (1 Hajri)",
+            "⚡ Set Double PP — Day + Night (2 Hajri)",
+            "⇄ Set Shift Change (1 Hajri)",
+            "❌ Set Absent A (0 Hajri)",
+            "🗑️ Clear / Delete Record for $dateStr"
+        )
+        val statusCodes = arrayOf("PRESENT_DAY", "PRESENT_NIGHT", "DOUBLE", "SHIFT_CHANGE", "ABSENT", "CLEAR")
+
+        AlertDialog.Builder(activity)
+            .setTitle("📅 Edit Hajri: ${w.name} ($dateStr · Now: $curLabel)")
+            .setItems(options) { _, which ->
+                val chosen = statusCodes[which]
+                FirebaseSyncManager.get(activity).overrideRemoteWorkerDateRecord(
+                    targetDeviceId = w.deviceId,
+                    dateStr = dateStr,
+                    newStatus = chosen,
+                    existingInTime = currentRec?.dayTime?.ifBlank { w.inTime } ?: w.inTime
+                ) { ok ->
+                    Toast.makeText(
+                        activity,
+                        if (ok) "Updated $dateStr to $chosen for ${w.name} on Firebase!" else "Firebase sync error",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    refreshFirebaseData()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showRemoteWorkerAllSystemsDialog(w: FirebaseWorkerNode) {
+        val roomModeNames = arrayOf(
+            "0: Auto AI Detect (Step-Hub + Radio Wall-Shadow)",
+            "1: Company Room Resident — Day Shift Only (Block Night Room Sleep)",
+            "2: Company Room Resident — Night Shift Only (Block Day Room Sleep)",
+            "3: Normal Commuter (Lives Outside Company)"
+        )
+        var selectedRoomMode = w.roomMode.coerceIn(0, 3)
+        var lockCurrentAsRoomPin = false
+        var freezeWorkerSettings = w.workerSettingsLockedByMaster
+
+        val layout = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(8))
+        }
+
+        val tvRoomMode = TextView(activity).apply {
+            text = "🏠 Room Mode: ${roomModeNames[selectedRoomMode]} (Tap to Change)"
+            setTextColor(Color.parseColor("#1E1B4B"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            background = roundedRect("#EEF2FF", dp(10), "#4F46E5", dp(1))
+            setOnClickListener {
+                selectedRoomMode = (selectedRoomMode + 1) % roomModeNames.size
+                text = "🏠 Room Mode: ${roomModeNames[selectedRoomMode]} (Tap to Change)"
+            }
+        }
+        layout.addView(tvRoomMode)
+
+        val tvLockRoomSpot = TextView(activity).apply {
+            val coords = if (w.lastLat != 0.0) String.format(Locale.US, "%.5f, %.5f", w.lastLat, w.lastLng) else "No GPS"
+            text = "🛏️ Lock Worker's Current Spot ($coords) as Sleeping Room Pin: OFF (Tap to Toggle)"
+            setTextColor(Color.parseColor("#92400E"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            background = roundedRect("#FEF3C7", dp(10), "#D97706", dp(1))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(8), 0, 0) }
+            setOnClickListener {
+                lockCurrentAsRoomPin = !lockCurrentAsRoomPin
+                text = "🛏️ Lock Worker's Current Spot ($coords) as Sleeping Room Pin: ${if (lockCurrentAsRoomPin) "ON ✓" else "OFF"}"
+            }
+        }
+        layout.addView(tvLockRoomSpot)
+
+        val tvFreezeWorker = TextView(activity).apply {
+            text = "🔐 Lock Settings on Worker's Phone (Prevent Worker Edit): ${if (freezeWorkerSettings) "ON ✓" else "OFF"} (Tap)"
+            setTextColor(Color.parseColor(if (freezeWorkerSettings) "#047857" else "#334155"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            background = roundedRect(if (freezeWorkerSettings) "#ECFDF5" else "#F1F5F9", dp(10), "#94A3B8", dp(1))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(8), 0, dp(8)) }
+            setOnClickListener {
+                freezeWorkerSettings = !freezeWorkerSettings
+                text = "🔐 Lock Settings on Worker's Phone (Prevent Worker Edit): ${if (freezeWorkerSettings) "ON ✓" else "OFF"} (Tap)"
+            }
+        }
+        layout.addView(tvFreezeWorker)
+
+        val etRadius = EditText(activity).apply {
+            hint = "Geofence Radius Meters (Default 150)"
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText(w.dutyRadiusMeters.toInt().coerceAtLeast(150).toString())
+        }
+        val etDwell = EditText(activity).apply {
+            hint = "Initial Start Dwell Minutes (Default 15)"
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText(w.dwellMinutes.coerceAtLeast(15).toString())
+        }
+        layout.addView(TextView(activity).apply { text = "Geofence Radius (Meters):"; textSize = 11f })
+        layout.addView(etRadius)
+        layout.addView(TextView(activity).apply { text = "Initial Arrival Dwell (Minutes):"; textSize = 11f })
+        layout.addView(etDwell)
+
+        AlertDialog.Builder(activity)
+            .setTitle("⚙️ All Worker Systems: ${w.name}")
+            .setView(layout)
+            .setPositiveButton("Save & Push to Worker Phone") { _, _ ->
+                val rad = etRadius.text.toString().toFloatOrNull()?.coerceIn(60f, 500f) ?: 150f
+                val dw = etDwell.text.toString().toIntOrNull()?.coerceIn(5, 60) ?: 15
+                FirebaseSyncManager.get(activity).pushRemoteWorkerSystemSettings(
+                    targetDeviceId = w.deviceId,
+                    roomMode = selectedRoomMode,
+                    lockCurrentSpotAsRoomPin = lockCurrentAsRoomPin,
+                    workerLiveLat = w.lastLat,
+                    workerLiveLng = w.lastLng,
+                    radiusMeters = rad,
+                    dwellMinutes = dw,
+                    weekOffDay = w.weekOffDay,
+                    freezeWorkerEdit = freezeWorkerSettings
+                ) { ok ->
+                    Toast.makeText(
+                        activity,
+                        if (ok) "All system settings pushed to ${w.name}'s phone!" else "Firebase sync error",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    refreshFirebaseData()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun showRemoteWorkerReferenceLockDialog(w: FirebaseWorkerNode) {

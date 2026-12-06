@@ -278,7 +278,46 @@ class AttendanceStore(context: Context) {
             val existing = getRecord(dutyDate) ?: return
             if (existing.status == "WORKING" && !existing.dayMarked && !existing.nightMarked) {
                 database.delete(dutyDate)
+                PermanentHajriVault.backupAsync(appContext)
+                FirebaseSyncManager.get(appContext).deleteRemoteRecord(dutyDate)
             }
+        }
+    }
+
+    /**
+     * V10.5: Downgrades a false DOUBLE (PP) back to single PRESENT (P) when
+     * OutOfBoxTruthEngine detects 0 Silicon Steps + Company Room Sleep during Night Shift.
+     */
+    fun downgradeFalseDoubleToSingleDayPresent(dutyDate: String, reason: String) {
+        synchronized(RECORD_LOCK) {
+            val existing = getRecord(dutyDate) ?: return
+            if (existing.status == "DOUBLE" || existing.status == "WORKING_DOUBLE") {
+                saveRecord(
+                    HajriRecord(
+                        date = dutyDate,
+                        dayMarked = true,
+                        dayTime = existing.dayTime.ifBlank { "08:15 AM" },
+                        nightMarked = false,
+                        nightTime = "",
+                        status = "PRESENT",
+                        note = reason
+                    )
+                )
+            }
+        }
+    }
+
+    fun applyMasterRecordOverride(record: HajriRecord) {
+        synchronized(RECORD_LOCK) {
+            database.save(record)
+            PermanentHajriVault.backupAsync(appContext)
+        }
+    }
+
+    fun deleteRecordLocallyOnly(dateStr: String) {
+        synchronized(RECORD_LOCK) {
+            database.delete(dateStr)
+            PermanentHajriVault.backupAsync(appContext)
         }
     }
 
@@ -416,6 +455,18 @@ class AttendanceStore(context: Context) {
             if (current.status == "DOUBLE" || (current.dayMarked && current.nightMarked)) {
                 return@synchronized false to "Verified Double Duty (PP) protected"
             }
+            if (current.status == "WORKING") {
+                clearUnfinishedWorkingRecord(dutyDate)
+                resetPresenceSessionForCurrentShift()
+                AutoHajriForegroundService.syncLiveNotification(appContext)
+                return@synchronized true to "Worker left company (${rawDistanceMeters.toInt()}m) — Working ⏳ cleared & dwelling stopped"
+            }
+            if (current.status == "WORKING_DOUBLE") {
+                restoreSingleShiftFromCancelledDouble(dutyDate)
+                resetPresenceSessionForCurrentShift()
+                AutoHajriForegroundService.syncLiveNotification(appContext)
+                return@synchronized true to "Worker left company (${rawDistanceMeters.toInt()}m) — Kept single P & dwelling stopped"
+            }
             val shiftMarked = if (shift == "DAY") current.dayMarked else current.nightMarked
             if (!shiftMarked) return@synchronized false to "Shift not marked"
 
@@ -527,9 +578,10 @@ class AttendanceStore(context: Context) {
             (!rlDecision.vetoedByRoomOrNoise && ShiftPolicy.isInsideDutyZone(rawDistance, location.accuracy, cfg.radiusMeters, wifiMatched))
 
         if (!inside) {
+            saveLastRadarCheck(effDistance, false)
+            FullShiftLedgerEngine.onWorkerLeftCompanyLocation(appContext, this, effDistance)
             val (reverted, revMsg) = evaluateShortVisitExitReversal(rawDistance, location.time)
             if (reverted) return false to revMsg
-            saveLastRadarCheck(effDistance, false)
             resetPresenceSessionForCurrentShift()
             return false to rlDecision.explanation
         }
@@ -606,7 +658,8 @@ class AttendanceStore(context: Context) {
         val lastSampleKey = "${entryKey}_last_sample"
         if (!inside) {
             prefs.edit().remove(entryKey).remove(elapsedKey).remove(lastSampleKey).commit()
-            return false to "Outside duty zone (${distanceMeters.toInt()}m)"
+            val (_, leftMsg) = FullShiftLedgerEngine.onWorkerLeftCompanyLocation(appContext, this, distanceMeters)
+            return false to leftMsg
         }
 
         FullShiftLedgerEngine.finalizeCompletedShiftLedgersIfEligible(appContext, this)
