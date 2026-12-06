@@ -69,8 +69,14 @@ class AttendanceStore(context: Context) {
         WifiAnchorHelper.learnCurrentWifiAnchor(appContext, clearExisting = true)
         WorkEnvironmentClassifier.captureDayOneWorkAnchor(appContext, this)
         PermanentHajriVault.backupAsync(appContext)
-        FirebaseSyncManager.get(appContext).syncAllLocalRecords()
-        FirebaseSyncManager.get(appContext).notifyAllInterfacesChanged()
+        val curCfg = getConfig()
+        FirebaseSyncManager.get(appContext).onLocalDutyConfigUpdated(
+            lat = lat,
+            lng = lng,
+            radiusMeters = radiusMeters,
+            dwellMinutes = curCfg.dwellMinutes,
+            weekOffDay = curCfg.weekOffDay
+        )
     }
 
     /**
@@ -93,8 +99,14 @@ class AttendanceStore(context: Context) {
             .putInt("dwell_minutes", dwellMinutes)
             .putInt("week_off", weekOffDay)
             .commit()
-        FirebaseSyncManager.get(appContext).syncAllLocalRecords()
-        FirebaseSyncManager.get(appContext).notifyAllInterfacesChanged()
+        val curCfg = getConfig()
+        FirebaseSyncManager.get(appContext).onLocalDutyConfigUpdated(
+            lat = curCfg.lat,
+            lng = curCfg.lng,
+            radiusMeters = radiusMeters,
+            dwellMinutes = dwellMinutes,
+            weekOffDay = weekOffDay
+        )
     }
 
     fun getDutyLocationSetEpoch(): Long = prefs.getLong("duty_set_epoch", 0L)

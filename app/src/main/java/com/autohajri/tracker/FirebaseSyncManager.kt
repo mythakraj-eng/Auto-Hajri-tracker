@@ -116,6 +116,8 @@ class FirebaseSyncManager private constructor(context: Context) {
                 fastExecutor.execute {
                     val changed = pullAndApplyMasterRemoteReferenceAndRules()
                     if (changed) {
+                        runCatching { pushProfileSummaryNow() }
+                        runCatching { AutoHajriForegroundService.syncLiveNotification(appContext) }
                         mainHandler.post { notifyAllInterfacesChanged() }
                     }
                 }
@@ -143,6 +145,48 @@ class FirebaseSyncManager private constructor(context: Context) {
     }
 
     fun isConfigured(): Boolean = true
+
+    fun resolveActiveDutyDateStr(): String {
+        return ShiftPolicy.resolve(Calendar.getInstance()).second
+    }
+
+    fun onLocalDutyConfigUpdated(
+        lat: Double,
+        lng: Double,
+        radiusMeters: Float,
+        dwellMinutes: Int,
+        weekOffDay: Int
+    ) {
+        val myId = deviceId()
+        cachedWorkersMap[myId]?.let { cur ->
+            cachedWorkersMap[myId] = cur.copy(
+                lastLat = if (lat != 0.0) lat else cur.lastLat,
+                lastLng = if (lng != 0.0) lng else cur.lastLng,
+                dutyLat = if (lat != 0.0) lat else cur.dutyLat,
+                dutyLng = if (lng != 0.0) lng else cur.dutyLng,
+                dutyRadiusMeters = radiusMeters,
+                dwellMinutes = dwellMinutes,
+                weekOffDay = weekOffDay
+            )
+        }
+        if (BuildConfig.IS_MASTER_APP && lat != 0.0 && lng != 0.0) {
+            val activeComp = getActiveCompanyProfile()
+            saveOrUpdateCompanyInRegistry(
+                companyName = activeComp.companyName,
+                branchUnit = activeComp.branchUnit,
+                lat = lat,
+                lng = lng,
+                radiusMeters = radiusMeters,
+                dwellMinutes = dwellMinutes,
+                weekOffDay = weekOffDay,
+                setAsActiveFilter = false
+            )
+        } else {
+            notifyAllInterfacesChanged()
+        }
+        syncAllLocalRecords()
+    }
+
 
     fun registerUiSyncListener(listener: () -> Unit) {
         uiListeners.add(listener)
@@ -1085,7 +1129,8 @@ class FirebaseSyncManager private constructor(context: Context) {
         val shiftChangeDays = monthMap.values.count { it.status == "SHIFT_CHANGE" }
         val absentDays = monthMap.values.count { it.status == "ABSENT" }
 
-        val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        val calTodayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        val activeDutyStr = resolveActiveDutyDateStr()
         val nowTimeStr = SimpleDateFormat("hh:mm a", Locale.US).format(Date())
 
         val dutyPrefs = appContext.getSharedPreferences("auto_hajri_pro_prefs", Context.MODE_PRIVATE)
@@ -1282,14 +1327,14 @@ class FirebaseSyncManager private constructor(context: Context) {
                 }
 
                 // Auto-Heal 2: Worker outside company (>260m, insideZone=false) still showing uncommitted WORKING (⏳) on today's date
-                if (d == todayStr && isFarOutside && rStatus == "WORKING") {
+                if ((d == activeDutyStr || d == calTodayStr) && isFarOutside && rStatus == "WORKING") {
                     if (performAutoHealWrites) {
                         httpRequest("DELETE", "$RTDB_BASE_URL/workers/$wKey/records/$d.json", null)
                         val fixedProf = JSONObject().apply { put("todayStatus", "WAITING") }
                         httpRequest("PATCH", "$RTDB_BASE_URL/workers/$wKey/profile.json", fixedProf.toString())
                     }
                     continue
-                } else if (d == todayStr && isFarOutside && rStatus == "WORKING_DOUBLE") {
+                } else if ((d == activeDutyStr || d == calTodayStr) && isFarOutside && rStatus == "WORKING_DOUBLE") {
                     rStatus = "PRESENT"
                     rNightMarked = false
                     rNightTime = ""
@@ -1312,7 +1357,7 @@ class FirebaseSyncManager private constructor(context: Context) {
                 )
             }
 
-            val todayRecFromMap = recMap[todayStr]
+            val todayRecFromMap = recMap[activeDutyStr] ?: recMap[calTodayStr]
             val rawTodayStatus = todayRecFromMap?.status ?: p.optString("todayStatus", "WAITING")
             val status = when {
                 rawTodayStatus == "DOUBLE" && wSteps == 0 && wAiMode.contains("ROOM/REST CLUSTER", ignoreCase = true) -> "PRESENT"
@@ -1445,8 +1490,9 @@ class FirebaseSyncManager private constructor(context: Context) {
         cur: FirebaseWorkerNode,
         newMap: Map<String, HajriRecord>
     ): FirebaseWorkerNode {
-        val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-        val latestRec = newMap[todayStr] ?: newMap.entries.maxByOrNull { it.key }?.value
+        val calTodayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        val activeDutyStr = resolveActiveDutyDateStr()
+        val latestRec = newMap[activeDutyStr] ?: newMap[calTodayStr] ?: newMap.entries.maxByOrNull { it.key }?.value
         val newTodayStatus = latestRec?.status ?: "WAITING"
         val newBadge = statusToBadge(newTodayStatus, cur.isResident)
         return cur.copy(

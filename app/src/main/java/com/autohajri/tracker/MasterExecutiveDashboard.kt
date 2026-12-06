@@ -121,9 +121,7 @@ class MasterExecutiveDashboard(
         workersList = if (instantList.isNotEmpty()) instantList else listOf(buildSelfFallbackWorkerNode())
         selectedWorker = workersList.firstOrNull()
 
-        FirebaseSyncManager.get(activity).registerUiSyncListener {
-            syncInMemoryWorkersAndRender()
-        }
+        // Reactive sync is driven cleanly via MainActivity.uiSyncCallback -> syncInMemoryWorkersAndRender()
 
         renderCurrentTab()
         refreshFirebaseData()
@@ -639,7 +637,22 @@ class MasterExecutiveDashboard(
         host.addView(body)
     }
 
+    private fun projectAllWorkers(list: List<FirebaseWorkerNode>): List<WorkerRadarProjection> {
+        if (list.isEmpty()) return emptyList()
+        val topo = SpatialReinforcementEngine.getTopologySummary(activity, store)
+        val (cLat, cLng) = computeReferenceCenterLatLng(list, topo)
+        return list.mapIndexed { idx, wk -> computeWorkerRadarProjection(wk, idx, cLat, cLng) }
+    }
+
     private fun buildWorkerRowView(w: FirebaseWorkerNode): View {
+        val topo = SpatialReinforcementEngine.getTopologySummary(activity, store)
+        val (cLat, cLng) = computeReferenceCenterLatLng(workersList.ifEmpty { listOf(w) }, topo)
+        val p = computeWorkerRadarProjection(w, 0, cLat, cLng)
+        return buildProjectedWorkerRowView(p)
+    }
+
+    private fun buildProjectedWorkerRowView(p: WorkerRadarProjection): View {
+        val w = p.worker
         val row = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -664,7 +677,7 @@ class MasterExecutiveDashboard(
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
             setTypeface(null, Typeface.BOLD)
-            background = roundedRect("#4F46E5", dp(20))
+            background = roundedRect(p.zoneColorHex, dp(20))
             layoutParams = LinearLayout.LayoutParams(dp(38), dp(38)).apply {
                 setMargins(0, 0, dp(10), 0)
             }
@@ -674,29 +687,29 @@ class MasterExecutiveDashboard(
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val roomTag = if (w.isResident) " • 🏠 Room" else ""
         col.addView(TextView(activity).apply {
-            text = "${w.name} (${w.deviceModel})$roomTag"
+            text = "${w.name} • ${p.zoneShortTag}"
             setTextColor(Color.parseColor("#0F172A"))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
             setTypeface(null, Typeface.BOLD)
         })
         col.addView(TextView(activity).apply {
-            val distStr = formatDistanceReadable(w.distanceMeters)
-            text = "🏭 ${w.companyName} • Dist: $distStr • Month: ${w.totalUnits}P (${w.doubleCount}PP)"
+            val distStr = formatDistanceReadable(p.effectiveDistM)
+            text = "🏭 ${w.companyName} • Dist: $distStr (${p.compassDir}) • Steps: ${w.shiftSteps} • AI: ${w.aiScore}% • ${w.totalUnits}P"
             setTextColor(Color.parseColor("#64748B"))
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10f)
         })
 
-        val (bBg, bFg) = when (w.todayBadge) {
+        val (bBg, bFg) = when (p.cleanBadge) {
             "PP" -> "#EEF2FF" to "#3730A3"
             "P" -> "#ECFDF5" to "#047857"
+            "⏳", "P⏳" -> "#E0F2FE" to "#0369A1"
             "⇄" -> "#FEF3C7" to "#92400E"
             "A" -> "#FFE4E6" to "#9F1239"
-            else -> "#E0F2FE" to "#0369A1"
+            else -> "#F1F5F9" to "#475569"
         }
         val badgeView = TextView(activity).apply {
-            text = w.todayBadge
+            text = p.cleanBadge
             setTextColor(Color.parseColor(bFg))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
             setTypeface(null, Typeface.BOLD)
@@ -712,7 +725,8 @@ class MasterExecutiveDashboard(
 
     private fun buildWorkersTab(host: LinearLayout) {
         val list = workersList
-        host.addView(buildTopHeader("👥 Firebase Worker Directory (${list.size})", "Filter by company or status • Tap any worker to inspect & manage"))
+        val projections = projectAllWorkers(list)
+        host.addView(buildTopHeader("👥 Firebase Worker Directory (${projections.size})", "Unified Spatio-Temporal AI Status across all interfaces"))
 
         val body = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -721,6 +735,12 @@ class MasterExecutiveDashboard(
 
         body.addView(buildMultiCompanySelectorBar())
 
+        val floorCnt = projections.count { it.zoneCategory == "FLOOR" || it.zoneCategory == "WORKING" }
+        val workingCnt = projections.count { it.zoneCategory == "WORKING" }
+        val roomCnt = projections.count { it.zoneCategory == "ROOM" }
+        val outsideCnt = projections.count { it.zoneCategory == "OUTSIDE" }
+        val doubleCnt = projections.count { it.worker.todayStatus == "DOUBLE" }
+
         val filterScroll = HorizontalScrollView(activity).apply {
             isHorizontalScrollBarEnabled = false
         }
@@ -728,11 +748,12 @@ class MasterExecutiveDashboard(
             orientation = LinearLayout.HORIZONTAL
         }
         val filters = listOf(
-            "ALL" to "All (${list.size})",
-            "PRESENT" to "Present",
-            "DOUBLE" to "Double PP",
-            "ROOM" to "🏠 Room Resident",
-            "ABSENT" to "Absent"
+            "ALL" to "All (${projections.size})",
+            "FLOOR" to "🟢 On Floor ($floorCnt)",
+            "WORKING" to "⏳ Working Now ($workingCnt)",
+            "ROOM" to "🟠 In Room ($roomCnt)",
+            "OUTSIDE" to "🔴 Outside ($outsideCnt)",
+            "DOUBLE" to "⚡ Double PP ($doubleCnt)"
         )
         for ((key, lbl) in filters) {
             val active = workerFilter == key
@@ -757,26 +778,27 @@ class MasterExecutiveDashboard(
         filterScroll.addView(filterRow)
         body.addView(filterScroll)
 
-        val filtered = list.filter { w ->
+        val filtered = projections.filter { p ->
             when (workerFilter) {
-                "PRESENT" -> w.todayStatus == "PRESENT" || w.todayStatus == "DOUBLE" || w.todayStatus == "SHIFT_CHANGE" || w.todayStatus == "WORKING" || w.todayStatus == "WORKING_DOUBLE"
-                "DOUBLE" -> w.todayStatus == "DOUBLE"
-                "ROOM" -> w.isResident
-                "ABSENT" -> w.todayStatus == "ABSENT"
+                "FLOOR", "PRESENT" -> p.zoneCategory == "FLOOR" || p.zoneCategory == "WORKING"
+                "WORKING" -> p.zoneCategory == "WORKING"
+                "ROOM" -> p.zoneCategory == "ROOM"
+                "OUTSIDE" -> p.zoneCategory == "OUTSIDE"
+                "DOUBLE" -> p.worker.todayStatus == "DOUBLE"
                 else -> true
             }
         }
 
         if (filtered.isEmpty()) {
             body.addView(TextView(activity).apply {
-                text = "No workers match this company/status filter. Tap '🔄 Switch' above to view all companies or assign workers."
+                text = "No workers match this company/zone filter. Tap 'All' or '🔄 Switch' above."
                 setTextColor(Color.parseColor("#64748B"))
                 setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
                 setPadding(dp(8), dp(16), dp(8), dp(8))
             })
         } else {
-            for (w in filtered) {
-                body.addView(buildWorkerRowView(w))
+            for (p in filtered) {
+                body.addView(buildProjectedWorkerRowView(p))
             }
         }
         host.addView(body)

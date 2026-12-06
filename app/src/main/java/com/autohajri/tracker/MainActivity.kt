@@ -135,7 +135,7 @@ class MainActivity : AppCompatActivity() {
                 finish()
             }
         }
-        selectedDateStr = store.todayStr()
+        selectedDateStr = store.resolveShiftAndDutyDate().second
 
         // Register unique phone installation & daily active heartbeat in background
         InstallTelemetryManager.reportInstallAndDailyActiveIfNeeded(this)
@@ -1117,7 +1117,7 @@ class MainActivity : AppCompatActivity() {
             "Dwell: ${cfg.dwellMinutes}m + Active Timer · <35m Short-Visit Reversal: ON · Rollover Alarms: 08:02/20:02 · Off: ${dayNames[cfg.weekOffDay] ?: "Sunday"}"
 
         renderCalendar()
-        masterDashboard?.renderCurrentTab()
+        masterDashboard?.syncInMemoryWorkersAndRender()
         AutoHajriForegroundService.syncLiveNotification(this)
     }
 
