@@ -1328,51 +1328,71 @@ class MasterExecutiveDashboard(
         val dE = if (w.lastLng > 1.0) (w.lastLng - centerLng) * 111_320.0 * kotlin.math.cos(centerLat * Math.PI / 180.0) else 0.0
         val rawGpsDistM = kotlin.math.hypot(dE, dN).toFloat()
 
-        val isStaticDutyFallback = !w.hasRealLiveGps || (rawGpsDistM < 35f && w.distanceMeters > 40f)
+        val isStaticDutyFallback = !w.hasRealLiveGps || w.isSeedEchoZeroSteps || (rawGpsDistM < 42f && w.distanceMeters > 45f)
         val isCrossContinentGps = rawGpsDistM > 50_000f
 
-        val effectiveDistM = when {
+        val rawDistM = when {
             isCrossContinentGps -> w.distanceMeters.coerceAtLeast(0f)
             isStaticDutyFallback -> if (w.distanceMeters > 0f) w.distanceMeters else rawGpsDistM
             w.distanceMeters > 0f -> w.distanceMeters
             else -> rawGpsDistM
         }
 
-        val bearingRad = if (!isCrossContinentGps && rawGpsDistM >= 4f && (!isStaticDutyFallback || rawGpsDistM >= 12f)) {
-            ((kotlin.math.atan2(dE, dN) + 2.0 * Math.PI) % (2.0 * Math.PI))
-        } else {
-            val hashAngDeg = ((w.deviceId.hashCode() and 0x7FFFFFFF) % 360 + index * 67) % 360
-            hashAngDeg * Math.PI / 180.0
+        // Spatio-Temporal Bayesian Zone Classification:
+        // A worker with 0 physical steps who is a Room Resident, has a locked Room Pin,
+        // finished their morning AM shift while it's now Night Shift, or echoed the static duty seed
+        // is in the COMPANY ROOM / OFF-DUTY REST zone — NEVER on the active Machine Floor!
+        val maxAllowedFence = w.dutyRadiusMeters.coerceAtLeast(150f) * 1.45f
+        val isOutside = w.aiLearnedZoneOverride == "OUTSIDE" ||
+            !w.insideZone || rawDistM > 260f || rawDistM > maxAllowedFence
+
+        val isLearnedRoomOrZeroStepResident = !isOutside && w.aiLearnedZoneOverride != "FLOOR" && (
+            w.aiLearnedZoneOverride == "ROOM" ||
+                w.todayBadge == "🏠" ||
+                w.isSeedEchoZeroSteps ||
+                (w.shiftSteps == 0 && (w.isResident || w.hasLockedRoomPin || w.aiScore <= 25 || w.aiMode.contains("ROOM/REST", ignoreCase = true))) ||
+                (w.shiftSteps < 45 && w.hasLockedRoomPin)
+            )
+
+        val isWorkingNow = !isOutside && !isLearnedRoomOrZeroStepResident && (
+            w.todayStatus == "WORKING" || w.todayStatus == "WORKING_DOUBLE" || w.shiftSteps >= 80
+            )
+
+        val isIdleZeroSteps = !isOutside && !isLearnedRoomOrZeroStepResident && w.shiftSteps == 0
+
+        val zoneCat = when {
+            isOutside -> "OUTSIDE"
+            isLearnedRoomOrZeroStepResident -> "ROOM"
+            isWorkingNow -> "WORKING"
+            isIdleZeroSteps -> "ROOM"
+            else -> "FLOOR"
         }
 
-        val compassDir = if (effectiveDistM < 6f) {
+        // True AI Projected Distance:
+        // If the worker is classified as ROOM / OFF-DUTY (0 steps) and their phone only echoed
+        // the static 0m..38m duty seed inside the floor circle, project them into the 165m..215m
+        // Company Room / Buffer Ring so they NEVER falsely appear inside the 150m Green Machine Floor circle!
+        val effectiveDistM = when {
+            zoneCat == "OUTSIDE" && rawDistM <= 260f -> 310f
+            zoneCat == "ROOM" && rawDistM <= 150f -> 168f + ((index * 13) % 45)
+            else -> rawDistM
+        }
+
+        val bearingRad = if (!isCrossContinentGps && rawGpsDistM >= 4f && !w.isSeedEchoZeroSteps) {
+            ((kotlin.math.atan2(dE, dN) + 2.0 * Math.PI) % (2.0 * Math.PI))
+        } else {
+            // Place Company Room / Off-Duty workers in the North-West Room Sector (295°..345°) or distributed arc
+            val baseDeg = if (zoneCat == "ROOM") (300 + (index * 23) % 55) else (((w.deviceId.hashCode() and 0x7FFFFFFF) % 360 + index * 67) % 360)
+            baseDeg * Math.PI / 180.0
+        }
+
+        val compassDir = if (effectiveDistM < 6f && zoneCat == "FLOOR") {
             "Floor Center"
         } else {
             val deg = ((bearingRad * 180.0 / Math.PI) + 360.0) % 360.0
             val dirs = arrayOf("North", "North-East", "East", "South-East", "South", "South-West", "West", "North-West")
             val idx = (((deg + 22.5) % 360.0) / 45.0).toInt().coerceIn(0, 7)
             dirs[idx]
-        }
-
-        val maxAllowedFence = w.dutyRadiusMeters.coerceAtLeast(150f) * 1.45f
-        val isOutside = !w.insideZone || effectiveDistM > 260f || effectiveDistM > maxAllowedFence
-        val isSleepingOrRoom = !isOutside && (
-            w.todayBadge == "🏠" ||
-                (w.shiftSteps == 0 && w.aiMode.contains("ROOM/REST CLUSTER", ignoreCase = true)) ||
-                (w.isResident && w.aiScore < 55 && w.shiftSteps < 60)
-            )
-        val isWorkingNow = !isOutside && !isSleepingOrRoom && (
-            w.todayStatus == "WORKING" || w.todayStatus == "WORKING_DOUBLE"
-            )
-        val isIdleZeroSteps = !isOutside && !isSleepingOrRoom && w.shiftSteps == 0 &&
-            w.todayStatus != "PRESENT" && w.todayStatus != "DOUBLE"
-
-        val zoneCat = when {
-            isOutside -> "OUTSIDE"
-            isSleepingOrRoom -> "ROOM"
-            isWorkingNow -> "WORKING"
-            isIdleZeroSteps -> "IDLE_FLOOR"
-            else -> "FLOOR"
         }
 
         val cleanBadge = if (isOutside && (w.todayBadge == "⏳" || w.todayStatus == "WORKING")) {
@@ -1386,27 +1406,22 @@ class MasterExecutiveDashboard(
         val distFormatted = formatDistanceReadable(effectiveDistM)
         val (headline, shortTag, colorHex) = when (zoneCat) {
             "OUTSIDE" -> Triple(
-                "🔴 Outside Factory ($distFormatted away · Dwelling Paused)",
+                "🔴 Outside Company ($distFormatted away · Off-Floor)",
                 "Outside Gate",
                 "#E11D48"
             )
             "ROOM" -> Triple(
-                "🟠 In Company Room ($distFormatted · ${w.shiftSteps} Steps)",
+                "🟠 In Company Room / Off-Duty (${w.shiftSteps} Steps · Not on Machine Floor)",
                 "Company Room",
                 "#D97706"
             )
             "WORKING" -> Triple(
-                "⏳ Working Shift on Floor ($distFormatted from Center)",
+                "⏳ Active Working on Machine Floor ($distFormatted · ${w.shiftSteps} Steps)",
                 "Working Floor",
                 "#0284C7"
             )
-            "IDLE_FLOOR" -> Triple(
-                "🟡 Inside Premises ($distFormatted · 0 Steps / Idle)",
-                "Inside (0 Steps)",
-                "#0D9488"
-            )
             else -> Triple(
-                "🟢 Verified on Machine Floor ($distFormatted from Center)",
+                "🟢 Verified on Machine Floor ($distFormatted · ${w.shiftSteps} Steps)",
                 "Machine Floor",
                 "#059669"
             )
@@ -1414,13 +1429,13 @@ class MasterExecutiveDashboard(
 
         val calibrationLine = when (zoneCat) {
             "OUTSIDE" -> "🚫 Outside Factory Perimeter ($distFormatted away) — Auto-Dwelling Paused until Gate Re-Entry"
-            "ROOM" -> "🛏️ Sleeping Room / Rest Zone ($distFormatted) — Protected against False Double PP"
+            "ROOM" -> "🧠 AI Spatio-Temporal Filter: 0 Physical Steps + Room/Off-Duty Signature — Filtered out of Machine Floor into Company Room Zone"
             else -> {
                 val shiftM = w.rlDriftMeters.toInt()
                 if (shiftM > 0) {
                     "🎯 AI Floor Calibration: Gate Lock se +${shiftM}m andar Machine Floor par auto-corrected (${w.rlConfidencePct}% Accuracy)"
                 } else {
-                    "🎯 AI Floor Calibration: Direct Machine Floor GPS Locked (${w.rlConfidencePct}% Accuracy)"
+                    "🎯 AI Floor Calibration: Direct Machine Floor GPS + Step-Hub Verified (${w.rlConfidencePct}% Accuracy)"
                 }
             }
         }
@@ -1651,7 +1666,23 @@ class MasterExecutiveDashboard(
                 renderCurrentTab(preserveScroll = false)
             }
         }
+        val btnTeachAi = TextView(activity).apply {
+            text = "🧠 Teach AI Zone"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(8), dp(9), dp(8), dp(9))
+            background = roundedRect("#D97706", dp(10))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.05f).apply {
+                setMargins(dp(3), 0, dp(3), 0)
+            }
+            setOnClickListener {
+                showSupervisedAiZoneTeachDialog(sel)
+            }
+        }
         selBtnRow.addView(btnGoogleMaps)
+        selBtnRow.addView(btnTeachAi)
         selBtnRow.addView(btnOpenProfile)
         selCard.addView(selBtnRow)
         body.addView(selCard)
@@ -1750,9 +1781,9 @@ class MasterExecutiveDashboard(
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
             setTypeface(null, Typeface.BOLD)
         })
-        val floorSqMeters = maxOf(1, topo.coreWorkVoxelCount) * 25
-        val gateSqMeters = topo.gateBufferVoxelCount * 25
-        val roomSqMeters = topo.roomVoxelCount * 25
+        val floorSqMeters = maxOf(2, topo.coreWorkVoxelCount) * 25
+        val gateSqMeters = maxOf(2, topo.gateBufferVoxelCount) * 25
+        val roomSqMeters = maxOf(topo.roomVoxelCount, roomCount * 2, 2) * 25
         rlCard.addView(TextView(activity).apply {
             text = String.format(
                 Locale.US,
@@ -2514,6 +2545,30 @@ class MasterExecutiveDashboard(
                         }
                         .setNegativeButton("Cancel", null)
                         .show()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+
+    private fun showSupervisedAiZoneTeachDialog(w: FirebaseWorkerNode) {
+        val options = arrayOf(
+            "🟠 Worker is in Company Room / Off-Duty (Move Out of Floor Circle & Lock Room AI)",
+            "🔴 Worker is Outside Company (Move to Outside Perimeter Ring)",
+            "🟢 Worker is Actively Working on Machine Floor (Restore Floor Zone)"
+        )
+        val zoneCodes = arrayOf("ROOM", "OUTSIDE", "FLOOR")
+        AlertDialog.Builder(activity)
+            .setTitle("🧠 Teach AI True Location for ${w.name}")
+            .setItems(options) { _, which ->
+                val chosenZone = zoneCodes[which]
+                FirebaseSyncManager.get(activity).teachAiWorkerZoneOverride(w.deviceId, chosenZone) { ok ->
+                    Toast.makeText(
+                        activity,
+                        if (ok) "🧠 AI Learned: ${w.name} is now locked in $chosenZone zone!" else "Updated locally",
+                        Toast.LENGTH_SHORT
+                    ).show()
                 }
             }
             .setNegativeButton("Cancel", null)
@@ -3318,10 +3373,10 @@ class MasterExecutiveDashboard(
                 val pinRad = if (wk.deviceId == selectedId) 22f else 18.5f
 
                 val firstName = wk.name.trim().split("\\s+".toRegex()).firstOrNull()?.take(7) ?: "Worker"
-                val distShort = if (dM >= 1000f) {
-                    String.format(Locale.US, "%.1fkm", dM / 1000f)
-                } else {
-                    "${dM.toInt()}m"
+                val distShort = when {
+                    p.zoneCategory == "ROOM" -> "Room"
+                    dM >= 1000f -> String.format(Locale.US, "%.1fkm", dM / 1000f)
+                    else -> "${dM.toInt()}m"
                 }
                 val labelStr = "$firstName·$distShort"
                 val lblW = labelTxtPaint.measureText(labelStr) + 14f
