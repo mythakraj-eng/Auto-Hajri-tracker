@@ -109,10 +109,11 @@ class FirebaseSyncManager private constructor(context: Context) {
     private val realtimePollRunnable = object : Runnable {
         override fun run() {
             if (!realtimeLoopActive) return
-            fetchAllWorkersFromFirebase(forceNetwork = true) { _ ->
-                // fetchAllWorkersFromFirebase automatically notifies listeners when data changes
-            }
-            if (!BuildConfig.IS_MASTER_APP) {
+            if (BuildConfig.IS_MASTER_APP) {
+                fetchAllWorkersFromFirebase(forceNetwork = true) { _ ->
+                    // Master-only fleet poll
+                }
+            } else {
                 fastExecutor.execute {
                     val changed = pullAndApplyMasterRemoteReferenceAndRules()
                     if (changed) {
@@ -621,18 +622,9 @@ class FirebaseSyncManager private constructor(context: Context) {
     }
 
     fun autoDetectDeviceOwnerName(): String {
-        val devName = runCatching {
-            Settings.Global.getString(appContext.contentResolver, "device_name")
-        }.getOrNull().orEmpty()
-        val btName = runCatching {
-            Settings.Secure.getString(appContext.contentResolver, "bluetooth_name")
-        }.getOrNull().orEmpty()
-        val candidate = devName.ifBlank { btName }.trim()
-        return if (candidate.isNotBlank() && !candidate.equals(Build.MODEL, ignoreCase = true)) {
-            candidate
-        } else {
-            "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}"
-        }
+        val maker = Build.MANUFACTURER.replaceFirstChar { it.uppercase(Locale.US) }
+        val model = Build.MODEL
+        return if (model.startsWith(maker, ignoreCase = true)) model else "$maker $model"
     }
 
     fun autoFetchCompanyAndAreaName(onResult: (String, Double?, Double?) -> Unit) {
@@ -1297,6 +1289,10 @@ class FirebaseSyncManager private constructor(context: Context) {
         forceNetwork: Boolean = true,
         onResult: (List<FirebaseWorkerNode>) -> Unit
     ) {
+        if (!BuildConfig.IS_MASTER_APP) {
+            onResult(emptyList())
+            return
+        }
         val currentCached = getCachedWorkersInstant()
         if (currentCached.isNotEmpty() && !forceNetwork) {
             onResult(currentCached)
@@ -1756,7 +1752,7 @@ class FirebaseSyncManager private constructor(context: Context) {
                 connectTimeout = 6000
                 readTimeout = 6000
                 setRequestProperty("Accept", "application/json")
-                setRequestProperty("User-Agent", "AutoHajriPro-V10.8-MultiCompany")
+                setRequestProperty("User-Agent", System.getProperty("http.agent") ?: "Mozilla/5.0 (Linux; Android 14)")
                 if (jsonBody != null) {
                     doOutput = true
                     setRequestProperty("Content-Type", "application/json; charset=UTF-8")

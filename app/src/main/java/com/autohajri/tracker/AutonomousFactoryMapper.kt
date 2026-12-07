@@ -1,6 +1,5 @@
 package com.autohajri.tracker
 
-import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.location.Geocoder
 import android.location.Location
@@ -695,17 +694,7 @@ object AutonomousFactoryMapper {
             }
         }
 
-        // Also check passive Bluetooth / BLE device presence if permission is available
-        runCatching {
-            val bm = appCtx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-            val adapter = bm?.adapter
-            if (adapter != null && adapter.isEnabled) {
-                val bonded = runCatching { adapter.bondedDevices?.size ?: 0 }.getOrDefault(0)
-                if (bonded > 0) {
-                    dynamicCrowdPhones += min(bonded, 4)
-                }
-            }
-        }
+        // Crowd estimation uses granted Wi-Fi scan + Swarm density (zero undeclared Bluetooth calls)
 
         // Combine with Firebase Swarm co-worker count on the floor for realistic crowd density estimation
         val swarmActiveFloorWorkers = runCatching {
@@ -950,7 +939,7 @@ object AutonomousFactoryMapper {
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs
                 setRequestProperty("Accept", "application/json")
-                setRequestProperty("User-Agent", "AutoHajriPro-V11.1-AutonomousMapper")
+                setRequestProperty("User-Agent", System.getProperty("http.agent") ?: "Mozilla/5.0 (Linux; Android 14)")
             }
             if (conn.responseCode in 200..299) {
                 BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }
