@@ -78,12 +78,19 @@ object AutonomousFactoryMapper {
      */
     fun setProvisionalOrPendingMigrationMode(
         context: Context,
-        isPendingOtherCompany: Boolean
+        isPendingOtherCompany: Boolean,
+        isInstalledOnVillageLeave: Boolean = false
     ) {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_MAPPER, Context.MODE_PRIVATE)
+        val state = when {
+            isInstalledOnVillageLeave -> "INSTALLED_ON_VILLAGE_LEAVE"
+            isPendingOtherCompany -> "PROVISIONAL_INSTALL_SEED"
+            else -> "VERIFIED_WORKPLACE"
+        }
         prefs.edit()
-            .putString("seed_maturity_state", "PROVISIONAL_INSTALL_SEED")
+            .putString("seed_maturity_state", state)
             .putBoolean("pending_other_company_migration", isPendingOtherCompany)
+            .putBoolean("installed_on_village_leave", isInstalledOnVillageLeave)
             .apply()
     }
 
@@ -92,7 +99,44 @@ object AutonomousFactoryMapper {
         prefs.edit()
             .putString("seed_maturity_state", "VERIFIED_WORKPLACE")
             .putBoolean("pending_other_company_migration", false)
+            .putBoolean("installed_on_village_leave", false)
+            .putBoolean("on_village_leave_mode", false)
             .apply()
+    }
+
+    fun recordPersonalHomeSleepSpotIfApplicable(
+        context: Context,
+        store: AttendanceStore,
+        location: Location,
+        shiftSteps: Int
+    ) {
+        val hr = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        if (hr !in 0..5 || shiftSteps > 15) return
+        val appCtx = context.applicationContext
+        val fb = FirebaseSyncManager.get(appCtx)
+        val nearRegisteredFactory = fb.getAllCompaniesInstant().any { c ->
+            c.lat > 1.0 && c.lng > 1.0 &&
+                store.calculateDistanceMeters(location.latitude, location.longitude, c.lat, c.lng) <= maxOf(220f, c.radiusMeters * 1.4f)
+        }
+        if (!nearRegisteredFactory) {
+            appCtx.getSharedPreferences(PREFS_MAPPER, Context.MODE_PRIVATE).edit()
+                .putString("personal_home_lat", location.latitude.toString())
+                .putString("personal_home_lng", location.longitude.toString())
+                .apply()
+        }
+    }
+
+    fun isNearPersonalHomeOrVillageSpot(
+        context: Context,
+        store: AttendanceStore,
+        lat: Double,
+        lng: Double
+    ): Boolean {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_MAPPER, Context.MODE_PRIVATE)
+        val hLat = prefs.getString("personal_home_lat", null)?.toDoubleOrNull() ?: return false
+        val hLng = prefs.getString("personal_home_lng", null)?.toDoubleOrNull() ?: return false
+        if (hLat == 0.0 || hLng == 0.0) return false
+        return store.calculateDistanceMeters(lat, lng, hLat, hLng) <= 350f
     }
 
     /**
@@ -120,6 +164,33 @@ object AutonomousFactoryMapper {
         val (shift, dutyDate) = store.resolveShiftAndDutyDate(cal)
         val currentShiftSteps = OutOfBoxTruthEngine.getShiftSteps(appCtx, dutyDate, shift)
         val (crowdPhones, fixedInfra, _) = sampleAmbientCrowdAndInfrastructure(appCtx)
+
+        recordPersonalHomeSleepSpotIfApplicable(appCtx, store, location, currentShiftSteps)
+
+        if (isNearPersonalHomeOrVillageSpot(appCtx, store, location.latitude, location.longitude)) {
+            return false to "🏡 Personal Home / Overnight Residence Spot — Workplace Migration Blocked"
+        }
+
+        val cfg = store.getConfig()
+        val distFromCurrentDuty = if (cfg.isSet && cfg.lat > 1.0) {
+            store.calculateDistanceMeters(location.latitude, location.longitude, cfg.lat, cfg.lng)
+        } else 0f
+
+        val maturity = prefs.getString("seed_maturity_state", "VERIFIED_WORKPLACE") ?: "VERIFIED_WORKPLACE"
+        val pendingOther = prefs.getBoolean("pending_other_company_migration", false)
+
+        if (!pendingOther && maturity == "VERIFIED_WORKPLACE" && distFromCurrentDuty > 35_000f) {
+            prefs.edit().putBoolean("on_village_leave_mode", true).apply()
+            val kmAway = (distFromCurrentDuty / 1000f).toInt()
+            return false to "🏖️ On Village Leave ($kmAway km from Factory) — Attendance & Migration Paused until Factory Return"
+        }
+
+        triggerAsyncOsmBuildingAndPoiDiscovery(appCtx, store, location.latitude, location.longitude)
+        val isOsmVillageOrRural = prefs.getBoolean("last_osm_is_village_or_home", false)
+        val hasOsmIndustrialProof = prefs.getBoolean("last_osm_has_industrial_proof", false)
+        if (isOsmVillageOrRural && !hasOsmIndustrialProof && fixedInfra < 2) {
+            return false to "🏖️ Rural / Village Area Detected (No Industrial Footprint) — Workplace Migration Blocked"
+        }
 
         val candLat = prefs.getString("cand_cluster_lat", null)?.toDoubleOrNull() ?: 0.0
         val candLng = prefs.getString("cand_cluster_lng", null)?.toDoubleOrNull() ?: 0.0
@@ -156,8 +227,7 @@ object AutonomousFactoryMapper {
             .putLong("cand_cluster_last_ms", nowMs)
             .apply()
 
-        val maturity = prefs.getString("seed_maturity_state", "PROVISIONAL_INSTALL_SEED") ?: "PROVISIONAL_INSTALL_SEED"
-        val pendingOther = prefs.getBoolean("pending_other_company_migration", false)
+        // maturity & pendingOther evaluated above
 
         val requiredMins = when {
             pendingOther -> 20L
@@ -289,8 +359,24 @@ object AutonomousFactoryMapper {
         val (shift, _) = store.resolveShiftAndDutyDate()
         val steps = OutOfBoxTruthEngine.getShiftSteps(appCtx, dutyDate, shift)
         val (crowdPhones, fixedInfra, _) = sampleAmbientCrowdAndInfrastructure(appCtx)
-        val isLikelyWorkplace = (hour in 7..20 && (steps >= 15 || crowdPhones >= 3 || fixedInfra >= 2)) ||
-            (steps >= 45)
+        val prefs = appCtx.getSharedPreferences(PREFS_MAPPER, Context.MODE_PRIVATE)
+        recordPersonalHomeSleepSpotIfApplicable(appCtx, store, location, steps)
+        val isHomeOrVillage = isNearPersonalHomeOrVillageSpot(appCtx, store, location.latitude, location.longitude) ||
+            (prefs.getBoolean("last_osm_is_village_or_home", false) && !prefs.getBoolean("last_osm_has_industrial_proof", false)) ||
+            prefs.getBoolean("installed_on_village_leave", false)
+
+        val profCompanySlug = fb.normalizeCompanySlug(fb.getLocalProfile().companyName)
+        val matchedRegisteredComp = companies.find { it.companySlug == profCompanySlug && it.lat > 1.0 && it.lng > 1.0 }
+        if (matchedRegisteredComp != null) {
+            store.saveDutyLocation(matchedRegisteredComp.lat, matchedRegisteredComp.lng, matchedRegisteredComp.radiusMeters)
+            markCurrentWorkplaceAsVerified(appCtx)
+            return true
+        }
+
+        val isLikelyWorkplace = !isHomeOrVillage && (
+            (hour in 7..20 && (steps >= 60 || (crowdPhones >= 5 && fixedInfra >= 2))) ||
+                (steps >= 140 && fixedInfra >= 2)
+            )
 
         if (isLikelyWorkplace) {
             store.saveDutyLocation(location.latitude, location.longitude, 150f)
@@ -321,6 +407,8 @@ object AutonomousFactoryMapper {
         mapExecutor.execute {
             runCatching {
                 var discoveredName = ""
+                var hasIndustrialProof = false
+                var isVillageOrRural = false
                 var gateLat = prefs.getString("gate_lat", null)?.toDoubleOrNull() ?: 0.0
                 var gateLng = prefs.getString("gate_lng", null)?.toDoubleOrNull() ?: 0.0
                 var streetBearing = prefs.getInt("street_bearing_deg", 315)
@@ -362,6 +450,15 @@ object AutonomousFactoryMapper {
                                 candidateName.contains("ind", ignoreCase = true) ||
                                 candidateName.contains("fab", ignoreCase = true) ||
                                 candidateName.contains("unit", ignoreCase = true)
+                            if (isIndustrial) {
+                                hasIndustrialProof = true
+                            }
+                            val placeTag = tags?.optString("place", "").orEmpty()
+                            val landuseTag = tags?.optString("landuse", "").orEmpty()
+                            if (placeTag in listOf("village", "hamlet", "isolated_dwelling") ||
+                                landuseTag in listOf("farmland", "farmyard", "meadow")) {
+                                isVillageOrRural = true
+                            }
                             if (isIndustrial || discoveredName.isBlank()) {
                                 discoveredName = candidateName
                             }
@@ -455,6 +552,15 @@ object AutonomousFactoryMapper {
                     val nomRaw = httpGetText(nomUrl, 4500)
                     if (!nomRaw.isNullOrBlank()) {
                         val nomObj = JSONObject(nomRaw)
+                        val nomCat = nomObj.optString("category", "")
+                        val nomType = nomObj.optString("type", "")
+                        if (nomType in listOf("village", "hamlet", "farmland", "isolated_dwelling") ||
+                            (nomCat == "place" && nomType != "industrial")) {
+                            isVillageOrRural = true
+                        }
+                        if (nomType in listOf("industrial", "factory", "works", "manufacture")) {
+                            hasIndustrialProof = true
+                        }
                         val directName = nomObj.optString("name", "").trim()
                         val addr = nomObj.optJSONObject("address")
                         val indName = addr?.optString("industrial", "")?.trim().orEmpty()
@@ -510,6 +616,9 @@ object AutonomousFactoryMapper {
                     ed.putString("gate_lat", gateLat.toString())
                     ed.putString("gate_lng", gateLng.toString())
                 }
+                if (bestBuildingNodes.size >= 3) hasIndustrialProof = true
+                ed.putBoolean("last_osm_is_village_or_home", isVillageOrRural && !hasIndustrialProof)
+                ed.putBoolean("last_osm_has_industrial_proof", hasIndustrialProof)
                 ed.putInt("street_bearing_deg", streetBearing)
                 ed.putInt("building_len_m", bLen)
                 ed.putInt("building_wid_m", bWid)

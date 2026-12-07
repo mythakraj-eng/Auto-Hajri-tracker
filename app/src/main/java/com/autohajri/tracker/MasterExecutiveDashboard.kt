@@ -1426,12 +1426,21 @@ class MasterExecutiveDashboard(
         }
 
         val distFormatted = formatDistanceReadable(effectiveDistM)
+        val isVillageLeaveDist = effectiveDistM >= 35_000f
         val (headline, shortTag, colorHex) = when (zoneCat) {
-            "OUTSIDE" -> Triple(
-                "🔴 Outside Company ($distFormatted away · Off-Floor)",
-                "Outside Gate",
-                "#E11D48"
-            )
+            "OUTSIDE" -> if (isVillageLeaveDist) {
+                Triple(
+                    "🏖️ On Village Leave / Out of Station ($distFormatted away · Attendance Paused)",
+                    "🏖️ Village Leave",
+                    "#E11D48"
+                )
+            } else {
+                Triple(
+                    "🔴 Outside Company ($distFormatted away · Off-Floor)",
+                    "Outside Gate",
+                    "#E11D48"
+                )
+            }
             "ROOM" -> Triple(
                 "🟠 In Company Room / Off-Duty (${w.shiftSteps} Steps · Not on Machine Floor)",
                 "Company Room",
@@ -1450,7 +1459,11 @@ class MasterExecutiveDashboard(
         }
 
         val calibrationLine = when (zoneCat) {
-            "OUTSIDE" -> "🚫 Outside Factory Perimeter ($distFormatted away) — Auto-Dwelling Paused until Gate Re-Entry"
+            "OUTSIDE" -> if (isVillageLeaveDist) {
+                "🏖️ Village / Chhutti Protection Active ($distFormatted away) — False Village Hajri Blocked; Auto-Resumes on Factory Gate Return"
+            } else {
+                "🚫 Outside Factory Perimeter ($distFormatted away) — Auto-Dwelling Paused until Gate Re-Entry"
+            }
             "ROOM" -> "🧠 AI Spatio-Temporal Filter: 0 Physical Steps + Room/Off-Duty Signature — Filtered out of Machine Floor into Company Room Zone"
             else -> {
                 val shiftM = w.rlDriftMeters.toInt()
@@ -3599,10 +3612,10 @@ class MasterExecutiveDashboard(
                     setText(refreshed.companyName.ifBlank { autoCompany })
                 }
 
-                var isVisitingFriendOtherCompany = false
+                var onboardingWorkMode = 0
+                val detectedName = refreshed.companyName.ifBlank { autoCompany.ifBlank { "Saboo Silk Mills" } }
                 val tvWorkplaceModeToggle = TextView(activity).apply {
-                    val detectedName = refreshed.companyName.ifBlank { autoCompany.ifBlank { "Saboo Silk Mills" } }
-                    text = "🏭 Main ishi company ($detectedName) mein kaam karta hoon\n(Agar dost se milne aaye hain aur dusri company mein kaam karte hain toh yahan Tap karein)"
+                    text = "🏭 Mode 1: Main ishi company ($detectedName) mein kaam karta hoon\n(Agar Gaon/Chhutti par hain ya Dusri company mein hain toh yahan Tap karein)"
                     setTextColor(Color.parseColor("#065F46"))
                     setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
                     setTypeface(null, Typeface.BOLD)
@@ -3617,26 +3630,39 @@ class MasterExecutiveDashboard(
                         LinearLayout.LayoutParams.WRAP_CONTENT
                     ).apply { setMargins(0, dp(8), 0, dp(4)) }
                     setOnClickListener {
-                        isVisitingFriendOtherCompany = !isVisitingFriendOtherCompany
-                        if (isVisitingFriendOtherCompany) {
-                            text = "🚶 Main DUSRI company mein kaam karta hoon ✓\n(Kal jab aap apni company mein shift karenge, AI apne aap aapki company aur gate map kar lega!)"
-                            setTextColor(Color.parseColor("#92400E"))
-                            background = GradientDrawable().apply {
-                                cornerRadius = dp(10).toFloat()
-                                setColor(Color.parseColor("#FEF3C7"))
-                                setStroke(dp(1), Color.parseColor("#D97706"))
+                        onboardingWorkMode = (onboardingWorkMode + 1) % 3
+                        when (onboardingWorkMode) {
+                            0 -> {
+                                text = "🏭 Mode 1: Main ishi company ($detectedName) mein kaam karta hoon\n(Agar Gaon/Chhutti par hain ya Dusri company mein hain toh yahan Tap karein)"
+                                setTextColor(Color.parseColor("#065F46"))
+                                background = GradientDrawable().apply {
+                                    cornerRadius = dp(10).toFloat()
+                                    setColor(Color.parseColor("#ECFDF5"))
+                                    setStroke(dp(1), Color.parseColor("#10B981"))
+                                }
+                                etCompany.setText(detectedName)
                             }
-                            etCompany.setText("")
-                            etCompany.hint = "Apni Company ka Naam likhein (Ya AI Auto-Detect karega)"
-                        } else {
-                            text = "🏭 Main ishi company ($detectedName) mein kaam karta hoon\n(Agar dost se milne aaye hain aur dusri company mein kaam karte hain toh yahan Tap karein)"
-                            setTextColor(Color.parseColor("#065F46"))
-                            background = GradientDrawable().apply {
-                                cornerRadius = dp(10).toFloat()
-                                setColor(Color.parseColor("#ECFDF5"))
-                                setStroke(dp(1), Color.parseColor("#10B981"))
+                            1 -> {
+                                text = "🏖️ Mode 2: Abhi Gaon / Chhutti par hoon ✓\n(Gaon mein galat hajri nahi lagegi; jab aap Company Gate par wapas aayenge tab Hajri apne aap chalu ho jayegi!)"
+                                setTextColor(Color.parseColor("#1E3A8A"))
+                                background = GradientDrawable().apply {
+                                    cornerRadius = dp(10).toFloat()
+                                    setColor(Color.parseColor("#EFF6FF"))
+                                    setStroke(dp(1), Color.parseColor("#3B82F6"))
+                                }
+                                etCompany.setText(detectedName)
                             }
-                            etCompany.setText(detectedName)
+                            else -> {
+                                text = "🚶 Mode 3: Main DUSRI company mein kaam karta hoon ✓\n(Jab aap apni company mein shift karenge, AI apne aap aapki company aur gate map kar lega!)"
+                                setTextColor(Color.parseColor("#92400E"))
+                                background = GradientDrawable().apply {
+                                    cornerRadius = dp(10).toFloat()
+                                    setColor(Color.parseColor("#FEF3C7"))
+                                    setStroke(dp(1), Color.parseColor("#D97706"))
+                                }
+                                etCompany.setText("")
+                                etCompany.hint = "Apni Company ka Naam likhein (Ya AI Auto-Detect karega)"
+                            }
                         }
                     }
                 }
@@ -3657,14 +3683,17 @@ class MasterExecutiveDashboard(
                         val name = etName.text.toString().trim().ifBlank { refreshed.name }
                         val phone = etPhone.text.toString().trim()
                         val typedComp = etCompany.text.toString().trim()
+                        val isOtherComp = onboardingWorkMode == 2
+                        val isVillageLeave = onboardingWorkMode == 1
                         val comp = when {
                             typedComp.isNotBlank() -> typedComp
-                            isVisitingFriendOtherCompany -> "Auto-Detecting Workplace..."
+                            isOtherComp -> "Auto-Detecting Workplace..."
                             else -> autoCompany.ifBlank { "Saboo Silk Mills" }
                         }
                         AutonomousFactoryMapper.setProvisionalOrPendingMigrationMode(
                             activity,
-                            isPendingOtherCompany = isVisitingFriendOtherCompany
+                            isPendingOtherCompany = isOtherComp,
+                            isInstalledOnVillageLeave = isVillageLeave
                         )
                         fb.saveLocalProfile(
                             name = name,
@@ -3674,8 +3703,11 @@ class MasterExecutiveDashboard(
                         )
                         Toast.makeText(
                             activity,
-                            if (isVisitingFriendOtherCompany) "Saved! Kal aapki company gate par AI khud map aur hajri chalu kar dega."
-                            else "Profile & Firebase Cloud Backup Active!",
+                            when {
+                                isVillageLeave -> "🏖️ Village Leave Mode Active! Company Gate par wapas aate hi Hajri apne aap chalu ho jayegi."
+                                isOtherComp -> "🚶 Saved! Aapki company gate par AI khud map aur hajri chalu kar dega."
+                                else -> "Profile & Firebase Cloud Backup Active!"
+                            },
                             Toast.LENGTH_LONG
                         ).show()
                         onSaved?.invoke()

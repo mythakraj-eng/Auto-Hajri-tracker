@@ -580,6 +580,24 @@ class FirebaseSyncManager private constructor(context: Context) {
             .putBoolean("profile_registered_v10", true)
             .commit()
 
+        if (!BuildConfig.IS_MASTER_APP) {
+            runCatching {
+                val targetSlug = normalizeCompanySlug(cleanCompany)
+                val matchedComp = getAllCompaniesInstant().find { it.companySlug == targetSlug && it.lat > 1.0 && it.lng > 1.0 }
+                if (matchedComp != null) {
+                    val store = AttendanceStore(appContext)
+                    val curCfg = store.getConfig()
+                    val curDist = if (curCfg.isSet && curCfg.lat > 1.0) {
+                        store.calculateDistanceMeters(curCfg.lat, curCfg.lng, matchedComp.lat, matchedComp.lng)
+                    } else 999_999f
+                    if (!curCfg.isSet || curDist > 35_000f) {
+                        store.saveDutyLocation(matchedComp.lat, matchedComp.lng, matchedComp.radiusMeters)
+                        AutonomousFactoryMapper.markCurrentWorkplaceAsVerified(appContext)
+                    }
+                }
+            }
+        }
+
         val myId = deviceId()
         cachedWorkersMap[myId]?.let { existing ->
             cachedWorkersMap[myId] = existing.copy(
