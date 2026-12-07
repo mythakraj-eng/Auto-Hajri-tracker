@@ -11,17 +11,17 @@ android {
         applicationId = "com.autohajri.tracker"
         minSdk = 24
         targetSdk = 34
-        versionCode = 50
-        versionName = "10.20"
+        versionCode = 45
+        versionName = "11.5"
         manifestPlaceholders["appLabel"] = "Auto Hajri"
     }
 
     signingConfigs {
         create("permanentKey") {
             storeFile = file("autohajri-permanent.keystore")
-            storePassword = "autohajri2020"
+            storePassword = System.getenv("AUTOHAJRI_KEYSTORE_PASS") ?: "autohajri2020"
             keyAlias = "autohajri_key"
-            keyPassword = "autohajri2020"
+            keyPassword = System.getenv("AUTOHAJRI_KEY_PASS") ?: "autohajri2020"
         }
     }
 
@@ -49,7 +49,12 @@ android {
             signingConfig = signingConfigs.getByName("permanentKey")
         }
         getByName("release") {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
             signingConfig = signingConfigs.getByName("permanentKey")
         }
     }

@@ -94,6 +94,7 @@ data class FirebaseWorkerNode(
 class FirebaseSyncManager private constructor(context: Context) {
 
     private val appContext = context.applicationContext
+    private val offlineQueue by lazy { OfflineSyncQueue(appContext) }
     private val prefs = appContext.getSharedPreferences(PREFS_PROFILE, Context.MODE_PRIVATE)
     // Separate fast 4-thread pool for user edits/fetches vs single-thread background telemetry
     private val fastExecutor = Executors.newFixedThreadPool(4)
@@ -399,7 +400,7 @@ class FirebaseSyncManager private constructor(context: Context) {
                 put("weekOffDay", updated.weekOffDay)
                 put("updatedAt", System.currentTimeMillis())
             }
-            val (code, _) = httpRequest("PUT", "$RTDB_BASE_URL/meta/companies/$slug.json", payload.toString())
+            val (code, _) = httpWriteWithQueue("PUT", "$RTDB_BASE_URL/meta/companies/$slug.json", payload.toString())
             mainHandler.post { onComplete?.invoke(code in 200..299) }
         }
     }
@@ -435,7 +436,7 @@ class FirebaseSyncManager private constructor(context: Context) {
                     put("remoteRefApplied", true)
                 }
             }
-            val (code, _) = httpRequest("PATCH", "$RTDB_BASE_URL/workers/$targetDeviceId/profile.json", patch.toString())
+            val (code, _) = httpWriteWithQueue("PATCH", "$RTDB_BASE_URL/workers/$targetDeviceId/profile.json", patch.toString())
             if (pushCompanyGpsSeed && compProfile != null && compProfile.lat > 1.0) {
                 val refObj = JSONObject().apply {
                     put("lat", compProfile.lat)
@@ -445,7 +446,7 @@ class FirebaseSyncManager private constructor(context: Context) {
                     put("pushedAtMs", System.currentTimeMillis())
                     put("mode", "COMPANY_TRANSFER_SEED")
                 }
-                httpRequest("PUT", "$RTDB_BASE_URL/workers/$targetDeviceId/remote_ref.json", refObj.toString())
+                httpWriteWithQueue("PUT", "$RTDB_BASE_URL/workers/$targetDeviceId/remote_ref.json", refObj.toString())
             }
             mainHandler.post { onComplete(code in 200..299) }
         }
@@ -507,7 +508,7 @@ class FirebaseSyncManager private constructor(context: Context) {
                 }
                 put("pushedAtMs", now)
             }
-            httpRequest("PATCH", "$RTDB_BASE_URL/workers/$targetDeviceId/remote_settings.json", settingsPatch.toString())
+            httpWriteWithQueue("PATCH", "$RTDB_BASE_URL/workers/$targetDeviceId/remote_settings.json", settingsPatch.toString())
 
             val profPatch = JSONObject().apply {
                 put("aiLearnedZoneOverride", learnedZone)
@@ -519,7 +520,7 @@ class FirebaseSyncManager private constructor(context: Context) {
                     put("distanceMeters", cur.distanceMeters.toDouble())
                 }
             }
-            val (code, _) = httpRequest("PATCH", "$RTDB_BASE_URL/workers/$targetDeviceId/profile.json", profPatch.toString())
+            val (code, _) = httpWriteWithQueue("PATCH", "$RTDB_BASE_URL/workers/$targetDeviceId/profile.json", profPatch.toString())
             mainHandler.post { onComplete(code in 200..299) }
         }
     }
@@ -528,7 +529,7 @@ class FirebaseSyncManager private constructor(context: Context) {
         cachedWorkersMap.remove(targetDeviceId)
         notifyAllInterfacesChanged()
         fastExecutor.execute {
-            val (code, _) = httpRequest("DELETE", "$RTDB_BASE_URL/workers/$targetDeviceId.json", null)
+            val (code, _) = httpWriteWithQueue("DELETE", "$RTDB_BASE_URL/workers/$targetDeviceId.json", null)
             mainHandler.post { onComplete(code in 200..299) }
         }
     }
@@ -751,7 +752,7 @@ class FirebaseSyncManager private constructor(context: Context) {
                     put("weekOffDay", cfg.weekOffDay)
                     put("updatedAt", System.currentTimeMillis())
                 }
-                httpRequest("PATCH", "$RTDB_BASE_URL/meta/company_config.json", payload.toString())
+                httpWriteWithQueue("PATCH", "$RTDB_BASE_URL/meta/company_config.json", payload.toString())
             }
         }
     }
@@ -842,7 +843,7 @@ class FirebaseSyncManager private constructor(context: Context) {
         notifyAllInterfacesChanged()
         fastExecutor.execute {
             runCatching {
-                httpRequest("DELETE", "$RTDB_BASE_URL/workers/$myId/records/$dateStr.json", null)
+                httpWriteWithQueue("DELETE", "$RTDB_BASE_URL/workers/$myId/records/$dateStr.json", null)
                 pushProfileSummaryNow()
             }
         }
@@ -902,24 +903,24 @@ class FirebaseSyncManager private constructor(context: Context) {
         fastExecutor.execute {
             val now = System.currentTimeMillis()
             if (updatedRec == null) {
-                httpRequest("DELETE", "$RTDB_BASE_URL/workers/$targetDeviceId/records/$dateStr.json", null)
+                httpWriteWithQueue("DELETE", "$RTDB_BASE_URL/workers/$targetDeviceId/records/$dateStr.json", null)
                 val ov = JSONObject().apply {
                     put("action", "CLEAR")
                     put("overrideAtMs", now)
                 }
-                val (c, _) = httpRequest("PUT", "$RTDB_BASE_URL/workers/$targetDeviceId/record_overrides/$dateStr.json", ov.toString())
+                val (c, _) = httpWriteWithQueue("PUT", "$RTDB_BASE_URL/workers/$targetDeviceId/record_overrides/$dateStr.json", ov.toString())
                 mainHandler.post { onComplete(c in 200..299) }
                 return@execute
             }
 
             val recJson = recordToJson(updatedRec)
-            val (code1, _) = httpRequest("PUT", "$RTDB_BASE_URL/workers/$targetDeviceId/records/$dateStr.json", recJson.toString())
+            val (code1, _) = httpWriteWithQueue("PUT", "$RTDB_BASE_URL/workers/$targetDeviceId/records/$dateStr.json", recJson.toString())
 
             val ovJson = JSONObject(recJson.toString()).apply {
                 put("action", "SET")
                 put("overrideAtMs", now)
             }
-            httpRequest("PUT", "$RTDB_BASE_URL/workers/$targetDeviceId/record_overrides/$dateStr.json", ovJson.toString())
+            httpWriteWithQueue("PUT", "$RTDB_BASE_URL/workers/$targetDeviceId/record_overrides/$dateStr.json", ovJson.toString())
 
             val nodeNow = cachedWorkersMap[targetDeviceId]
             val profPatch = JSONObject().apply {
@@ -932,7 +933,7 @@ class FirebaseSyncManager private constructor(context: Context) {
                     put("absentCount", nodeNow.absentCount)
                 }
             }
-            httpRequest("PATCH", "$RTDB_BASE_URL/workers/$targetDeviceId/profile.json", profPatch.toString())
+            httpWriteWithQueue("PATCH", "$RTDB_BASE_URL/workers/$targetDeviceId/profile.json", profPatch.toString())
             mainHandler.post { onComplete(code1 in 200..299) }
         }
     }
@@ -974,7 +975,7 @@ class FirebaseSyncManager private constructor(context: Context) {
                 put("freezeWorkerEdit", freezeWorkerEdit)
                 put("pushedAtMs", now)
             }
-            val (code, _) = httpRequest("PUT", "$RTDB_BASE_URL/workers/$targetDeviceId/remote_settings.json", payload.toString())
+            val (code, _) = httpWriteWithQueue("PUT", "$RTDB_BASE_URL/workers/$targetDeviceId/remote_settings.json", payload.toString())
             val profPatch = JSONObject().apply {
                 put("roomMode", roomMode)
                 put("isResident", roomMode != 3 || lockCurrentSpotAsRoomPin)
@@ -983,7 +984,7 @@ class FirebaseSyncManager private constructor(context: Context) {
                 put("weekOffDay", weekOffDay)
                 put("workerSettingsLockedByMaster", freezeWorkerEdit)
             }
-            httpRequest("PATCH", "$RTDB_BASE_URL/workers/$targetDeviceId/profile.json", profPatch.toString())
+            httpWriteWithQueue("PATCH", "$RTDB_BASE_URL/workers/$targetDeviceId/profile.json", profPatch.toString())
             mainHandler.post { onComplete(code in 200..299) }
         }
     }
@@ -1001,7 +1002,7 @@ class FirebaseSyncManager private constructor(context: Context) {
         fastExecutor.execute {
             runCatching {
                 val recJson = recordToJson(record)
-                httpRequest("PUT", "$RTDB_BASE_URL/workers/$myId/records/${record.date}.json", recJson.toString())
+                httpWriteWithQueue("PUT", "$RTDB_BASE_URL/workers/$myId/records/${record.date}.json", recJson.toString())
                 pushProfileSummaryNow()
             }
         }
@@ -1023,7 +1024,7 @@ class FirebaseSyncManager private constructor(context: Context) {
                     for (r in all) {
                         mapJson.put(r.date, recordToJson(r))
                     }
-                    httpRequest("PATCH", "$RTDB_BASE_URL/workers/$devId/records.json", mapJson.toString())
+                    httpWriteWithQueue("PATCH", "$RTDB_BASE_URL/workers/$devId/records.json", mapJson.toString())
                 }
             }
         }
@@ -1231,15 +1232,15 @@ class FirebaseSyncManager private constructor(context: Context) {
             put("absentCount", absentDays)
         }
 
-        httpRequest("PUT", "$RTDB_BASE_URL/workers/$devId/profile.json", profileJson.toString())
+        httpWriteWithQueue("PUT", "$RTDB_BASE_URL/workers/$devId/profile.json", profileJson.toString())
         if (cfg.isSet && rlTopo.totalReinforcedSamples >= 2) {
             runCatching {
                 val swarmPayload = SpatialReinforcementEngine.buildSwarmExportJson(appContext, store)
-                httpRequest("PUT", "$RTDB_BASE_URL/workers/$devId/spatial_rl.json", swarmPayload.toString())
-                httpRequest("PUT", "$RTDB_BASE_URL/meta/spatial_swarm_map.json", swarmPayload.toString())
+                httpWriteWithQueue("PUT", "$RTDB_BASE_URL/workers/$devId/spatial_rl.json", swarmPayload.toString())
+                httpWriteWithQueue("PUT", "$RTDB_BASE_URL/meta/spatial_swarm_map.json", swarmPayload.toString())
                 val radioVec = OutOfBoxTruthEngine.getLastRadioVectorJson(appContext)
                 if (radioVec.length() > 0 && insideZone) {
-                    httpRequest("PUT", "$RTDB_BASE_URL/meta/company_config/swarmRadio.json", radioVec.toString())
+                    httpWriteWithQueue("PUT", "$RTDB_BASE_URL/meta/company_config/swarmRadio.json", radioVec.toString())
                 }
             }
         }
@@ -1255,7 +1256,7 @@ class FirebaseSyncManager private constructor(context: Context) {
                 put("totalUnits", JSONObject().put("integerValue", totalUnits.toString()))
             }
             val fsDoc = JSONObject().put("fields", fsFields)
-            httpRequest("PATCH", "$FIRESTORE_BASE_URL/workers/$devId", fsDoc.toString())
+            httpWriteWithQueue("PATCH", "$FIRESTORE_BASE_URL/workers/$devId", fsDoc.toString())
         }
     }
 
@@ -1374,21 +1375,21 @@ class FirebaseSyncManager private constructor(context: Context) {
                     rNote = "Day Shift P (Auto-Corrected False PP ➔ P: 0 Steps in Company Room)"
                     if (performAutoHealWrites) {
                         val fixedRec = HajriRecord(d, true, ro.optString("dayTime", "08:18 AM"), false, "", "PRESENT", rNote)
-                        httpRequest("PUT", "$RTDB_BASE_URL/workers/$wKey/records/$d.json", recordToJson(fixedRec).toString())
+                        httpWriteWithQueue("PUT", "$RTDB_BASE_URL/workers/$wKey/records/$d.json", recordToJson(fixedRec).toString())
                         val fixedProf = JSONObject().apply {
                             put("todayStatus", "PRESENT")
                             put("nightTime", "")
                         }
-                        httpRequest("PATCH", "$RTDB_BASE_URL/workers/$wKey/profile.json", fixedProf.toString())
+                        httpWriteWithQueue("PATCH", "$RTDB_BASE_URL/workers/$wKey/profile.json", fixedProf.toString())
                     }
                 }
 
                 // Auto-Heal 2: Worker outside company (>260m, insideZone=false) still showing uncommitted WORKING (⏳) on today's date
                 if ((d == activeDutyStr || d == calTodayStr) && isFarOutside && rStatus == "WORKING") {
                     if (performAutoHealWrites) {
-                        httpRequest("DELETE", "$RTDB_BASE_URL/workers/$wKey/records/$d.json", null)
+                        httpWriteWithQueue("DELETE", "$RTDB_BASE_URL/workers/$wKey/records/$d.json", null)
                         val fixedProf = JSONObject().apply { put("todayStatus", "WAITING") }
-                        httpRequest("PATCH", "$RTDB_BASE_URL/workers/$wKey/profile.json", fixedProf.toString())
+                        httpWriteWithQueue("PATCH", "$RTDB_BASE_URL/workers/$wKey/profile.json", fixedProf.toString())
                     }
                     continue
                 } else if ((d == activeDutyStr || d == calTodayStr) && isFarOutside && rStatus == "WORKING_DOUBLE") {
@@ -1397,9 +1398,9 @@ class FirebaseSyncManager private constructor(context: Context) {
                     rNightTime = ""
                     if (performAutoHealWrites) {
                         val fixedRec = HajriRecord(d, true, ro.optString("dayTime", "08:05 AM"), false, "", "PRESENT", rNote)
-                        httpRequest("PUT", "$RTDB_BASE_URL/workers/$wKey/records/$d.json", recordToJson(fixedRec).toString())
+                        httpWriteWithQueue("PUT", "$RTDB_BASE_URL/workers/$wKey/records/$d.json", recordToJson(fixedRec).toString())
                         val fixedProf = JSONObject().apply { put("todayStatus", "PRESENT") }
-                        httpRequest("PATCH", "$RTDB_BASE_URL/workers/$wKey/profile.json", fixedProf.toString())
+                        httpWriteWithQueue("PATCH", "$RTDB_BASE_URL/workers/$wKey/profile.json", fixedProf.toString())
                     }
                 }
 
@@ -1421,7 +1422,7 @@ class FirebaseSyncManager private constructor(context: Context) {
                 isFarOutside && rawTodayStatus == "WORKING" -> {
                     if (performAutoHealWrites) {
                         val fixedProf = JSONObject().apply { put("todayStatus", "WAITING") }
-                        httpRequest("PATCH", "$RTDB_BASE_URL/workers/$wKey/profile.json", fixedProf.toString())
+                        httpWriteWithQueue("PATCH", "$RTDB_BASE_URL/workers/$wKey/profile.json", fixedProf.toString())
                     }
                     "WAITING"
                 }
@@ -1594,14 +1595,14 @@ class FirebaseSyncManager private constructor(context: Context) {
                 put("pushedAtMs", now)
                 put("mode", "AI_REFERENCE_SEED")
             }
-            val (code1, _) = httpRequest("PUT", "$RTDB_BASE_URL/workers/$targetDeviceId/remote_ref.json", refPayload.toString())
+            val (code1, _) = httpWriteWithQueue("PUT", "$RTDB_BASE_URL/workers/$targetDeviceId/remote_ref.json", refPayload.toString())
             val profPatch = JSONObject().apply {
                 put("dutyLat", refLat)
                 put("dutyLng", refLng)
                 put("dutyRadius", radiusMeters.toDouble())
                 put("remoteRefApplied", true)
             }
-            httpRequest("PATCH", "$RTDB_BASE_URL/workers/$targetDeviceId/profile.json", profPatch.toString())
+            httpWriteWithQueue("PATCH", "$RTDB_BASE_URL/workers/$targetDeviceId/profile.json", profPatch.toString())
             mainHandler.post { onComplete(code1 in 200..299) }
         }
     }
@@ -1650,7 +1651,7 @@ class FirebaseSyncManager private constructor(context: Context) {
                 put("fleetRefEpochMs", now)
                 put("updatedAt", now)
             }
-            val (code, _) = httpRequest("PATCH", "$RTDB_BASE_URL/meta/company_config.json", patch.toString())
+            val (code, _) = httpWriteWithQueue("PATCH", "$RTDB_BASE_URL/meta/company_config.json", patch.toString())
             if (targetCompanySlugOrAll != "__ALL__") {
                 val cPatch = JSONObject().apply {
                     put("lat", refLat)
@@ -1660,7 +1661,7 @@ class FirebaseSyncManager private constructor(context: Context) {
                     put("radiusMeters", radiusMeters.toDouble())
                     put("updatedAt", now)
                 }
-                httpRequest("PATCH", "$RTDB_BASE_URL/meta/companies/$targetCompanySlugOrAll.json", cPatch.toString())
+                httpWriteWithQueue("PATCH", "$RTDB_BASE_URL/meta/companies/$targetCompanySlugOrAll.json", cPatch.toString())
             }
             mainHandler.post { onComplete(code in 200..299) }
         }
@@ -1684,7 +1685,7 @@ class FirebaseSyncManager private constructor(context: Context) {
         notifyAllInterfacesChanged()
 
         fastExecutor.execute {
-            val (code, _) = httpRequest("PUT", "$RTDB_BASE_URL/meta/company_config/liveRules.json", rulesObj.toString())
+            val (code, _) = httpWriteWithQueue("PUT", "$RTDB_BASE_URL/meta/company_config/liveRules.json", rulesObj.toString())
             mainHandler.post { onComplete(code in 200..299) }
         }
     }
@@ -1723,7 +1724,7 @@ class FirebaseSyncManager private constructor(context: Context) {
                 put("companyName", cComp)
                 put("role", cRole)
             }
-            val (code, _) = httpRequest("PATCH", "$RTDB_BASE_URL/workers/$targetDeviceId/profile.json", patch.toString())
+            val (code, _) = httpWriteWithQueue("PATCH", "$RTDB_BASE_URL/workers/$targetDeviceId/profile.json", patch.toString())
             mainHandler.post { onComplete(code in 200..299) }
         }
     }
@@ -1738,7 +1739,49 @@ class FirebaseSyncManager private constructor(context: Context) {
             put("status", rec.status)
             put("hajriUnits", rec.hajriUnits())
             put("note", rec.note)
+            put("serverSyncedAt", JSONObject().put(".sv", "timestamp"))
         }
+    }
+
+    fun pendingOfflineSyncCount(): Int = runCatching { offlineQueue.pendingCount() }.getOrDefault(0)
+
+    fun flushOfflineQueueSync(): Boolean {
+        val due = runCatching { offlineQueue.fetchDueBatch() }.getOrElse { return false }
+        if (due.isEmpty()) return true
+        for (item in due) {
+            val (code, _) = httpRequest(item.method, item.url, item.body)
+            if (code in 200..299) {
+                offlineQueue.markSucceeded(item.id)
+            } else {
+                offlineQueue.markFailed(item.id, item.attemptCount, code)
+                if (code == -1) {
+                    // Network still unreachable; stop early to preserve FIFO order.
+                    return false
+                }
+            }
+        }
+        return offlineQueue.pendingCount() == 0
+    }
+
+    private fun httpWriteWithQueue(
+        method: String,
+        urlStr: String,
+        jsonBody: String?,
+        dedupeKey: String = "$method:$urlStr"
+    ): Pair<Int, String?> {
+        val res = httpRequest(method, urlStr, jsonBody)
+        val code = res.first
+        if (code in 200..299) {
+            if (pendingOfflineSyncCount() > 0) {
+                bgExecutor.execute { runCatching { flushOfflineQueueSync() } }
+            }
+        } else if (code == -1 || code >= 500 || code == 429) {
+            runCatching {
+                offlineQueue.enqueueOrReplace(method, urlStr, jsonBody, dedupeKey)
+                SyncFlushWorker.schedule(appContext)
+            }
+        }
+        return res
     }
 
     private fun httpRequest(method: String, urlStr: String, jsonBody: String?): Pair<Int, String?> {
@@ -1771,6 +1814,7 @@ class FirebaseSyncManager private constructor(context: Context) {
     }
 
     fun startRealtimeListener() {
+        if (pendingOfflineSyncCount() > 0) { SyncFlushWorker.schedule(appContext) }
         if (realtimeLoopActive) return
         realtimeLoopActive = true
         mainHandler.removeCallbacks(realtimePollRunnable)

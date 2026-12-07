@@ -50,4 +50,15 @@ class ShiftPolicyTest {
         assertFalse(ShiftPolicy.shouldRevertShortVisit(entry, exit50MinsLater, 420f, 150f))
         assertFalse(ShiftPolicy.shouldRevertShortVisit(entry, exit20MinsLater, 200f, 150f))
     }
+
+    @Test fun nonFiniteOrNegativeDistanceIsRejectedSafely() {
+        assertEquals(Float.MAX_VALUE, ShiftPolicy.effectiveDistanceMeters(-5f, 20f), 0.01f)
+        assertEquals(Float.MAX_VALUE, ShiftPolicy.effectiveDistanceMeters(Float.NaN, 20f), 0.01f)
+        assertFalse(ShiftPolicy.isInsideDutyZone(Float.POSITIVE_INFINITY, 20f, 150f))
+    }
+
+    @Test fun zeroAccuracyOrZeroStayIsRejectedSafely() {
+        assertFalse(ShiftPolicy.isInsideDutyZone(50f, 0f, 150f))
+        assertFalse(ShiftPolicy.shouldRevertShortVisit(1_000_000L, 1_000_000L, 500f, 150f))
+    }
 }

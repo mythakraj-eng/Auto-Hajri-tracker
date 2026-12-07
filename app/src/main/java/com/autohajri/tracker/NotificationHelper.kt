@@ -160,6 +160,29 @@ object NotificationHelper {
         }
     }
 
+    fun showUpdateReadyNotification(context: Context, versionName: String) {
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pi = PendingIntent.getActivity(
+            context,
+            NOTIF_ID_UPDATE_READY,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        ensureChannels(context)
+        if (!canPostNotifications(context)) return
+        val notif = NotificationCompat.Builder(context, CHANNEL_ID_ALERTS)
+            .setSmallIcon(R.drawable.ic_hajri_logo)
+            .setContentTitle("✨ Auto Hajri v$versionName Update Available")
+            .setContentText("Tap to download & install the latest verified update")
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setAutoCancel(true)
+            .setContentIntent(pi)
+            .build()
+        NotificationManagerCompat.from(context).notify(NOTIF_ID_UPDATE_READY, notif)
+    }
+
     fun showPreDownloadedUpdateReady(context: Context, versionName: String, apkFile: File) {
         val appCtx = context.applicationContext
         ensureChannels(appCtx)

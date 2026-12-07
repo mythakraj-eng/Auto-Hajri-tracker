@@ -52,7 +52,7 @@ class MainActivity : AppCompatActivity() {
     private var hasPromptedOtaThisSession: Boolean = false
     private var hasTriggeredWorkerAutoSetup: Boolean = false
     private var pendingOtaInfo: OtaVersionInfo? = null
-    private var masterDashboard: MasterExecutiveDashboard? = null
+    private var masterDashboard: MasterDashboardHost? = null
     private var masterExecutiveModeActive: Boolean = true
     private val bgEvalExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
     private val uiSyncCallback: () -> Unit = {
@@ -125,7 +125,7 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "Firebase Cloud se $cloudRecs purani Hajri auto-restore ho gayi!", Toast.LENGTH_LONG).show()
                 refreshAll()
             }
-            MasterExecutiveDashboard.showSmartProfileOnboardingIfNeeded(this, store) {
+            SmartOnboardingDialog.showSmartProfileOnboardingIfNeeded(this, store) {
                 refreshAll()
             }
         }
@@ -247,7 +247,7 @@ class MainActivity : AppCompatActivity() {
     private fun setupMasterExecutiveOverlay() {
         val backdrop = findViewById<android.widget.FrameLayout>(R.id.backdropOverlay)
         val popupCard = backdrop.getChildAt(0)
-        val dash = MasterExecutiveDashboard(
+        val dash = MasterDashboardFactory.create(
             activity = this,
             store = store,
             onSwitchToCalendarPopup = {
@@ -261,7 +261,7 @@ class MainActivity : AppCompatActivity() {
             onRunHabitAiDiag = { runLiveEnvironmentDiagnosticTest() },
             onCheckOtaUpdate = { checkForOtaUpdateAutomatically(manualCheck = true) }
         )
-        masterDashboard = dash
+        masterDashboard = dash ?: return
         val dashView = dash.buildRootView().apply {
             tag = "MASTER_EXEC_VIEW"
         }
@@ -383,7 +383,7 @@ class MainActivity : AppCompatActivity() {
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> ensurePermissionsAndRun { captureAndSaveDutySpot() }
-                    1 -> MasterExecutiveDashboard.showSmartProfileOnboardingIfNeeded(this, store, forceEdit = true) { refreshAll() }
+                    1 -> SmartOnboardingDialog.showSmartProfileOnboardingIfNeeded(this, store, forceEdit = true) { refreshAll() }
                     2 -> showCompanyRoomResidentDialog()
                     3 -> showManualLocationDialog()
                     4 -> requestBatteryOptimizationWhitelistIfNeeded(forcePrompt = true)

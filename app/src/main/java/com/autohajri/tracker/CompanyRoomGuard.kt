@@ -113,7 +113,9 @@ object CompanyRoomGuard {
             val distToWork = store.calculateDistanceMeters(
                 location.latitude, location.longitude, dutyCfg.lat, dutyCfg.lng
             )
-            if (distToRoom <= roomCfg.roomRadiusMeters && distToRoom + 5f < distToWork) {
+            val effectiveRoomRadius = getEffectiveRoomRadiusMeters(context, roomCfg.roomRadiusMeters)
+            if (distToRoom <= effectiveRoomRadius && distToRoom + 5f < distToWork) {
+                recordRoomDistanceObservation(context, distToRoom)
                 WorkEnvironmentClassifier.observeOutsideOrRestSample(context, store, location)
                 return true to String.format(
                     Locale.US,
@@ -134,7 +136,50 @@ object CompanyRoomGuard {
             }
         }
 
+        if (roomCfg.hasRoomPin) {
+            val distToRoom = store.calculateDistanceMeters(
+                location.latitude, location.longitude, roomCfg.roomLat, roomCfg.roomLng
+            )
+            recordFloorDistanceObservation(context, distToRoom)
+        }
         WorkEnvironmentClassifier.observeVerifiedWorkSample(context, store, location)
         return false to ""
+    }
+
+    fun getEffectiveRoomRadiusMeters(context: Context, fallbackRadius: Float = 26f): Float {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val samples = prefs.getInt("calib_samples", 0)
+        if (samples < 10) return fallbackRadius
+        val avgRoom = prefs.getFloat("calib_avg_room_m", -1f)
+        val avgFloor = prefs.getFloat("calib_avg_floor_m", -1f)
+        return computeCalibratedRadiusMeters(avgRoom, avgFloor, fallbackRadius)
+    }
+
+    fun computeCalibratedRadiusMeters(avgRoomDist: Float, avgFloorDist: Float, fallback: Float = 26f): Float {
+        if (avgRoomDist < 0f || avgFloorDist <= avgRoomDist + 6f) return fallback
+        val midpoint = (avgRoomDist + avgFloorDist) * 0.5f
+        return midpoint.coerceIn(14f, 40f)
+    }
+
+    private fun recordRoomDistanceObservation(context: Context, distMeters: Float) {
+        if (!distMeters.isFinite() || distMeters < 0f || distMeters > 80f) return
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prev = prefs.getFloat("calib_avg_room_m", distMeters)
+        val next = prev * 0.85f + distMeters * 0.15f
+        prefs.edit()
+            .putFloat("calib_avg_room_m", next)
+            .putInt("calib_samples", prefs.getInt("calib_samples", 0) + 1)
+            .apply()
+    }
+
+    private fun recordFloorDistanceObservation(context: Context, distMeters: Float) {
+        if (!distMeters.isFinite() || distMeters < 10f || distMeters > 250f) return
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prev = prefs.getFloat("calib_avg_floor_m", distMeters)
+        val next = prev * 0.85f + distMeters * 0.15f
+        prefs.edit()
+            .putFloat("calib_avg_floor_m", next)
+            .putInt("calib_samples", prefs.getInt("calib_samples", 0) + 1)
+            .apply()
     }
 }
