@@ -583,11 +583,17 @@ class AttendanceStore(context: Context) {
             .putString("last_live_lat", location.latitude.toString())
             .putString("last_live_lng", location.longitude.toString())
             .apply()
+        if (!getConfig().isSet) {
+            AutonomousFactoryMapper.autoBootstrapCompanyIfUnconfigured(appContext, this, location)
+        }
         val cfg = getConfig()
-        if (!cfg.isSet) return false to "Duty location not configured"
+        if (!cfg.isSet) return false to "Auto-discovering workplace company from map & shift sensors..."
+
+        // V11.1 Street-to-Gate Trajectory Choke-Point + Borrowed Non-App Phone Crowd Radar
+        val trajCrowd = AutonomousFactoryMapper.observeTrajectoryAndCrowd(appContext, this, location)
 
         // V10.1 Spatial Reinforcement Learning + 5m x 5m Voxel Q-Table + Gate-Seed Drift Correction
-        val rlDecision = SpatialReinforcementEngine.observeAndEvaluate(appContext, this, location, wifiMatched)
+        val rlDecision = SpatialReinforcementEngine.observeAndEvaluate(appContext, this, location, wifiMatched || trajCrowd.nonAppCrowdPhones >= 6)
         val rawDistance = calculateDistanceMeters(location.latitude, location.longitude, cfg.lat, cfg.lng)
         val effDistance = rlDecision.effectiveDistanceToConvergedM
         val inside = rlDecision.insideWorkTopology ||
