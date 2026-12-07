@@ -623,37 +623,72 @@ class FirebaseSyncManager private constructor(context: Context) {
             var masterLat: Double? = null
             var masterLng: Double? = null
 
+            val store = AttendanceStore(appContext)
+            val cfg = store.getConfig()
+            val dutyPrefs = appContext.getSharedPreferences("auto_hajri_pro_prefs", Context.MODE_PRIVATE)
+            val liveLat = dutyPrefs.getString("last_live_lat", null)?.toDoubleOrNull()
+                ?: (if (cfg.isSet) cfg.lat else 0.0)
+            val liveLng = dutyPrefs.getString("last_live_lng", null)?.toDoubleOrNull()
+                ?: (if (cfg.isSet) cfg.lng else 0.0)
+            val hasLiveGps = liveLat > 1.0 && liveLng > 1.0
+
+            // 1. Check all registered companies in /meta/companies for a within-250m proximity match!
+            val allComps = getAllCompaniesInstant()
+            if (hasLiveGps) {
+                val nearbyComp = allComps.find { c ->
+                    c.lat > 1.0 && c.lng > 1.0 &&
+                        store.calculateDistanceMeters(liveLat, liveLng, c.lat, c.lng) <= maxOf(250f, c.radiusMeters * 1.5f)
+                }
+                if (nearbyComp != null) {
+                    if (company.isBlank()) company = nearbyComp.companyName
+                    masterLat = nearbyComp.lat
+                    masterLng = nearbyComp.lng
+                }
+            }
+
+            // 2. Only fall back to /meta/company_config.json if Master App OR worker has no live GPS yet OR is within 250m of it!
             val (_, metaRaw) = httpRequest("GET", "$RTDB_BASE_URL/meta/company_config.json", null)
             if (!metaRaw.isNullOrBlank() && metaRaw != "null") {
                 runCatching {
                     val obj = JSONObject(metaRaw)
                     val remoteCompany = obj.optString("companyName", "")
-                    if (remoteCompany.isNotBlank() && company.isBlank()) {
-                        company = remoteCompany
-                    }
                     val rLat = obj.optDouble("lat", 0.0)
                     val rLng = obj.optDouble("lng", 0.0)
-                    if (rLat != 0.0 && rLng != 0.0) {
-                        masterLat = rLat
-                        masterLng = rLng
+                    val isNearMetaCompany = !hasLiveGps || BuildConfig.IS_MASTER_APP ||
+                        (rLat != 0.0 && rLng != 0.0 && store.calculateDistanceMeters(liveLat, liveLng, rLat, rLng) <= 260f)
+                    if (isNearMetaCompany) {
+                        if (remoteCompany.isNotBlank() && company.isBlank()) {
+                            company = remoteCompany
+                        }
+                        if (rLat != 0.0 && rLng != 0.0 && masterLat == null) {
+                            masterLat = rLat
+                            masterLng = rLng
+                        }
                     }
                 }
             }
 
-            if (company.isBlank()) {
-                val store = AttendanceStore(appContext)
-                val cfg = store.getConfig()
-                if (cfg.isSet) {
-                    runCatching {
-                        @Suppress("DEPRECATION")
-                        val list = Geocoder(appContext, Locale.getDefault()).getFromLocation(cfg.lat, cfg.lng, 1)
-                        if (!list.isNullOrEmpty()) {
-                            val addr = list[0]
-                            val area = addr.subLocality ?: addr.thoroughfare ?: addr.locality ?: ""
-                            if (area.isNotBlank()) {
-                                company = "$area Industrial Unit"
-                            }
-                        }
+            // 3. If worker is at a new location (>250m away from registered companies), use their own live GPS & local POI name!
+            if (hasLiveGps && masterLat == null) {
+                masterLat = liveLat
+                masterLng = liveLng
+                AutonomousFactoryMapper.triggerAsyncOsmBuildingAndPoiDiscovery(appContext, store, liveLat, liveLng)
+                val mapperPrefs = appContext.getSharedPreferences("auto_hajri_autonomous_mapper_v111", Context.MODE_PRIVATE)
+                val osmDiscovered = mapperPrefs.getString("auto_discovered_company", "")?.trim().orEmpty()
+                if (osmDiscovered.isNotBlank() && company.isBlank()) {
+                    company = osmDiscovered
+                }
+            }
+
+            if (company.isBlank() && hasLiveGps) {
+                runCatching {
+                    @Suppress("DEPRECATION")
+                    val list = Geocoder(appContext, Locale.getDefault()).getFromLocation(liveLat, liveLng, 1)
+                    if (!list.isNullOrEmpty()) {
+                        val addr = list[0]
+                        val feat = addr.featureName?.takeIf { it.length > 3 && !it.all { ch -> ch.isDigit() } }.orEmpty()
+                        val area = addr.subLocality ?: addr.thoroughfare ?: addr.locality ?: ""
+                        company = feat.ifBlank { if (area.isNotBlank()) "$area Industrial Unit" else "" }
                     }
                 }
             }
@@ -662,13 +697,15 @@ class FirebaseSyncManager private constructor(context: Context) {
             if (!swarmRaw.isNullOrBlank() && swarmRaw != "null") {
                 runCatching {
                     val swarmObj = JSONObject(swarmRaw)
-                    val store = AttendanceStore(appContext)
-                    SpatialReinforcementEngine.mergeSwarmConsensusFromFirebase(appContext, store, swarmObj)
                     val sLat = swarmObj.optDouble("convergedLat", 0.0)
                     val sLng = swarmObj.optDouble("convergedLng", 0.0)
-                    if (sLat != 0.0 && sLng != 0.0) {
-                        masterLat = sLat
-                        masterLng = sLng
+                    val nearSwarm = !hasLiveGps || (sLat != 0.0 && sLng != 0.0 && store.calculateDistanceMeters(liveLat, liveLng, sLat, sLng) <= 260f)
+                    if (nearSwarm) {
+                        SpatialReinforcementEngine.mergeSwarmConsensusFromFirebase(appContext, store, swarmObj)
+                        if (sLat != 0.0 && sLng != 0.0 && masterLat == null) {
+                            masterLat = sLat
+                            masterLng = sLng
+                        }
                     }
                 }
             }
@@ -1079,7 +1116,10 @@ class FirebaseSyncManager private constructor(context: Context) {
                 val fRad = metaObj.optDouble("radiusMeters", 150.0).toFloat()
                 val targetCompanySlug = metaObj.optString("targetCompanySlug", "__ALL__")
                 val myCompanySlug = normalizeCompanySlug(getLocalProfile().companyName)
-                val matchesMyCompany = targetCompanySlug == "__ALL__" || targetCompanySlug == myCompanySlug
+                val mapperPrefs = appContext.getSharedPreferences("auto_hajri_autonomous_mapper_v111", Context.MODE_PRIVATE)
+                val pendingOtherCompany = mapperPrefs.getBoolean("pending_other_company_migration", false)
+                val matchesMyCompany = !pendingOtherCompany && (targetCompanySlug == myCompanySlug ||
+                    (targetCompanySlug == "__ALL__" && myCompanySlug == "saboo_silk_mills"))
                 if (matchesMyCompany && (fleetEpoch > lastAppliedRefEpoch || !store.getConfig().isSet) && fLat != 0.0 && fLng != 0.0) {
                     store.saveDutyLocation(fLat, fLng, fRad)
                     SpatialReinforcementEngine.registerSoftSeedReference(appContext, fLat, fLng, isManualLock = false)

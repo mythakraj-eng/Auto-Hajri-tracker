@@ -71,6 +71,188 @@ object AutonomousFactoryMapper {
      * automatically checks Firebase Swarm Co-Location (<150m) or active work-shift dwell
      * + OpenStreetMap Overpass / Nominatim industrial POI to lock the company & custom map!
      */
+
+    /**
+     * Marks the initial install coordinate as a PROVISIONAL_INSTALL_SEED (15% confidence)
+     * or explicitly flags that the worker installed the app while visiting a friend at another company.
+     */
+    fun setProvisionalOrPendingMigrationMode(
+        context: Context,
+        isPendingOtherCompany: Boolean
+    ) {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_MAPPER, Context.MODE_PRIVATE)
+        prefs.edit()
+            .putString("seed_maturity_state", "PROVISIONAL_INSTALL_SEED")
+            .putBoolean("pending_other_company_migration", isPendingOtherCompany)
+            .apply()
+    }
+
+    fun markCurrentWorkplaceAsVerified(context: Context) {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_MAPPER, Context.MODE_PRIVATE)
+        prefs.edit()
+            .putString("seed_maturity_state", "VERIFIED_WORKPLACE")
+            .putBoolean("pending_other_company_migration", false)
+            .apply()
+    }
+
+    /**
+     * V11.2 Friend-Visit Install & Job-Change Auto-Migration AI:
+     * When a worker installs the app while visiting a friend at Company A (e.g. Saboo Silk Mills),
+     * and the next morning goes to work at their own real Company B (300m..25km away),
+     * tracks their Candidate Workplace Cluster (dwell time + physical shift steps + crowd radio).
+     * Once verified, automatically migrates their Duty Center & Company Name to Company B,
+     * registers Company B in Firebase /meta/companies, and retroactively credits their arrival time!
+     */
+    fun evaluateCandidateWorkplaceMigration(
+        context: Context,
+        store: AttendanceStore,
+        location: Location
+    ): Pair<Boolean, String> {
+        val appCtx = context.applicationContext
+        val dutyPrefs = appCtx.getSharedPreferences("auto_hajri_pro_prefs", Context.MODE_PRIVATE)
+        if (dutyPrefs.getBoolean("worker_settings_locked_by_master", false)) {
+            return false to ""
+        }
+
+        val prefs = appCtx.getSharedPreferences(PREFS_MAPPER, Context.MODE_PRIVATE)
+        val nowMs = System.currentTimeMillis()
+        val cal = Calendar.getInstance()
+        val (shift, dutyDate) = store.resolveShiftAndDutyDate(cal)
+        val currentShiftSteps = OutOfBoxTruthEngine.getShiftSteps(appCtx, dutyDate, shift)
+        val (crowdPhones, fixedInfra, _) = sampleAmbientCrowdAndInfrastructure(appCtx)
+
+        val candLat = prefs.getString("cand_cluster_lat", null)?.toDoubleOrNull() ?: 0.0
+        val candLng = prefs.getString("cand_cluster_lng", null)?.toDoubleOrNull() ?: 0.0
+        val candFirstMs = prefs.getLong("cand_cluster_first_ms", 0L)
+        val candLastMs = prefs.getLong("cand_cluster_last_ms", 0L)
+        val candBaseSteps = prefs.getInt("cand_cluster_base_steps", currentShiftSteps)
+
+        val distFromCand = if (candLat != 0.0 && candLng != 0.0) {
+            store.calculateDistanceMeters(location.latitude, location.longitude, candLat, candLng)
+        } else 99999f
+
+        // If worker moved > 165m from candidate spot or gap > 45 mins, start a fresh candidate workplace cluster
+        if (candFirstMs == 0L || distFromCand > 165f || (nowMs - candLastMs) > 45 * 60_000L) {
+            prefs.edit()
+                .putString("cand_cluster_lat", location.latitude.toString())
+                .putString("cand_cluster_lng", location.longitude.toString())
+                .putLong("cand_cluster_first_ms", nowMs)
+                .putLong("cand_cluster_last_ms", nowMs)
+                .putInt("cand_cluster_base_steps", currentShiftSteps)
+                .apply()
+            return false to "Tracking candidate workplace cluster (0m / ${currentShiftSteps} steps)"
+        }
+
+        // Update candidate cluster centroid with smooth 85/15 running average
+        val blendedLat = 0.85 * candLat + 0.15 * location.latitude
+        val blendedLng = 0.85 * candLng + 0.15 * location.longitude
+        val candDwellMins = ((nowMs - candFirstMs) / 60_000L).coerceAtLeast(1L)
+        val stepGainInCluster = (currentShiftSteps - candBaseSteps).coerceAtLeast(0)
+        val effectiveWorkSteps = max(currentShiftSteps, stepGainInCluster)
+
+        prefs.edit()
+            .putString("cand_cluster_lat", blendedLat.toString())
+            .putString("cand_cluster_lng", blendedLng.toString())
+            .putLong("cand_cluster_last_ms", nowMs)
+            .apply()
+
+        val maturity = prefs.getString("seed_maturity_state", "PROVISIONAL_INSTALL_SEED") ?: "PROVISIONAL_INSTALL_SEED"
+        val pendingOther = prefs.getBoolean("pending_other_company_migration", false)
+
+        val requiredMins = when {
+            pendingOther -> 20L
+            maturity == "PROVISIONAL_INSTALL_SEED" -> 45L
+            else -> 150L // 2.5 hours for mid-month job/company transfer
+        }
+        val requiredSteps = when {
+            pendingOther -> 75
+            maturity == "PROVISIONAL_INSTALL_SEED" -> 130
+            else -> 260
+        }
+
+        val hasCrowdAndStepProof = (effectiveWorkSteps >= requiredSteps) ||
+            (effectiveWorkSteps >= (requiredSteps / 2) && crowdPhones >= 6 && fixedInfra >= 2)
+
+        if (candDwellMins >= requiredMins && hasCrowdAndStepProof) {
+            // AUTO-MIGRATE WORKER TO TRUE WORKPLACE!
+            prefs.edit()
+                .putString("seed_maturity_state", "VERIFIED_WORKPLACE")
+                .putBoolean("pending_other_company_migration", false)
+                .remove("auto_discovered_company")
+                .remove("cand_cluster_first_ms")
+                .commit()
+
+            store.saveDutyLocation(blendedLat, blendedLng, 150f)
+            store.saveLastRadarCheck(0f, true)
+            store.primeEntrySessionFromGeofence(candFirstMs, 0f)
+
+            // Retroactively credit Day-1 arrival time from candFirstMs (when worker entered real company gate!)
+            val entryCal = Calendar.getInstance().apply { timeInMillis = candFirstMs }
+            val outcome = FullShiftLedgerEngine.recordWorkFloorObservation(
+                context = appCtx,
+                store = store,
+                location = location,
+                cal = entryCal,
+                sourceTag = "Auto-Migrated True Workplace (${candDwellMins}m stay)"
+            )
+
+            // Discover & register the new company name, polygon & gate in Firebase /meta/companies!
+            discoverAndRegisterMigratedCompanyAsync(appCtx, store, blendedLat, blendedLng)
+
+            return true to "Auto-Migrated to True Workplace (${candDwellMins}m dwell · $effectiveWorkSteps steps) · ${outcome.statusText}"
+        }
+
+        return false to "Candidate workplace learning: ${candDwellMins}/${requiredMins}m dwell · $effectiveWorkSteps/$requiredSteps steps"
+    }
+
+    private fun discoverAndRegisterMigratedCompanyAsync(
+        context: Context,
+        store: AttendanceStore,
+        newLat: Double,
+        newLng: Double
+    ) {
+        val appCtx = context.applicationContext
+        val fb = FirebaseSyncManager.get(appCtx)
+        // Check if this new workplace matches an already-registered company in Firebase (<220m)
+        val existingMatch = fb.getAllCompaniesInstant().find { c ->
+            c.lat > 1.0 && c.lng > 1.0 &&
+                store.calculateDistanceMeters(newLat, newLng, c.lat, c.lng) <= maxOf(220f, c.radiusMeters * 1.35f)
+        }
+        if (existingMatch != null) {
+            val prof = fb.getLocalProfile()
+            fb.saveLocalProfile(prof.name, prof.phone, existingMatch.companyName, prof.role)
+            triggerAsyncOsmBuildingAndPoiDiscovery(appCtx, store, newLat, newLng)
+            return
+        }
+
+        // Otherwise discover new company name via OSM Overpass / Nominatim and register it in /meta/companies!
+        lastOsmLookupMs = 0L
+        triggerAsyncOsmBuildingAndPoiDiscovery(appCtx, store, newLat, newLng)
+        mapExecutor.execute {
+            runCatching {
+                Thread.sleep(2200L)
+                val prefs = appCtx.getSharedPreferences(PREFS_MAPPER, Context.MODE_PRIVATE)
+                val discovered = prefs.getString("auto_discovered_company", "")?.trim().orEmpty()
+                val finalCompanyName = discovered.ifBlank {
+                    String.format(Locale.US, "Industrial Unit (%.3f, %.3f)", newLat, newLng)
+                }
+                val prof = fb.getLocalProfile()
+                fb.saveLocalProfile(prof.name, prof.phone, finalCompanyName, prof.role)
+                val adaptiveRad = prefs.getFloat("adaptive_radius_m", 150f).coerceIn(75f, 250f)
+                fb.saveOrUpdateCompanyInRegistry(
+                    companyName = finalCompanyName,
+                    branchUnit = "Auto-Discovered Factory Blueprint",
+                    lat = newLat,
+                    lng = newLng,
+                    radiusMeters = adaptiveRad,
+                    dwellMinutes = store.getConfig().dwellMinutes,
+                    weekOffDay = store.getConfig().weekOffDay,
+                    setAsActiveFilter = false
+                )
+            }
+        }
+    }
+
     fun autoBootstrapCompanyIfUnconfigured(
         context: Context,
         store: AttendanceStore,
@@ -309,8 +491,19 @@ object AutonomousFactoryMapper {
                     ed.putString("auto_discovered_company", discoveredName)
                     val fb = FirebaseSyncManager.get(appCtx)
                     val prof = fb.getLocalProfile()
-                    if (prof.companyName.isBlank() || prof.companyName == "Auto Hajri Plant") {
+                    val isPendingMig = prefs.getBoolean("pending_other_company_migration", false)
+                    if (prof.companyName.isBlank() || prof.companyName == "Auto Hajri Plant" || isPendingMig) {
                         fb.saveLocalProfile(prof.name, prof.phone, discoveredName, prof.role)
+                        fb.saveOrUpdateCompanyInRegistry(
+                            companyName = discoveredName,
+                            branchUnit = "Auto-Discovered Factory Unit",
+                            lat = lat,
+                            lng = lng,
+                            radiusMeters = adaptiveRad,
+                            dwellMinutes = store.getConfig().dwellMinutes,
+                            weekOffDay = store.getConfig().weekOffDay,
+                            setAsActiveFilter = false
+                        )
                     }
                 }
                 if (gateLat != 0.0 && gateLng != 0.0) {

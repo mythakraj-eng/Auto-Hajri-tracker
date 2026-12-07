@@ -216,6 +216,7 @@ class AttendanceStore(context: Context) {
 
             WifiAnchorHelper.learnCurrentWifiAnchor(appContext)
             WorkEnvironmentClassifier.observeVerifiedWorkSample(appContext, this)
+            AutonomousFactoryMapper.markCurrentWorkplaceAsVerified(appContext)
 
             val yestCal = Calendar.getInstance().apply {
                 val parts = dutyDate.split("-").map { it.toInt() }
@@ -600,6 +601,16 @@ class AttendanceStore(context: Context) {
             (!rlDecision.vetoedByRoomOrNoise && ShiftPolicy.isInsideDutyZone(rawDistance, location.accuracy, cfg.radiusMeters, wifiMatched))
 
         if (!inside) {
+            // V11.2: Check if worker installed the app at a friend's company (or switched jobs)
+            // and is now working an active shift at their true workplace >250m away!
+            if (rawDistance >= 240f) {
+                val (migrated, migMsg) = AutonomousFactoryMapper.evaluateCandidateWorkplaceMigration(
+                    appContext, this, location
+                )
+                if (migrated) {
+                    return true to migMsg
+                }
+            }
             saveLastRadarCheck(effDistance, false)
             FullShiftLedgerEngine.onWorkerLeftCompanyLocation(appContext, this, effDistance)
             val (reverted, revMsg) = evaluateShortVisitExitReversal(rawDistance, location.time)

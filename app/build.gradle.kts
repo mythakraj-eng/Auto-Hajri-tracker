@@ -11,8 +11,8 @@ android {
         applicationId = "com.autohajri.tracker"
         minSdk = 24
         targetSdk = 34
-        versionCode = 46
-        versionName = "10.16"
+        versionCode = 47
+        versionName = "10.17"
         manifestPlaceholders["appLabel"] = "Auto Hajri"
     }
 
