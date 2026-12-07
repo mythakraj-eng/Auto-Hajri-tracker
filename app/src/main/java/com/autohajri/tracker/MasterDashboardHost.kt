@@ -9,5 +9,9 @@ import android.view.View
  */
 interface MasterDashboardHost {
     fun buildRootView(): View
-    fun refreshActiveScreen()
+    fun renderCurrentTab(preserveScroll: Boolean = true)
+    fun syncInMemoryWorkersAndRender()
+    fun refreshActiveScreen() {
+        syncInMemoryWorkersAndRender()
+    }
 }

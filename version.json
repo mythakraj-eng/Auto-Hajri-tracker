@@ -1,8 +1,8 @@
 {
-  "versionCode": 50,
-  "versionName": "10.20",
+  "versionCode": 33,
+  "versionName": "10.3",
   "workerApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Worker.apk",
   "masterApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Master.apk",
   "forceUpdate": true,
-  "releaseNotes": "Auto Hajri v10.20 (Build #50): Leave-Company Stop Dwelling & Remove Working \u23f3 + Auto-Downgrade 0-Step Room False PP + Master Scroll-Safe Edit Lock & Full Remote Worker System Editor."
+  "releaseNotes": "V10.3: Silicon Step-Hub + Wi-Fi Radio Wall-Shadow + Co-Worker Swarm + Master Remote Reference Location Control + Silent Background Auto-Updater + Live Firebase Rules"
 }

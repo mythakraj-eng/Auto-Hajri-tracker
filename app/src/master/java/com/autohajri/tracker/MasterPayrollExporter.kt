@@ -48,9 +48,9 @@ object MasterPayrollExporter {
         }
         val safeRate = if (dailyRateInr.isFinite() && dailyRateInr >= 0.0) dailyRateInr else 0.0
         return PayrollRow(
-            name = node.profile.name,
-            phone = node.profile.phone,
-            company = node.profile.companyName,
+            name = node.name,
+            phone = node.phone,
+            company = node.companyName,
             pCount = p,
             ppCount = pp,
             shiftChangeCount = sc,

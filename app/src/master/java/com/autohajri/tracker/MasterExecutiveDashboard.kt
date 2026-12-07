@@ -128,7 +128,7 @@ class MasterExecutiveDashboard(
         return rootLayout
     }
 
-    fun syncInMemoryWorkersAndRender() {
+    override fun syncInMemoryWorkersAndRender() {
         val instant = FirebaseSyncManager.get(activity).getCachedWorkersInstant()
         if (instant.isNotEmpty()) {
             workersList = instant
@@ -229,7 +229,7 @@ class MasterExecutiveDashboard(
         )
     }
 
-    fun renderCurrentTab(preserveScroll: Boolean = true) {
+    override fun renderCurrentTab(preserveScroll: Boolean) {
         if (!::viewportHost.isInitialized) return
         val savedScrollY = if (preserveScroll && ::viewportScroll.isInitialized) viewportScroll.scrollY else 0
         viewportHost.removeAllViews()
