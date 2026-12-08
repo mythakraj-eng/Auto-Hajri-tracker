@@ -304,7 +304,7 @@ class MainActivity : AppCompatActivity() {
                 coachBtn?.visibility = View.GONE
             } else {
                 coachBtn?.visibility = View.VISIBLE
-                coachBtn?.text = "⚠️ हाजिरी चालू करने के लिए यहाँ दबाएं (स्टेप ${pHealth.missingStepNumber}/3)"
+                coachBtn?.text = "Complete Auto-Hajri Setup · Step ${pHealth.missingStepNumber}/3  →"
                 window.decorView.postDelayed({
                     if (!isFinishing && !isDestroyed) {
                         PermissionCoachDialog.showNextStepIfNeeded(this, forceShow = false)
