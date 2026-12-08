@@ -1,0 +1,1365 @@
+package com.autohajri.tracker
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import android.text.TextUtils
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.widget.ArrayAdapter
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.Spinner
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import android.content.Context
+import android.location.LocationManager
+import androidx.activity.result.IntentSenderRequest
+import com.google.android.gms.common.api.ResolvableApiException
+import com.google.android.gms.location.LocationRequest
+import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.LocationSettingsRequest
+import com.google.android.gms.location.Priority
+import com.google.android.material.button.MaterialButton
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var store: AttendanceStore
+    private var viewYear: Int = Calendar.getInstance().get(Calendar.YEAR)
+    private var viewMonth: Int = Calendar.getInstance().get(Calendar.MONTH)
+    private var selectedDateStr: String = ""
+    private var afterPermissionAction: (() -> Unit)? = null
+    private var manualDeveloperToggle: Boolean? = null
+    private var flipHideDatesMode: Boolean = true
+    private var revealedFlipDateStr: String? = null
+    private var hasPromptedOtaThisSession: Boolean = false
+    private var hasTriggeredWorkerAutoSetup: Boolean = false
+    private var pendingOtaInfo: OtaVersionInfo? = null
+    private var masterDashboard: MasterDashboardHost? = null
+    private var masterExecutiveModeActive: Boolean = true
+    private val bgEvalExecutor get() = SHARED_BG_EXECUTOR
+    private val uiSyncCallback: () -> Unit = {
+        if (!isFinishing && !isDestroyed) {
+            refreshAll()
+        }
+    }
+
+    private val foregroundPermsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val fineGranted = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (fineGranted) {
+            continuePermissionFlow()
+        } else {
+            afterPermissionAction = null
+            Toast.makeText(this, "Precise GPS permission is required for automatic attendance", Toast.LENGTH_LONG).show()
+            refreshAll()
+        }
+    }
+
+    private val gpsEnableLauncher = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK) {
+            Toast.makeText(this, "GPS Chalu ho gaya! Ab duty location lock ho rahi hai…", Toast.LENGTH_SHORT).show()
+            if (!store.getConfig().isSet && GeofenceHelper.hasRequiredLocationPermissions(this)) {
+                captureAndSaveDutySpot()
+            } else {
+                probeLiveDistanceRadar()
+            }
+        } else {
+            Toast.makeText(this, "Auto Hajri ke liye phone ka GPS chalu karna zaroori hai", Toast.LENGTH_LONG).show()
+        }
+        refreshAll()
+    }
+
+    private val backgroundPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            val action = afterPermissionAction
+            afterPermissionAction = null
+            action?.invoke() ?: reRegisterGeofenceIfConfigured()
+            requestBatteryOptimizationWhitelistIfNeeded()
+            Toast.makeText(this, "24x7 Background Auto-Hajri Guard enabled", Toast.LENGTH_SHORT).show()
+        } else {
+            afterPermissionAction = null
+            Toast.makeText(
+                this,
+                "For automatic attendance, allow location access all the time in App Settings.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+        refreshAll()
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
+
+        store = AttendanceStore(this)
+        val restoredCount = PermanentHajriVault.restoreIfNeeded(this)
+        if (restoredCount > 0) {
+            Toast.makeText(this, "Purani $restoredCount Hajri & GPS auto-restore ho gayi!", Toast.LENGTH_LONG).show()
+        }
+        FirebaseSyncManager.get(this).restoreFromCloudIfNeeded { cloudRecs, _ ->
+            if (cloudRecs > 0) {
+                Toast.makeText(this, "Firebase Cloud se $cloudRecs purani Hajri auto-restore ho gayi!", Toast.LENGTH_LONG).show()
+                refreshAll()
+            }
+            SmartOnboardingDialog.showSmartProfileOnboardingIfNeeded(this, store) {
+                refreshAll()
+            }
+        }
+        val backdrop = findViewById<android.widget.FrameLayout>(R.id.backdropOverlay)
+        backdrop.setOnClickListener {
+            if (!BuildConfig.IS_MASTER_APP || !masterExecutiveModeActive) {
+                finish()
+            }
+        }
+        selectedDateStr = store.resolveShiftAndDutyDate().second
+
+        // Register unique phone installation & daily active heartbeat in background
+        InstallTelemetryManager.reportInstallAndDailyActiveIfNeeded(this)
+
+        val isMaster = BuildConfig.IS_MASTER_APP
+        val tvTitle = findViewById<TextView>(R.id.tvAppTitle)
+        tvTitle.text = if (isMaster) "Auto Hajri 👑" else "Auto Hajri"
+
+        var devTapCount = 0
+        var lastDevTapMs = 0L
+        tvTitle.setOnClickListener {
+            val now = System.currentTimeMillis()
+            if (now - lastDevTapMs > 2000L) devTapCount = 0
+            lastDevTapMs = now
+            devTapCount++
+            if (devTapCount >= 5) {
+                devTapCount = 0
+                toggleDeveloperDrawer()
+            }
+        }
+
+        // Tapping the top status pill badge:
+        // - If an OTA update is ready, launches the update dialog immediately.
+        // - In Master APK: toggles the Master Console & Live Install Tracker.
+        // - In Worker APK: opens a compact popup menu (NEVER expands full-screen dev drawer!).
+        findViewById<TextView>(R.id.tvAutoGuardBadge).setOnClickListener {
+            val ota = pendingOtaInfo
+            if (ota != null && !isMaster) {
+                AutoUpdateManager.showUpdateDialog(this, ota)
+            } else if (isMaster) {
+                masterExecutiveModeActive = true
+                val backdrop = findViewById<android.widget.FrameLayout>(R.id.backdropOverlay)
+                applyMasterModeLayout(backdrop, backdrop.getChildAt(0))
+            } else {
+                showWorkerQuickSetupDialog()
+            }
+        }
+
+        findViewById<MaterialButton>(R.id.btnRefreshInstalls).setOnClickListener {
+            refreshMasterInstallAnalytics(showToast = true)
+        }
+
+        findViewById<MaterialButton>(R.id.btnShareWorkerApk).setOnClickListener {
+            shareWorkerApkDownloadLink()
+        }
+
+        findViewById<TextView>(R.id.btnFlipView).setOnClickListener {
+            flipHideDatesMode = !flipHideDatesMode
+            if (flipHideDatesMode) revealedFlipDateStr = null
+            val btn = findViewById<TextView>(R.id.btnFlipView)
+            btn.text = if (flipHideDatesMode) "⇄ Dates" else "⇄ Dots"
+            btn.setBackgroundResource(if (flipHideDatesMode) R.drawable.bg_pill_indigo else R.drawable.bg_pill_slate)
+            btn.setTextColor(Color.parseColor(if (flipHideDatesMode) "#3730A3" else "#334155"))
+            renderCalendar()
+        }
+
+        NotificationHelper.ensureChannels(this)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            runCatching { requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 901) }
+        }
+        window.decorView.post {
+            SHARED_BG_EXECUTOR.execute {
+                runCatching {
+                    AutoAbsentWorker.schedule(applicationContext)
+                    GuardianWorker.schedule(applicationContext)
+                    ShiftBoundaryAlarmReceiver.scheduleNextBoundaryPulse(applicationContext)
+                }
+            }
+        }
+        AutoHajriForegroundService.syncLiveNotification(this)
+
+        findViewById<MaterialButton>(R.id.btnSetCurrentGps).setOnClickListener {
+            ensurePermissionsAndRun {
+                captureAndSaveDutySpot()
+            }
+        }
+
+        findViewById<MaterialButton>(R.id.btnManualLocation).setOnClickListener {
+            showManualLocationDialog()
+        }
+
+        findViewById<MaterialButton>(R.id.btnProtectionSettings).setOnClickListener {
+            showProtectionSettingsDialog()
+        }
+
+        findViewById<MaterialButton>(R.id.btnBatteryShield).setOnClickListener {
+            requestBatteryOptimizationWhitelistIfNeeded(forcePrompt = true)
+        }
+
+        findViewById<MaterialButton>(R.id.btnPrevMonth).setOnClickListener {
+            viewMonth--
+            if (viewMonth < 0) {
+                viewMonth = 11
+                viewYear--
+            }
+            renderCalendar()
+        }
+
+        findViewById<MaterialButton>(R.id.btnNextMonth).setOnClickListener {
+            viewMonth++
+            if (viewMonth > 11) {
+                viewMonth = 0
+                viewYear++
+            }
+            renderCalendar()
+        }
+
+        if (BuildConfig.IS_MASTER_APP) {
+            setupMasterExecutiveOverlay()
+        }
+        refreshAll()
+    }
+
+    private fun setupMasterExecutiveOverlay() {
+        val backdrop = findViewById<android.widget.FrameLayout>(R.id.backdropOverlay)
+        val popupCard = backdrop.getChildAt(0)
+        val dash = MasterDashboardFactory.create(
+            activity = this,
+            store = store,
+            onSwitchToCalendarPopup = {
+                masterExecutiveModeActive = false
+                applyMasterModeLayout(backdrop, popupCard)
+            },
+            onOpenGeofenceRules = { showProtectionSettingsDialog() },
+            onLockGps = { ensurePermissionsAndRun { captureAndSaveDutySpot() } },
+            onSetLatLng = { showManualLocationDialog() },
+            onOpenRoomGuard = { showCompanyRoomResidentDialog() },
+            onRunHabitAiDiag = { runLiveEnvironmentDiagnosticTest() },
+            onCheckOtaUpdate = { checkForOtaUpdateAutomatically(manualCheck = true) }
+        )
+        masterDashboard = dash ?: return
+        val dashView = dash.buildRootView().apply {
+            tag = "MASTER_EXEC_VIEW"
+        }
+        backdrop.addView(dashView)
+        applyMasterModeLayout(backdrop, popupCard)
+    }
+
+    private fun applyMasterModeLayout(backdrop: android.widget.FrameLayout, popupCard: View?) {
+        val dashView = backdrop.findViewWithTag<View>("MASTER_EXEC_VIEW")
+        if (BuildConfig.IS_MASTER_APP && masterExecutiveModeActive && dashView != null) {
+            backdrop.setPadding(0, 0, 0, 0)
+            backdrop.setBackgroundColor(Color.parseColor("#F4F6FB"))
+            popupCard?.visibility = View.GONE
+            dashView.visibility = View.VISIBLE
+            masterDashboard?.renderCurrentTab()
+        } else {
+            val p = dp(14)
+            backdrop.setPadding(p, p, p, p)
+            backdrop.setBackgroundColor(Color.parseColor("#66090D16"))
+            dashView?.visibility = View.GONE
+            popupCard?.visibility = View.VISIBLE
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        ShiftBoundaryAlarmReceiver.scheduleNextBoundaryPulse(this)
+        if (GeofenceHelper.hasRequiredLocationPermissions(this)) {
+            if (!isDeviceLocationEnabled()) {
+                if (!hasTriggeredWorkerAutoSetup) {
+                    hasTriggeredWorkerAutoSetup = true
+                    promptEnableDeviceGpsSwitch()
+                }
+            } else {
+                reRegisterGeofenceIfConfigured()
+                probeLiveDistanceRadar()
+                if (!BuildConfig.IS_MASTER_APP && !store.getConfig().isSet && !hasTriggeredWorkerAutoSetup) {
+                    hasTriggeredWorkerAutoSetup = true
+                    captureAndSaveDutySpot()
+                }
+            }
+        } else if (!BuildConfig.IS_MASTER_APP && !hasTriggeredWorkerAutoSetup) {
+            hasTriggeredWorkerAutoSetup = true
+            ensurePermissionsAndRun {
+                promptEnableDeviceGpsSwitch {
+                    if (!store.getConfig().isSet) {
+                        captureAndSaveDutySpot()
+                    }
+                }
+            }
+        }
+        FirebaseSyncManager.get(this).registerUiSyncListener(uiSyncCallback)
+        FirebaseSyncManager.get(this).startRealtimeListener()
+        checkForOtaUpdateAutomatically()
+        refreshAll()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        FirebaseSyncManager.get(this).stopRealtimeListener()
+        FirebaseSyncManager.get(this).unregisterUiSyncListener(uiSyncCallback)
+    }
+
+    private fun checkForOtaUpdateAutomatically(manualCheck: Boolean = false) {
+        AutoUpdateManager.checkForUpdate(
+            this,
+            onUpdateAvailable = { info ->
+                pendingOtaInfo = info
+                refreshAll()
+                if (manualCheck || !hasPromptedOtaThisSession) {
+                    hasPromptedOtaThisSession = true
+                    AutoUpdateManager.showUpdateDialog(this, info)
+                }
+            },
+            onNoUpdate = {
+                if (manualCheck) {
+                    Toast.makeText(
+                        this,
+                        "App is up to date (v${BuildConfig.VERSION_NAME})",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        )
+    }
+
+    /**
+     * Compact popup menu for Worker App so the Worker App NEVER expands into a full-screen interface.
+     */
+    private fun showWorkerQuickSetupDialog() {
+        val dutyPrefs = getSharedPreferences("auto_hajri_pro_prefs", Context.MODE_PRIVATE)
+        if (!BuildConfig.IS_MASTER_APP && dutyPrefs.getBoolean("worker_settings_locked_by_master", false)) {
+            Toast.makeText(
+                this,
+                "🔒 Aapki GPS aur Attendance settings Master Admin ne set aur lock kar di hain (100% Automatic).",
+                Toast.LENGTH_LONG
+            ).show()
+            checkForOtaUpdateAutomatically(manualCheck = true)
+            return
+        }
+        val cfg = store.getConfig()
+        val locStatus = if (cfg.isSet) {
+            String.format(Locale.US, "Locked (%.5f, %.5f)", cfg.lat, cfg.lng)
+        } else {
+            "Not Set Yet"
+        }
+        val roomMode = CompanyRoomGuard.modeDisplayName(this)
+        val prof = FirebaseSyncManager.get(this).getLocalProfile()
+        val items = arrayOf(
+            "📍 Lock Work Floor GPS ($locStatus)",
+            "👤 Profile: ${prof.name} (${prof.companyName.ifBlank { "Set Company" }})",
+            "🏠 Living in Company Room? ($roomMode)",
+            "🧭 Enter Company Lat / Lng Coordinates",
+            "🛡 Enable 24x7 Battery Doze Shield",
+            "⬇ Check for App Update (v${BuildConfig.VERSION_NAME})"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("Auto Hajri Quick Setup")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> ensurePermissionsAndRun { captureAndSaveDutySpot() }
+                    1 -> SmartOnboardingDialog.showSmartProfileOnboardingIfNeeded(this, store, forceEdit = true) { refreshAll() }
+                    2 -> showCompanyRoomResidentDialog()
+                    3 -> showManualLocationDialog()
+                    4 -> requestBatteryOptimizationWhitelistIfNeeded(forcePrompt = true)
+                    5 -> checkForOtaUpdateAutomatically(manualCheck = true)
+                }
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    /**
+     * Solves false hajri / false Double PP for workers who live inside the company room/quarters.
+     */
+    @SuppressLint("MissingPermission")
+    private fun showCompanyRoomResidentDialog() {
+        val roomCfg = CompanyRoomGuard.getConfig(this)
+        val roomPinText = if (roomCfg.hasRoomPin) {
+            String.format(Locale.US, "Locked (%.5f, %.5f)", roomCfg.roomLat, roomCfg.roomLng)
+        } else {
+            "Not Set"
+        }
+        val options = arrayOf(
+            "🎙 Smart AI Mode: 3s Mic Machine-Noise FFT + 4 Physics Sensors (Auto Both Shifts)",
+            "☀ Company Room Resident: Day Shift Only + AI Mic Guard (Ignore Night Sleep)",
+            "☾ Company Room Resident: Night Shift Only + AI Mic Guard (Ignore Day Sleep)",
+            "🏠 Lock Current GPS as My Company Room (Rest Ignore Spot: $roomPinText)",
+            "🔬 Run Live 3-Second Machine Noise & Room Physics Test Now",
+            "🚶 Outside Commuter (Standard GPS Only — No Room Filter)"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("🏠 Company Room & Machine-Noise AI Shield")
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> {
+                        ensurePermissionsAndRun {
+                            CompanyRoomGuard.setResidentMode(this, CompanyRoomGuard.MODE_RESIDENT_SMART_AI)
+                            Toast.makeText(this, "🎙 Smart AI Machine-Noise FFT + Physics Room Guard Activated!", Toast.LENGTH_LONG).show()
+                            refreshAll()
+                        }
+                    }
+                    1 -> {
+                        ensurePermissionsAndRun {
+                            CompanyRoomGuard.setResidentMode(this, CompanyRoomGuard.MODE_RESIDENT_DAY_ONLY)
+                            Toast.makeText(this, "☀ Day-Only + AI Mic Guard Active: Night sleep in room ignored!", Toast.LENGTH_LONG).show()
+                            refreshAll()
+                        }
+                    }
+                    2 -> {
+                        ensurePermissionsAndRun {
+                            CompanyRoomGuard.setResidentMode(this, CompanyRoomGuard.MODE_RESIDENT_NIGHT_ONLY)
+                            Toast.makeText(this, "☾ Night-Only + AI Mic Guard Active: Day sleep in room ignored!", Toast.LENGTH_LONG).show()
+                            refreshAll()
+                        }
+                    }
+                    3 -> {
+                        ensurePermissionsAndRun {
+                            val fused = LocationServices.getFusedLocationProviderClient(this)
+                            fused.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
+                                .addOnSuccessListener { loc ->
+                                    if (loc != null) {
+                                        CompanyRoomGuard.saveRoomExclusionSpot(this, loc.latitude, loc.longitude, 28f)
+                                        if (CompanyRoomGuard.getConfig(this).mode == CompanyRoomGuard.MODE_NORMAL_COMMUTER) {
+                                            CompanyRoomGuard.setResidentMode(this, CompanyRoomGuard.MODE_RESIDENT_SMART_AI)
+                                        }
+                                        Toast.makeText(
+                                            this,
+                                            "🏠 Company Room Rest Spot Locked + AI Mic Guard enabled!",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                        refreshAll()
+                                    } else {
+                                        Toast.makeText(this, "Could not read Room GPS. Step near room window and retry.", Toast.LENGTH_LONG).show()
+                                    }
+                                }
+                        }
+                    }
+                    4 -> {
+                        ensurePermissionsAndRun {
+                            runLiveEnvironmentDiagnosticTest()
+                        }
+                    }
+                    5 -> {
+                        CompanyRoomGuard.setResidentMode(this, CompanyRoomGuard.MODE_NORMAL_COMMUTER)
+                        CompanyRoomGuard.clearRoomExclusionSpot(this)
+                        Toast.makeText(this, "Standard Outside Commuter Mode active", Toast.LENGTH_SHORT).show()
+                        refreshAll()
+                    }
+                }
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun runLiveEnvironmentDiagnosticTest() {
+        Toast.makeText(this, "🧠 Analyzing 10-Sensor Personal Habit & Work Cluster…", Toast.LENGTH_SHORT).show()
+        SHARED_BG_EXECUTOR.execute {
+            val res = WorkEnvironmentClassifier.analyzeEnvironment(this, store, null)
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                val verdict = if (res.isWorkFloorConfirmed) "✅ PERSONAL WORK CLUSTER CONFIRMED" else "🛌 PERSONAL ROOM / REST CLUSTER DETECTED"
+                val msg = "$verdict\n" +
+                    "Contrastive Score: ${res.score} / 100 (Pass >= ${WorkEnvironmentClassifier.PASS_THRESHOLD})\n" +
+                    String.format(Locale.US, "• Work Cluster Match: %.0f%% | Room Cluster Match: %.0f%%\n", res.workClusterSimilarity * 100.0, res.restClusterSimilarity * 100.0) +
+                    "• Top Auto-Learned Sensor Weights: ${res.topDiscriminantSensors}\n" +
+                    "• Relocation Spike: ${if (res.relocationSpikeDetected) "YES (Entered Floor)" else "Steady"}\n" +
+                    String.format(Locale.US, "• Motor EM Field: %.1f µT (Jitter %.2f µT)\n", res.magneticMicroTesla, res.magneticJitter) +
+                    String.format(Locale.US, "• Posture Tilt: %.1f° | Floor Vib RMS: %.3f m/s²\n", res.tiltDegrees, res.vibrationRms) +
+                    String.format(Locale.US, "• Light: %.0f lux | Pocket: %s | Temp: %.1f°C (%s)", res.lightLux, if (res.isInPocketProximity) "IN POCKET" else "OPEN", res.batteryTempC, if (res.isCharging) "Charging" else "Battery")
+
+                AlertDialog.Builder(this)
+                    .setTitle("🧠 Per-Worker Adaptive Habit AI Report")
+                    .setMessage(msg)
+                    .setPositiveButton("OK", null)
+                    .show()
+            }
+        }
+    }
+
+    private fun toggleDeveloperDrawer() {
+        val devBox = findViewById<View>(R.id.devOptionsContainer)
+        val show = devBox.visibility != View.VISIBLE
+        manualDeveloperToggle = show
+        applyDeveloperVisibility(show)
+        if (show && BuildConfig.IS_MASTER_APP) {
+            refreshMasterInstallAnalytics(showToast = false)
+        }
+        val msg = when {
+            !show -> "Clean Calendar Mode Active"
+            BuildConfig.IS_MASTER_APP -> "👑 Master Console & Live Install Tracker Unlocked"
+            else -> "Duty GPS Setup Unlocked"
+        }
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun applyDeveloperVisibility(show: Boolean) {
+        val isMaster = BuildConfig.IS_MASTER_APP
+        // Worker App NEVER opens full screen automatically; ONLY opens when "Auto Hajri" is tapped 5 times
+        val vis = if (show) View.VISIBLE else View.GONE
+        val masterVis = if (show && isMaster) View.VISIBLE else View.GONE
+        findViewById<View>(R.id.devOptionsContainer).visibility = vis
+        findViewById<View>(R.id.llHeaderRadarStrip).visibility = vis
+        findViewById<View>(R.id.tvGuardianHealth).visibility = vis
+        findViewById<View>(R.id.cardMasterAnalytics).visibility = masterVis
+        findViewById<View>(R.id.btnProtectionSettings).visibility = masterVis
+    }
+
+    private fun bindMasterInstallStats(stats: MasterInstallStats) {
+        if (!BuildConfig.IS_MASTER_APP) return
+        findViewById<TextView>(R.id.tvMasterUniqueInstalls).text = stats.workerUniqueInstalls.toString()
+        findViewById<TextView>(R.id.tvMasterActiveToday).text = stats.activeToday.toString()
+        findViewById<TextView>(R.id.tvMasterGithubDownloads).text = stats.githubTotalDownloads.toString()
+        val liveTag = findViewById<TextView>(R.id.tvMasterLiveBadge)
+        liveTag.text = if (stats.isLive) "● LIVE CLOUD" else "● CACHED"
+        findViewById<TextView>(R.id.tvMasterSyncStatus).text =
+            "All Phones (Master+Worker): ${stats.totalUniqueInstalls}  •  Worker APK DLs: ${stats.githubWorkerDownloads}  •  Synced: ${stats.lastSyncedTime}"
+    }
+
+    private fun refreshMasterInstallAnalytics(showToast: Boolean = false) {
+        if (!BuildConfig.IS_MASTER_APP) return
+        bindMasterInstallStats(InstallTelemetryManager.getCachedStats(this))
+        findViewById<TextView>(R.id.tvMasterLiveBadge).text = "↻ SYNCING…"
+        InstallTelemetryManager.fetchMasterInstallStats(this) { freshStats ->
+            bindMasterInstallStats(freshStats)
+            if (showToast) {
+                Toast.makeText(
+                    this,
+                    "Live Installs: ${freshStats.workerUniqueInstalls} Workers | ${freshStats.githubTotalDownloads} GitHub Downloads",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    private fun shareWorkerApkDownloadLink() {
+        val shareText = "Auto Hajri Pro (100% Automatic GPS Attendance App) yahan se download aur install karein:\n" +
+            InstallTelemetryManager.WORKER_APK_DIRECT_URL
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, "Auto Hajri Pro Worker APK")
+            putExtra(Intent.EXTRA_TEXT, shareText)
+        }
+        startActivity(Intent.createChooser(intent, "Share Worker APK Link via"))
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    @SuppressLint("BatteryLife")
+    private fun requestBatteryOptimizationWhitelistIfNeeded(forcePrompt: Boolean = false) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            if (!GuardianEngine.isIgnoringBatteryOptimizations(this)) {
+                try {
+                    val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                        data = Uri.parse("package:$packageName")
+                    }
+                    startActivity(intent)
+                } catch (_: Exception) {
+                    if (forcePrompt) {
+                        runCatching {
+                            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                        }
+                    }
+                }
+            } else if (forcePrompt) {
+                Toast.makeText(this, "Battery Doze Shield is already active (Unrestricted)!", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun isDeviceLocationEnabled(): Boolean {
+        val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return false
+        return runCatching {
+            lm.isProviderEnabled(LocationManager.GPS_PROVIDER) ||
+                lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+        }.getOrDefault(false)
+    }
+
+    private fun promptEnableDeviceGpsSwitch(onAlreadyOn: (() -> Unit)? = null) {
+        val req = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 10_000L).build()
+        val settingsReq = LocationSettingsRequest.Builder()
+            .addLocationRequest(req)
+            .setAlwaysShow(true)
+            .build()
+        LocationServices.getSettingsClient(this)
+            .checkLocationSettings(settingsReq)
+            .addOnSuccessListener {
+                onAlreadyOn?.invoke()
+            }
+            .addOnFailureListener { ex ->
+                if (ex is ResolvableApiException) {
+                    runCatching {
+                        gpsEnableLauncher.launch(IntentSenderRequest.Builder(ex.resolution).build())
+                    }
+                } else {
+                    runCatching {
+                        startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+                    }
+                }
+            }
+    }
+
+    private fun ensurePermissionsAndRun(onReady: () -> Unit) {
+        afterPermissionAction = onReady
+        val perms = mutableListOf(
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        )
+        val missing = perms.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isEmpty()) {
+            continuePermissionFlow()
+        } else {
+            foregroundPermsLauncher.launch(missing.toTypedArray())
+        }
+    }
+
+    private fun continuePermissionFlow() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val backgroundGranted = ContextCompat.checkSelfPermission(
+                this, Manifest.permission.ACCESS_BACKGROUND_LOCATION
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!backgroundGranted) {
+                backgroundPermLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+                return
+            }
+        }
+        val action = afterPermissionAction
+        afterPermissionAction = null
+        action?.invoke()
+    }
+
+    private fun reRegisterGeofenceIfConfigured() {
+        val cfg = store.getConfig()
+        if (cfg.isSet) {
+            GeofenceHelper.registerDutyGeofence(
+                this, cfg.lat, cfg.lng, cfg.radiusMeters, cfg.dwellMinutes
+            ) {
+                refreshAll()
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun probeLiveDistanceRadar() {
+        val cfg = store.getConfig()
+        if (!cfg.isSet) return
+        val hasFine = ContextCompat.checkSelfPermission(
+            this, Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasFine) return
+
+        val fused = LocationServices.getFusedLocationProviderClient(this)
+        fused.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
+            .addOnSuccessListener { loc ->
+                if (loc != null) {
+                    bgEvalExecutor.execute {
+                        val wifiMatched = WifiAnchorHelper.isConnectedToAnchoredWifi(this)
+                        val rawDist = store.calculateDistanceMeters(loc.latitude, loc.longitude, cfg.lat, cfg.lng)
+                        val inside = ShiftPolicy.isInsideDutyZone(rawDist, loc.accuracy, cfg.radiusMeters, wifiMatched)
+                        GuardianEngine.recordValidLocationEvidence(this, loc.time, inside)
+
+                        val (marked, msg) = store.evaluateContinuousPresence(loc)
+                        if (marked) {
+                            NotificationHelper.show(this, "Auto Hajri Verified", msg)
+                        } else if (inside) {
+                            ActiveDwellVerificationWorker.scheduleAfterEnter(this, cfg.dwellMinutes)
+                        }
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                refreshAll()
+                            }
+                        }
+                    }
+                }
+            }
+    }
+
+    /**
+     * Fix 3: Relaxed indoor GPS accuracy limit (up to 200m) + balanced-power fallback
+     * so locking work location inside a metal factory shed or office never fails.
+     */
+    @SuppressLint("MissingPermission")
+    private fun captureAndSaveDutySpot() {
+        Toast.makeText(this, "Locking your Work Location + Indoor Wi-Fi Anchor…", Toast.LENGTH_SHORT).show()
+        val fused = LocationServices.getFusedLocationProviderClient(this)
+        fused.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
+            .addOnSuccessListener { loc ->
+                if (loc != null && loc.accuracy > 0f && loc.accuracy <= 200f) {
+                    commitCapturedWorkLocation(loc.latitude, loc.longitude)
+                } else {
+                    fused.getCurrentLocation(Priority.PRIORITY_BALANCED_POWER_ACCURACY, null)
+                        .addOnSuccessListener { fallbackLoc ->
+                            if (fallbackLoc != null && fallbackLoc.accuracy > 0f && fallbackLoc.accuracy <= 250f) {
+                                commitCapturedWorkLocation(fallbackLoc.latitude, fallbackLoc.longitude)
+                            } else {
+                                Toast.makeText(
+                                    this,
+                                    "GPS signal weak indoors. Use 'Set Lat / Lng' or step near a gate.",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
+                }
+            }
+    }
+
+    private fun commitCapturedWorkLocation(lat: Double, lng: Double) {
+        val cfg = store.getConfig()
+        GeofenceHelper.registerDutyGeofence(
+            this, lat, lng, cfg.radiusMeters, cfg.dwellMinutes,
+            persistNewWorkLocation = true
+        ) { registered ->
+            if (registered) {
+                store.saveLastRadarCheck(0f, true)
+                ActiveDwellVerificationWorker.scheduleAfterEnter(this, cfg.dwellMinutes)
+                requestBatteryOptimizationWhitelistIfNeeded()
+                refreshAll()
+                Toast.makeText(
+                    this,
+                    "Work location & Dual-Geofence locked! Zero-Fail Guardian V8.4 active.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            } else {
+                store.saveDutyLocation(lat, lng, cfg.radiusMeters)
+                store.saveLastRadarCheck(0f, true)
+                refreshAll()
+                Toast.makeText(
+                    this,
+                    "Location saved! Ensure phone Location is ON for background geofencing.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    /**
+     * Fix 2A: Restored Manual Lat/Lng Coordinates Dialog.
+     */
+    private fun showManualLocationDialog() {
+        val cfg = store.getConfig()
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22), dp(14), dp(22), dp(8))
+        }
+        val etLat = EditText(this).apply {
+            hint = "Company Latitude (e.g. 21.39743)"
+            if (cfg.isSet) setText(cfg.lat.toString())
+        }
+        val etLng = EditText(this).apply {
+            hint = "Company Longitude (e.g. 72.93959)"
+            if (cfg.isSet) setText(cfg.lng.toString())
+        }
+        layout.addView(etLat)
+        layout.addView(etLng)
+
+        AlertDialog.Builder(this)
+            .setTitle("Configure Duty Zone Coordinates")
+            .setMessage("Google Maps se apni company/plant ke exact Lat & Lng daalein:")
+            .setView(layout)
+            .setPositiveButton("Lock Coordinates") { _, _ ->
+                val lat = etLat.text.toString().trim().toDoubleOrNull()
+                val lng = etLng.text.toString().trim().toDoubleOrNull()
+                if (lat == null || lng == null || !lat.isFinite() || !lng.isFinite() ||
+                    lat !in -90.0..90.0 || lng !in -180.0..180.0) {
+                    Toast.makeText(this, "Valid Latitude (-90..90) aur Longitude (-180..180) daalein", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                store.saveDutyLocation(lat, lng, cfg.radiusMeters)
+                ensurePermissionsAndRun {
+                    GeofenceHelper.registerDutyGeofence(
+                        this, lat, lng, cfg.radiusMeters, cfg.dwellMinutes,
+                        persistNewWorkLocation = true
+                    ) {
+                        probeLiveDistanceRadar()
+                        refreshAll()
+                    }
+                }
+                refreshAll()
+                Toast.makeText(this, "Company Duty Coordinates Locked!", Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton("🏠 Company Room Mode") { _, _ ->
+                showCompanyRoomResidentDialog()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    /**
+     * Fix 2B: Restored Anti-False Hajri Dwell Time, Radius & Weekly Off Day Configuration Dialog.
+     */
+    private fun showProtectionSettingsDialog() {
+        val cfg = store.getConfig()
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22), dp(14), dp(22), dp(8))
+        }
+
+        val tvDwell = TextView(this).apply {
+            text = "Min Continuous Stay (Anti-False Hajri Filter):"
+            setTypeface(null, Typeface.BOLD)
+        }
+        val dwellOptions = listOf(10, 15, 20, 30, 45)
+        val spDwell = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@MainActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                dwellOptions.map { "$it Minutes (Short visit ignored)" }
+            )
+            setSelection(dwellOptions.indexOf(cfg.dwellMinutes).coerceAtLeast(1))
+        }
+
+        val tvRad = TextView(this).apply {
+            text = "Company Core Geofence Radius:"
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, dp(12), 0, 0)
+        }
+        val radOptions = listOf(100f, 150f, 200f, 300f, 500f)
+        val spRad = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@MainActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                radOptions.map { "${it.toInt()} Meters (+85% Indoor Buffer)" }
+            )
+            setSelection(radOptions.indexOf(cfg.radiusMeters).coerceAtLeast(1))
+        }
+
+        val tvOff = TextView(this).apply {
+            text = "Weekly Off Day (No Auto-Absent):"
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, dp(12), 0, 0)
+        }
+        val days = listOf("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
+        val dayConsts = listOf(
+            Calendar.SUNDAY, Calendar.MONDAY, Calendar.TUESDAY, Calendar.WEDNESDAY,
+            Calendar.THURSDAY, Calendar.FRIDAY, Calendar.SATURDAY
+        )
+        val spOff = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, days)
+            setSelection(dayConsts.indexOf(cfg.weekOffDay).coerceAtLeast(0))
+        }
+
+        layout.addView(tvDwell)
+        layout.addView(spDwell)
+        layout.addView(tvRad)
+        layout.addView(spRad)
+        layout.addView(tvOff)
+        layout.addView(spOff)
+
+        AlertDialog.Builder(this)
+            .setTitle("Anti-False Hajri & Shift Protection")
+            .setView(layout)
+            .setPositiveButton("Save Rules") { _, _ ->
+                val newDwell = dwellOptions[spDwell.selectedItemPosition]
+                val newRad = radOptions[spRad.selectedItemPosition]
+                val newOff = dayConsts[spOff.selectedItemPosition]
+                store.saveProtectionRules(newRad, newDwell, newOff)
+                if (cfg.isSet) {
+                    GeofenceHelper.registerDutyGeofence(this, cfg.lat, cfg.lng, newRad, newDwell)
+                }
+                refreshAll()
+                Toast.makeText(this, "Protection rules updated!", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun refreshAll() {
+        val cfg = store.getConfig()
+        val hasPerms = GeofenceHelper.hasRequiredLocationPermissions(this)
+        val guardianHealth = GuardianEngine.health(this)
+        val (activeShift, dutyDate) = store.resolveShiftAndDutyDate()
+
+        // Always open as compact floating 3-row pop-up card by default (never auto-expand full screen!)
+        val showDev = if (BuildConfig.IS_MASTER_APP) (manualDeveloperToggle ?: false) else false
+        applyDeveloperVisibility(showDev)
+        if (BuildConfig.IS_MASTER_APP) {
+            bindMasterInstallStats(InstallTelemetryManager.getCachedStats(this))
+        }
+
+        val btnBatteryShield = findViewById<MaterialButton>(R.id.btnBatteryShield)
+        btnBatteryShield.visibility = if (guardianHealth.batteryUnrestricted) View.GONE else View.VISIBLE
+
+        val healthText = when (guardianHealth.state) {
+            "MONITORING_READY" -> "Guardian V8.4 · Dual-Fence + Doze Alarms Ready"
+            "PERMISSION_REQUIRED" -> "Guardian V8.4 · Background location permission required"
+            "LOCATION_DISABLED" -> "Guardian V8.4 · Phone location is disabled"
+            "BATTERY_OPTIMIZED" -> "Guardian V8.4 · Tap 'Enable Doze Shield' below for 24x7 reliability"
+            "GEOFENCE_NOT_CONFIRMED" -> "Guardian V8.4 · Geofence registration needs attention"
+            "GUARDIAN_DELAYED" -> "Guardian V8.4 · Background work delayed by Android"
+            "CLOCK_REVIEW_REQUIRED" -> "Guardian V8.4 · Device clock changed · attendance dates need review"
+            else -> "Guardian V8.4 · Zero-Fail Multi-Signal Engine Active"
+        }
+        val guardianHealthView = findViewById<TextView>(R.id.tvGuardianHealth)
+        if (OemBatteryHelper.isAggressiveOem() && !OemBatteryHelper.isIgnoringBatteryOptimizations(this)) {
+            guardianHealthView.setOnClickListener {
+                runCatching { startActivity(OemBatteryHelper.buildBatteryWhitelistIntent(this)) }
+                Toast.makeText(this, OemBatteryHelper.oemAutostartHint(), Toast.LENGTH_LONG).show()
+            }
+        }
+        val evidenceState = GuardianEngine.presenceState(this, dutyDate, activeShift).name.replace('_', ' ')
+        guardianHealthView.text = "$healthText · Evidence: $evidenceState"
+        guardianHealthView.setOnClickListener {
+            if (guardianHealth.state == "CLOCK_REVIEW_REQUIRED") {
+                AlertDialog.Builder(this)
+                    .setTitle("Check device date and time")
+                    .setMessage("The phone clock changed unexpectedly. Check that automatic date, time and time zone are correct. The affected dates will remain marked as incomplete even after you acknowledge this warning.")
+                    .setNegativeButton("Not yet", null)
+                    .setPositiveButton("I checked the clock") { _, _ ->
+                        GuardianEngine.acknowledgeClockIntegrityReview(this)
+                        refreshAll()
+                    }
+                    .show()
+            } else if (guardianHealth.state == "BATTERY_OPTIMIZED") {
+                requestBatteryOptimizationWhitelistIfNeeded(forcePrompt = true)
+            }
+        }
+
+        val shiftText = if (activeShift == "DAY") {
+            "Active Shift: Day (08:00 – 20:00) · Auto-Detect"
+        } else {
+            "Active Shift: Night (20:00 – 08:00) · Auto-Detect"
+        }
+        findViewById<TextView>(R.id.tvActiveShiftBanner).text = shiftText
+
+        val gpsOn = isDeviceLocationEnabled()
+        val tvGuardBadge = findViewById<TextView>(R.id.tvAutoGuardBadge)
+        val ota = pendingOtaInfo
+        when {
+            ota != null && !BuildConfig.IS_MASTER_APP -> {
+                tvGuardBadge.text = "⬇ UPDATE v${ota.versionName}"
+                tvGuardBadge.setBackgroundResource(R.drawable.bg_pill_indigo)
+                tvGuardBadge.setTextColor(Color.parseColor("#3730A3"))
+            }
+            !gpsOn -> {
+                tvGuardBadge.text = "⚠ GPS OFF"
+                tvGuardBadge.setBackgroundResource(R.drawable.bg_pill_rose)
+                tvGuardBadge.setTextColor(Color.parseColor("#9F1239"))
+            }
+            !hasPerms -> {
+                tvGuardBadge.text = "⚠ ALLOW GPS"
+                tvGuardBadge.setBackgroundResource(R.drawable.bg_pill_rose)
+                tvGuardBadge.setTextColor(Color.parseColor("#9F1239"))
+            }
+            !cfg.isSet -> {
+                tvGuardBadge.text = "📍 SET COMPANY"
+                tvGuardBadge.setBackgroundResource(R.drawable.bg_pill_amber)
+                tvGuardBadge.setTextColor(Color.parseColor("#92400E"))
+            }
+            !guardianHealth.batteryUnrestricted -> {
+                tvGuardBadge.text = "⚡ BATTERY"
+                tvGuardBadge.setBackgroundResource(R.drawable.bg_pill_amber)
+                tvGuardBadge.setTextColor(Color.parseColor("#92400E"))
+            }
+            else -> {
+                if (BuildConfig.IS_MASTER_APP) {
+                    tvGuardBadge.text = "👑 MASTER"
+                    tvGuardBadge.setBackgroundResource(R.drawable.bg_pill_indigo)
+                    tvGuardBadge.setTextColor(Color.parseColor("#3730A3"))
+                } else {
+                    tvGuardBadge.text = "● AUTO"
+                    tvGuardBadge.setBackgroundResource(R.drawable.bg_pill_emerald)
+                    tvGuardBadge.setTextColor(Color.parseColor("#047857"))
+                }
+            }
+        }
+
+        val (lastDist, insideZone, radarTime) = store.getLastRadarSummary()
+        val tvRadarStrip = findViewById<TextView>(R.id.tvLiveRadarStrip)
+        val tvZoneBadge = findViewById<TextView>(R.id.tvZoneDistanceBadge)
+        if (cfg.isSet && lastDist >= 0f) {
+            val distText = if (lastDist < 1000f) "${lastDist.toInt()}m eff. distance"
+            else String.format(Locale.US, "%.1f km from Duty Center", lastDist / 1000f)
+            val zoneState = if (insideZone) "INSIDE DUTY ZONE" else "OUTSIDE ZONE"
+            tvRadarStrip.text = "$zoneState · $distText ($radarTime)"
+            tvZoneBadge.text = if (insideZone) "IN ZONE (${lastDist.toInt()}m)" else "OUT (${lastDist.toInt()}m)"
+            tvZoneBadge.setBackgroundResource(if (insideZone) R.drawable.bg_pill_emerald else R.drawable.bg_pill_slate)
+            tvZoneBadge.setTextColor(Color.parseColor(if (insideZone) "#047857" else "#475569"))
+        } else {
+            tvRadarStrip.text = "Zero-Fail V8.4 Engine · Indoor GPS + Shift Boundary Alarms"
+            tvZoneBadge.text = "V8.4 RADAR"
+        }
+
+        val displayDate = SimpleDateFormat("EEE, dd MMM yyyy", Locale.US).format(Date())
+        findViewById<TextView>(R.id.tvTodayDate).text = "$displayDate  •  Duty Date: $dutyDate"
+
+        val rec = store.getRecord(dutyDate)
+        val tvStatus = findViewById<TextView>(R.id.tvTodayStatus)
+        val tvDetail = findViewById<TextView>(R.id.tvTodayDetail)
+        val tvBadge = findViewById<TextView>(R.id.tvTodayTagBadge)
+        val tvDayShift = findViewById<TextView>(R.id.tvDayShiftStatus)
+        val tvNightShift = findViewById<TextView>(R.id.tvNightShiftStatus)
+        val boxDay = findViewById<LinearLayout>(R.id.boxDayShift)
+        val boxNight = findViewById<LinearLayout>(R.id.boxNightShift)
+
+        when (rec?.status) {
+            "WORKING" -> {
+                tvStatus.text = "Working… (12H Shift in Progress)"
+                tvStatus.setTextColor(Color.parseColor("#0284C7"))
+                tvDetail.text = rec.note
+                tvBadge.text = "WORKING ⏳"
+                tvBadge.setBackgroundResource(R.drawable.bg_pill_amber)
+                tvBadge.setTextColor(Color.parseColor("#92400E"))
+            }
+            "WORKING_DOUBLE" -> {
+                tvStatus.text = "Working Double Duty… (P + ⏳)"
+                tvStatus.setTextColor(Color.parseColor("#D97706"))
+                tvDetail.text = rec.note
+                tvBadge.text = "P + WORKING ⏳"
+                tvBadge.setBackgroundResource(R.drawable.bg_pill_indigo)
+                tvBadge.setTextColor(Color.parseColor("#3730A3"))
+            }
+            "DOUBLE" -> {
+                tvStatus.text = "Double Hajri Verified (PP)"
+                tvStatus.setTextColor(Color.parseColor("#4F46E5"))
+                tvDetail.text = "Day (08–20) + Night (20–08) continuous double duty auto-recorded!"
+                tvBadge.text = "DOUBLE PP"
+                tvBadge.setBackgroundResource(R.drawable.bg_pill_indigo)
+                tvBadge.setTextColor(Color.parseColor("#3730A3"))
+            }
+            "SHIFT_CHANGE" -> {
+                tvStatus.text = "Shift Change Verified (⇄)"
+                tvStatus.setTextColor(Color.parseColor("#D97706"))
+                tvDetail.text = rec.note
+                tvBadge.text = "SHIFT CHANGE"
+                tvBadge.setBackgroundResource(R.drawable.bg_pill_amber)
+                tvBadge.setTextColor(Color.parseColor("#92400E"))
+            }
+            "PRESENT" -> {
+                tvStatus.text = "Hajri Verified (Present)"
+                tvStatus.setTextColor(Color.parseColor("#059669"))
+                tvDetail.text = rec.note
+                tvBadge.text = "PRESENT ✓"
+                tvBadge.setBackgroundResource(R.drawable.bg_pill_emerald)
+                tvBadge.setTextColor(Color.parseColor("#047857"))
+            }
+            "ABSENT" -> {
+                tvStatus.text = "Auto Absent Marked"
+                tvStatus.setTextColor(Color.parseColor("#E11D48"))
+                tvDetail.text = rec.note
+                tvBadge.text = "ABSENT ✕"
+                tvBadge.setBackgroundResource(R.drawable.bg_pill_rose)
+                tvBadge.setTextColor(Color.parseColor("#9F1239"))
+            }
+            else -> {
+                tvStatus.text = if (cfg.isSet) "Awaiting Duty Zone Dwell" else "Set Company GPS First"
+                tvStatus.setTextColor(Color.parseColor("#0F172A"))
+                tvDetail.text = "Company zone (${cfg.radiusMeters.toInt()}m + Indoor Buffer) mein ${cfg.dwellMinutes} min rukne par hajri apne aap lagegi. <35m short visit aur meal break duplicate blocked hain."
+                tvBadge.text = if (activeShift == "DAY") "DAY WINDOW" else "NIGHT WINDOW"
+                tvBadge.setBackgroundResource(R.drawable.bg_pill_slate)
+                tvBadge.setTextColor(Color.parseColor("#475569"))
+            }
+        }
+
+        if (rec?.dayMarked == true) {
+            tvDayShift.text = "✓ In @ ${rec.dayTime}"
+            tvDayShift.setTextColor(Color.parseColor("#047857"))
+            boxDay.setBackgroundResource(R.drawable.bg_shift_panel_active)
+        } else {
+            tvDayShift.text = if (activeShift == "DAY") "Waiting Dwell..." else "Not Marked"
+            tvDayShift.setTextColor(Color.parseColor("#64748B"))
+            boxDay.setBackgroundResource(R.drawable.bg_shift_panel)
+        }
+
+        if (rec?.nightMarked == true) {
+            tvNightShift.text = "✓ In @ ${rec.nightTime}"
+            tvNightShift.setTextColor(Color.parseColor("#047857"))
+            boxNight.setBackgroundResource(R.drawable.bg_shift_panel_active)
+        } else {
+            tvNightShift.text = if (activeShift == "NIGHT") "Waiting Dwell..." else "Not Marked"
+            tvNightShift.setTextColor(Color.parseColor("#64748B"))
+            boxNight.setBackgroundResource(R.drawable.bg_shift_panel)
+        }
+
+        val tvLoc = findViewById<TextView>(R.id.tvDutyLocation)
+        tvLoc.text = if (cfg.isSet) {
+            val wifiAnchored = if (WifiAnchorHelper.isConnectedToAnchoredWifi(this)) " · Wi-Fi Anchored" else ""
+            String.format(
+                Locale.US,
+                "Work location locked · %.5f, %.5f · %dm Core / %dm Buffer%s",
+                cfg.lat,
+                cfg.lng,
+                cfg.radiusMeters.toInt(),
+                (cfg.radiusMeters * 1.85f).toInt(),
+                wifiAnchored
+            )
+        } else {
+            "Work location is not set. Tap 'Lock Current GPS' or 'Set Lat / Lng' below."
+        }
+
+        val dayNames = mapOf(
+            Calendar.SUNDAY to "Sunday", Calendar.MONDAY to "Monday",
+            Calendar.TUESDAY to "Tuesday", Calendar.WEDNESDAY to "Wednesday",
+            Calendar.THURSDAY to "Thursday", Calendar.FRIDAY to "Friday",
+            Calendar.SATURDAY to "Saturday"
+        )
+        findViewById<TextView>(R.id.tvRuleSummary).text =
+            "Dwell: ${cfg.dwellMinutes}m + Active Timer · <35m Short-Visit Reversal: ON · Rollover Alarms: 08:02/20:02 · Off: ${dayNames[cfg.weekOffDay] ?: "Sunday"}"
+
+        renderCalendar()
+        masterDashboard?.syncInMemoryWorkersAndRender()
+        AutoHajriForegroundService.syncLiveNotification(this)
+    }
+
+    /**
+     * Zero-Overlap 2-Layer Calendar Grid Renderer:
+     * Each date cell is a dedicated vertical LinearLayout with:
+     *  - Top TextView: Single-line Date Number (1..31) with includeFontPadding=false
+     *  - Bottom TextView: Single-line Status Mark ("✓", "2x", "⇄", "✕", "WO", "·") with includeFontPadding=false
+     * This guarantees date numbers and status ticks NEVER collide or wrap onto a 3rd overlapping line.
+     */
+    private fun renderCalendar() {
+        val cfg = store.getConfig()
+        val cal = Calendar.getInstance().apply {
+            clear()
+            set(viewYear, viewMonth, 1)
+        }
+        val monthTitle = SimpleDateFormat("MMMM yyyy", Locale.US).format(cal.time)
+        findViewById<TextView>(R.id.tvCalendarMonth).text = monthTitle
+
+        val monthMap = store.getMonthRecords(viewYear, viewMonth)
+        val totalUnits = monthMap.values.sumOf { it.hajriUnits() }
+        val doubleDays = monthMap.values.count { it.status == "DOUBLE" }
+        val shiftChangeDays = monthMap.values.count { it.status == "SHIFT_CHANGE" }
+        val absentDays = monthMap.values.count { it.status == "ABSENT" }
+
+        findViewById<TextView>(R.id.tvPresentCount).text = totalUnits.toString()
+        findViewById<TextView>(R.id.tvDoubleCount).text = doubleDays.toString()
+        findViewById<TextView>(R.id.tvShiftChangeCount).text = shiftChangeDays.toString()
+        findViewById<TextView>(R.id.tvAbsentCount).text = absentDays.toString()
+
+        val grid = findViewById<LinearLayout>(R.id.calendarGridContainer)
+        grid.removeAllViews()
+
+        val maxDays = cal.getActualMaximum(Calendar.DAY_OF_MONTH)
+        val todayStr = store.todayStr()
+
+        var dayNum = 1
+        val cols = 11
+        val rows = (maxDays + cols - 1) / cols
+
+        for (r in 0 until rows) {
+            val rowLayout = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                weightSum = cols.toFloat()
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { setMargins(0, dp(2), 0, dp(2)) }
+            }
+
+            for (c in 0 until cols) {
+                val cellContainer = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER
+                    minimumHeight = dp(38)
+                    setPadding(dp(1), dp(3), dp(1), dp(3))
+                    layoutParams = LinearLayout.LayoutParams(
+                        0,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        1f
+                    ).apply {
+                        setMargins(dp(1), dp(1), dp(1), dp(1))
+                    }
+                }
+
+                if (dayNum > maxDays) {
+                    cellContainer.background = null
+                } else {
+                    val d = dayNum++
+                    val dateStr = String.format(Locale.US, "%04d-%02d-%02d", viewYear, viewMonth + 1, d)
+                    val rec = monthMap[dateStr]
+
+                    val cellCal = Calendar.getInstance().apply {
+                        set(viewYear, viewMonth, d)
+                    }
+                    val isWeekOff = cellCal.get(Calendar.DAY_OF_WEEK) == cfg.weekOffDay
+
+                    val (bgColor, txtColor, mark) = when (rec?.status) {
+                        "PRESENT" -> Triple("#ECFDF5", "#047857", "P")
+                        "DOUBLE" -> Triple("#EEF2FF", "#3730A3", "PP")
+                        "WORKING" -> Triple("#E0F2FE", "#0369A1", "⏳")
+                        "WORKING_DOUBLE" -> Triple("#FEF3C7", "#B45309", "P⏳")
+                        "SHIFT_CHANGE" -> Triple("#FEF3C7", "#92400E", "⇄")
+                        "ABSENT" -> Triple("#FFE4E6", "#9F1239", "A")
+                        else -> if (isWeekOff) {
+                            Triple("#F1F5F9", "#94A3B8", "-")
+                        } else {
+                            Triple("#F8FAFC", "#475569", "·")
+                        }
+                    }
+
+                    val drawable = GradientDrawable().apply {
+                        cornerRadius = dp(8).toFloat()
+                        setColor(Color.parseColor(bgColor))
+                        if (dateStr == selectedDateStr) {
+                            setStroke(dp(2), Color.parseColor("#0F172A"))
+                        } else if (dateStr == todayStr) {
+                            setStroke(dp(2), Color.parseColor("#4F46E5"))
+                        }
+                    }
+
+                    cellContainer.background = drawable
+                    if (flipHideDatesMode) {
+                        val isRevealed = (dateStr == revealedFlipDateStr)
+                        val tvFlip = TextView(this).apply {
+                            layoutParams = LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT
+                            )
+                            gravity = Gravity.CENTER
+                            includeFontPadding = false
+                            isSingleLine = true
+                            maxLines = 1
+                            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+                            setTypeface(null, Typeface.BOLD)
+                            setTextColor(Color.parseColor(if (isRevealed) "#0F172A" else txtColor))
+                            text = if (isRevealed) d.toString() else mark
+                        }
+                        cellContainer.addView(tvFlip)
+                    } else {
+                        val tvDayNum = TextView(this).apply {
+                            layoutParams = LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT
+                            )
+                            gravity = Gravity.CENTER
+                            includeFontPadding = false
+                            isSingleLine = true
+                            maxLines = 1
+                            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+                            setTypeface(null, Typeface.BOLD)
+                            setTextColor(Color.parseColor("#0F172A"))
+                            text = d.toString()
+                        }
+
+                        val tvMark = TextView(this).apply {
+                            layoutParams = LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT
+                            )
+                            gravity = Gravity.CENTER
+                            includeFontPadding = false
+                            isSingleLine = true
+                            maxLines = 1
+                            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9.5f)
+                            setTypeface(null, Typeface.BOLD)
+                            setTextColor(Color.parseColor(txtColor))
+                            text = mark
+                        }
+
+                        cellContainer.addView(tvDayNum)
+                        cellContainer.addView(tvMark)
+                    }
+                    cellContainer.setOnClickListener {
+                        if (flipHideDatesMode) {
+                            revealedFlipDateStr = if (revealedFlipDateStr == dateStr) null else dateStr
+                        }
+                        selectedDateStr = dateStr
+                        renderCalendar()
+                        updateSelectedDateLog(dateStr, rec, isWeekOff)
+                    }
+                }
+                rowLayout.addView(cellContainer)
+            }
+            grid.addView(rowLayout)
+        }
+
+        val selParts = selectedDateStr.split("-")
+        val selIsWeekOff = if (selParts.size == 3) {
+            val sc = Calendar.getInstance().apply {
+                clear()
+                set(selParts[0].toInt(), selParts[1].toInt() - 1, selParts[2].toInt())
+            }
+            sc.get(Calendar.DAY_OF_WEEK) == cfg.weekOffDay
+        } else false
+        updateSelectedDateLog(selectedDateStr, monthMap[selectedDateStr], selIsWeekOff)
+    }
+
+    private fun updateSelectedDateLog(dateStr: String, rec: HajriRecord?, isWeekOff: Boolean) {
+        val tv = findViewById<TextView>(R.id.tvSelectedDateLog)
+        val cfg = store.getConfig()
+        val hasPerms = GeofenceHelper.hasRequiredLocationPermissions(this)
+        val gpsOn = isDeviceLocationEnabled()
+
+        if (!gpsOn) {
+            tv.setBackgroundColor(Color.parseColor("#FFE4E6"))
+            tv.setTextColor(Color.parseColor("#9F1239"))
+            tv.text = "⚠ Phone ka GPS band hai! Auto Hajri ke liye yahan 1 baar tap karke GPS chalu karein."
+            tv.setOnClickListener { promptEnableDeviceGpsSwitch() }
+            return
+        }
+        if (!hasPerms) {
+            tv.setBackgroundColor(Color.parseColor("#FFE4E6"))
+            tv.setTextColor(Color.parseColor("#9F1239"))
+            tv.text = "⚠ Location permission 'Allow all the time' chahiye — Yahan tap karke allow karein."
+            tv.setOnClickListener { ensurePermissionsAndRun { refreshAll() } }
+            return
+        }
+        if (!cfg.isSet) {
+            tv.setBackgroundColor(Color.parseColor("#FEF3C7"))
+            tv.setTextColor(Color.parseColor("#92400E"))
+            tv.text = "📍 Company location set nahi hai! Company ke andar aakar yahan tap karein."
+            tv.setOnClickListener { ensurePermissionsAndRun { captureAndSaveDutySpot() } }
+            return
+        }
+
+        tv.setBackgroundColor(Color.parseColor("#F8FAFC"))
+        tv.setTextColor(Color.parseColor("#334155"))
+        tv.setOnClickListener(null)
+
+        if (rec == null) {
+            val suffix = if (isWeekOff) "Weekly Off Day (Chutti)" else "Auto Hajri Chalu Hai — Duty par aate hi hajri lagegi"
+            tv.text = "$dateStr  •  $suffix"
+        } else {
+            val dayPart = when {
+                rec.dayMarked -> "Day (08–20): ✓ ${rec.dayTime}"
+                rec.status == "WORKING" && rec.dayTime.isNotBlank() -> "Day (08–20): ⏳ Working (${rec.dayTime} ➔ 07:20 PM)"
+                else -> "Day (08–20): —"
+            }
+            val nightPart = when {
+                rec.nightMarked -> "Night (20–08): ✓ ${rec.nightTime}"
+                (rec.status == "WORKING" || rec.status == "WORKING_DOUBLE") && rec.nightTime.isNotBlank() -> "Night (20–08): ⏳ Working (${rec.nightTime} ➔ 07:20 AM)"
+                else -> "Night (20–08): —"
+            }
+            val units = "${rec.hajriUnits()} Hajri"
+            tv.text = "$dateStr  •  ${rec.note} [$units]\n$dayPart   |   $nightPart"
+        }
+    }
+
+    companion object {
+        private val SHARED_BG_EXECUTOR = java.util.concurrent.Executors.newSingleThreadExecutor()
+    }
+}

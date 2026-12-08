@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer Emerald-Cyan Radar Ring -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#38BDF8"
+        android:strokeAlpha="0.35"
+        android:strokeWidth="1.8"
+        android:pathData="M54,24A30,30 0 1,1 53.9,24z" />
+
+    <!-- 12-Hour Shift Amber Clock Arc (Top Right Quadrant) -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#F59E0B"
+        android:strokeWidth="2.6"
+        android:strokeLineCap="round"
+        android:pathData="M54,21 A33,33 0 0,1 87,54" />
+
+    <!-- Glowing Indigo Geofence Hex-Shield Base -->
+    <path
+        android:fillColor="#4F46E5"
+        android:pathData="M54,25 C39.5,25 29,35.2 29,49.2 C29,65.8 54,85 54,85 C54,85 79,65.8 79,49.2 C79,35.2 68.5,25 54,25 Z" />
+
+    <!-- Inner Deep Shield Core -->
+    <path
+        android:fillColor="#0F172A"
+        android:pathData="M54,30 C42.8,30 34,38.5 34,49.2 C34,61.8 54,77.5 54,77.5 C54,77.5 74,61.8 74,49.2 C74,38.5 65.2,30 54,30 Z" />
+
+    <!-- Emerald Verified Core Badge -->
+    <path
+        android:fillColor="#10B981"
+        android:pathData="M54,34.5 A14.5,14.5 0 1,1 53.9,34.5 Z" />
+
+    <!-- Crisp White Double-Tick / Verification Checkmark -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.6"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M47.2,49.2 L52.1,54.1 L61.5,44.2" />
+
+    <!-- Top Radar Beacon Dot -->
+    <path
+        android:fillColor="#F59E0B"
+        android:pathData="M54,18.5 A2.5,2.5 0 1,1 53.9,18.5 Z" />
+</vector>

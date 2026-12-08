@@ -1,0 +1,70 @@
+name: Build Auto Hajri Pro V11.7 Master & Worker APKs + Firebase OTA
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Restore 2020-2061 Permanent Custom Signing Keystore (autohajri_key)
+        run: |
+          mkdir -p app
+          echo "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" | base64 -d > app/autohajri-permanent.keystore
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build V11.7 Worker & Master APKs
+        run: gradle assembleWorkerRelease assembleMasterRelease --no-daemon
+
+      - name: Run V11.7 Unit Tests
+        run: gradle testWorkerDebugUnitTest --no-daemon
+
+      - name: Copy Named Master & Worker APKs
+        run: |
+          cp app/build/outputs/apk/worker/release/app-worker-release.apk AutoHajriPro_Worker.apk
+          cp app/build/outputs/apk/master/release/app-master-release.apk AutoHajriPro_Master.apk
+          cp app/build/outputs/apk/worker/release/app-worker-release.apk AutoHajriPro_v8.apk
+
+      - name: Upload V11.7 Master & Worker APK Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: AutoHajriPro-v11.7-Master-And-Worker-APKs
+          path: |
+            AutoHajriPro_Worker.apk
+            AutoHajriPro_Master.apk
+            version.json
+
+      - name: Publish Direct Download Release (Worker + Master APKs + OTA version.json)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest-apk
+          name: Auto Hajri Pro V11.7 (6-Screen Master Executive Suite + Real Firebase + 2020-2061 Permanent Key)
+          body: |
+            ### 👑 Auto Hajri Pro V11.7 — Executive Command Center & Real Firebase Edition
+            - **`AutoHajriPro_Master.apk` (`com.autohajri.tracker.master`)**: Full 6-Screen Executive Command Center (`🏠 Home`, `👥 Workers`, `👤 Worker Profile Drill-Down`, `📊 Analytics & CSV/WhatsApp Export`, `📍 Live Radar Zone Map`, `⚙️ Settings`) synced live with Firebase `auto-hajri-default-rtdb` & Firestore `auto-hajri`.
+            - **`AutoHajriPro_Worker.apk` (`com.autohajri.tracker`)**: Compact 3-Row Pop-Up Calendar Card (`P`, `PP`, `⇄`, `A`, `-`), strict 5-tap full-screen rule, auto-fetched Name/Mobile/Company onboarding, 10-Sensor Per-Worker Habit AI, Double-Duty food break protection, and 100% silent zero-notification operation.
+            - **Permanent 2020–2061 Custom Signing Key (`autohajri_key`)**: Guarantees every future OTA update shares the exact same signature (`SHA256: 92:EB:C0:34...`).
+          files: |
+            AutoHajriPro_Worker.apk
+            AutoHajriPro_Master.apk
+            AutoHajriPro_v8.apk
+            version.json
+          prerelease: false
