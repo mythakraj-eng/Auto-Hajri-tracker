@@ -171,7 +171,7 @@ class GatePunchActivity : AppCompatActivity(), SensorEventListener {
         }
         card.addView(tvBadge)
 
-        val profile = EmployeeProfileVault.load(this)
+        val profile = FirebaseSyncManager.get(this).getLocalProfile()
         val companyTitle = profile.companyName.ifBlank { "Company Factory" }
         tvTitle = TextView(this).apply {
             text = if (punchMode == GatePunchTrigger.MODE_IN) "Start $activeShift Shift" else "Complete $activeShift Shift"

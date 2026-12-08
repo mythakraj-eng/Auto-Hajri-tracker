@@ -185,7 +185,7 @@ object CompanyRoomGuard {
 
     fun isResidentWorker(context: Context): Boolean {
         val cfg = getConfig(context)
-        return cfg.mode == MODE_RESIDENT || cfg.hasRoomPin
+        return cfg.mode != MODE_NORMAL_COMMUTER || cfg.hasRoomPin
     }
 
     fun isWithinRoomPin(context: Context, lat: Double, lng: Double): Boolean {
