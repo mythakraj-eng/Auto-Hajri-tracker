@@ -1549,10 +1549,10 @@ class FirebaseSyncManager private constructor(context: Context) {
                     shiftChangeCount = calcShift,
                     absentCount = calcAbsent,
                     recordsMap = recMap,
-                    permFineLoc = prof.optBoolean("permFineLoc", true),
-                    permBgLoc = prof.optBoolean("permBgLoc", true),
-                    gpsOn = prof.optBoolean("gpsOn", true),
-                    batteryUnrestricted = prof.optBoolean("batteryUnrestricted", true)
+                    permFineLoc = p.optBoolean("permFineLoc", true),
+                    permBgLoc = p.optBoolean("permBgLoc", true),
+                    gpsOn = p.optBoolean("gpsOn", true),
+                    batteryUnrestricted = p.optBoolean("batteryUnrestricted", true)
                 )
             )
         }
