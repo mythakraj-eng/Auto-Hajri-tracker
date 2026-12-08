@@ -162,6 +162,9 @@ object NotificationHelper {
                 .setContentIntent(pi)
                 .build()
             nm.notify(NOTIF_ID_GPS_WARNING, notif)
+            if (!BuildConfig.IS_MASTER_APP) {
+                HindiVoiceAnnouncer.playOnceMaxLoud(appCtx, R.raw.v12_warn_gps_off)
+            }
         }
     }
 

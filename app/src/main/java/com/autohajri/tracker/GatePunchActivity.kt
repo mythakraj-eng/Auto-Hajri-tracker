@@ -131,6 +131,10 @@ class GatePunchActivity : AppCompatActivity(), SensorEventListener {
 
         buildUi()
         triggerWakeVibration()
+        HindiVoiceAnnouncer.startLoudRepeatingLoop(
+            this,
+            if (punchMode == GatePunchTrigger.MODE_IN) R.raw.v12_tap_in else R.raw.v12_tap_out
+        )
         startForegroundSensors()
     }
 
@@ -270,6 +274,7 @@ class GatePunchActivity : AppCompatActivity(), SensorEventListener {
             }
             setOnClickListener {
                 if (latestDistanceMeters > 300f || !store.getConfig().isSet) {
+                    HindiVoiceAnnouncer.stopAll(this@GatePunchActivity)
                     NotificationHelper.clearGatePunchPrompt(this@GatePunchActivity)
                     finish()
                 } else {
@@ -447,6 +452,10 @@ class GatePunchActivity : AppCompatActivity(), SensorEventListener {
                 latestDistanceMeters, latestAccuracyMeters, latestIsMock, cfg.radiusMeters
             )
             if (!locVerdict.allowed) {
+                HindiVoiceAnnouncer.playOnceMaxLoud(
+                    this,
+                    if (locVerdict.isMock) R.raw.v12_warn_clock_tamper else R.raw.v12_warn_outside
+                )
                 Toast.makeText(this, locVerdict.reason, Toast.LENGTH_LONG).show()
                 return
             }
@@ -457,6 +466,7 @@ class GatePunchActivity : AppCompatActivity(), SensorEventListener {
                 cumulativeShiftSteps = cumulativeSteps
             )
             if (!roomVerdict.allowed) {
+                HindiVoiceAnnouncer.playOnceMaxLoud(this, R.raw.v12_warn_room_guard)
                 Toast.makeText(this, roomVerdict.reason, Toast.LENGTH_LONG).show()
                 return
             }
@@ -467,6 +477,7 @@ class GatePunchActivity : AppCompatActivity(), SensorEventListener {
             )
             val (_, msg) = store.recordVerifiedGatePunchIn(activeShift, dutyDate, latestDistanceMeters)
             punchCompleted = true
+            HindiVoiceAnnouncer.playOnceMaxLoud(this, R.raw.v12_thank_you_in)
             NotificationHelper.clearGatePunchPrompt(this)
             AutoHajriForegroundService.syncLiveNotification(this)
             Toast.makeText(this, "✅ $msg", Toast.LENGTH_LONG).show()
@@ -487,12 +498,19 @@ class GatePunchActivity : AppCompatActivity(), SensorEventListener {
                 inOfficialFinalWindow = inFinalWindow
             )
             if (!verdict.allowed) {
+                val warnRes = when (verdict.failureCode) {
+                    "ROOM_SLEEP_BLOCKED" -> R.raw.v12_warn_room_guard
+                    "OUTSIDE_ZONE" -> R.raw.v12_warn_outside
+                    else -> R.raw.v12_warn_clock_tamper
+                }
+                HindiVoiceAnnouncer.playOnceMaxLoud(this, warnRes)
                 Toast.makeText(this, "🚫 ${verdict.reason}", Toast.LENGTH_LONG).show()
                 return
             }
             val (_, msg) = store.recordVerifiedGatePunchOut(activeShift, dutyDate, latestDistanceMeters)
             AntiLieGuard.clearPunchClock(this)
             punchCompleted = true
+            HindiVoiceAnnouncer.playOnceMaxLoud(this, R.raw.v12_thank_you_out)
             NotificationHelper.clearGatePunchPrompt(this)
             AutoHajriForegroundService.syncLiveNotification(this)
             Toast.makeText(this, "🎉 $msg", Toast.LENGTH_LONG).show()
@@ -522,6 +540,7 @@ class GatePunchActivity : AppCompatActivity(), SensorEventListener {
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 
     override fun onDestroy() {
+        if (!punchCompleted) HindiVoiceAnnouncer.stopAll(this)
         runCatching { fusedClient.removeLocationUpdates(locationCallback) }
         runCatching { sensorManager?.unregisterListener(this) }
         super.onDestroy()
