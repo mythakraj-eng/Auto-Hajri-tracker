@@ -182,18 +182,4 @@ object CompanyRoomGuard {
             .putInt("calib_samples", prefs.getInt("calib_samples", 0) + 1)
             .apply()
     }
-
-    fun isResidentWorker(context: Context): Boolean {
-        val cfg = getConfig(context)
-        return cfg.mode != MODE_NORMAL_COMMUTER || cfg.hasRoomPin
-    }
-
-    fun isWithinRoomPin(context: Context, lat: Double, lng: Double): Boolean {
-        val cfg = getConfig(context)
-        if (!cfg.hasRoomPin) return false
-        val results = FloatArray(1)
-        android.location.Location.distanceBetween(lat, lng, cfg.roomLat, cfg.roomLng, results)
-        val radius = getEffectiveRoomRadiusMeters(context, cfg.roomRadiusMeters)
-        return results[0] <= radius
-    }
 }

@@ -27,12 +27,10 @@ object NotificationHelper {
 
     const val CHANNEL_STATUS_ID = "autohajri_silent_status_v104"
     const val CHANNEL_ALERTS_ID = "autohajri_smart_alerts_v104"
-    const val CHANNEL_GATE_PUNCH_ID = "autohajri_gate_punch_v12"
 
     const val NOTIF_ID_FOREGROUND_STATUS = 1001
     const val NOTIF_ID_GPS_WARNING = 1003
     const val NOTIF_ID_OTA_UPDATE = 1004
-    const val NOTIF_ID_GATE_PUNCH = 1012
 
     fun ensureChannels(context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -56,18 +54,8 @@ object NotificationHelper {
                 setSound(null, null)
                 enableVibration(false)
             }
-            val gateChannel = NotificationChannel(
-                CHANNEL_GATE_PUNCH_ID,
-                "Auto Hajri Gate IN / OUT Punch",
-                NotificationManager.IMPORTANCE_HIGH
-            ).apply {
-                description = "Full-screen TAP IN and TAP OUT attendance gate prompts"
-                enableVibration(true)
-                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
-            }
             nm.createNotificationChannel(statusChannel)
             nm.createNotificationChannel(alertChannel)
-            nm.createNotificationChannel(gateChannel)
         }
     }
 
@@ -162,9 +150,6 @@ object NotificationHelper {
                 .setContentIntent(pi)
                 .build()
             nm.notify(NOTIF_ID_GPS_WARNING, notif)
-            if (!BuildConfig.IS_MASTER_APP) {
-                HindiVoiceAnnouncer.playOnceMaxLoud(appCtx, R.raw.v12_warn_gps_off)
-            }
         }
     }
 
@@ -247,53 +232,5 @@ object NotificationHelper {
 
     fun showConfirmationPrompt(context: Context, shift: String, dutyDate: String) {
         AutoHajriForegroundService.syncLiveNotification(context)
-    }
-
-    fun showGatePunchFullScreenPrompt(context: Context, mode: String, shift: String, dutyDate: String) {
-        val appCtx = context.applicationContext
-        ensureChannels(appCtx)
-        if (!canPostNotifications(appCtx)) return
-        runCatching {
-            val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-            val fullIntent = Intent(appCtx, GatePunchActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                putExtra(GatePunchActivity.EXTRA_MODE, mode)
-                putExtra(GatePunchActivity.EXTRA_SHIFT, shift)
-                putExtra(GatePunchActivity.EXTRA_DUTY_DATE, dutyDate)
-            }
-            val piFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            } else {
-                PendingIntent.FLAG_UPDATE_CURRENT
-            }
-            val fullPi = PendingIntent.getActivity(appCtx, NOTIF_ID_GATE_PUNCH, fullIntent, piFlags)
-            val isIn = mode == GatePunchTrigger.MODE_IN
-            val title = if (isIn) "🟢 TAP IN — Start $shift Duty" else "✅ TAP OUT — Lock Today's Hajri (P)"
-            val body = if (isIn) {
-                "You arrived at company gate. Tap IN now to start your verified shift."
-            } else {
-                "Shift end window open! Tap OUT now to lock your Hajri (P) before leaving."
-            }
-            val notif = NotificationCompat.Builder(appCtx, CHANNEL_GATE_PUNCH_ID)
-                .setSmallIcon(R.drawable.ic_hajri_logo)
-                .setContentTitle(title)
-                .setContentText(body)
-                .setPriority(NotificationCompat.PRIORITY_MAX)
-                .setCategory(NotificationCompat.CATEGORY_ALARM)
-                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-                .setOngoing(true)
-                .setAutoCancel(false)
-                .setContentIntent(fullPi)
-                .setFullScreenIntent(fullPi, true)
-                .build()
-            nm.notify(NOTIF_ID_GATE_PUNCH, notif)
-        }
-    }
-
-    fun clearGatePunchPrompt(context: Context) {
-        runCatching {
-            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-            nm?.cancel(NOTIF_ID_GATE_PUNCH)
-        }
     }
 }

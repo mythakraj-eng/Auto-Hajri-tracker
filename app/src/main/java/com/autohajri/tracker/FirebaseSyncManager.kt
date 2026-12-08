@@ -594,6 +594,7 @@ class FirebaseSyncManager private constructor(context: Context) {
                     } else 999_999f
                     if (!curCfg.isSet || curDist > 35_000f) {
                         store.saveDutyLocation(matchedComp.lat, matchedComp.lng, matchedComp.radiusMeters)
+                        AutonomousFactoryMapper.markCurrentWorkplaceAsVerified(appContext)
                     }
                 }
             }
@@ -682,6 +683,7 @@ class FirebaseSyncManager private constructor(context: Context) {
             if (hasLiveGps && masterLat == null) {
                 masterLat = liveLat
                 masterLng = liveLng
+                AutonomousFactoryMapper.triggerAsyncOsmBuildingAndPoiDiscovery(appContext, store, liveLat, liveLng)
                 val mapperPrefs = appContext.getSharedPreferences("auto_hajri_autonomous_mapper_v111", Context.MODE_PRIVATE)
                 val osmDiscovered = mapperPrefs.getString("auto_discovered_company", "")?.trim().orEmpty()
                 if (osmDiscovered.isNotBlank() && company.isBlank()) {

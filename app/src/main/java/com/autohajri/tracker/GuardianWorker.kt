@@ -121,15 +121,7 @@ class GuardianWorker(context: Context, params: WorkerParameters) : Worker(contex
                 "raw=${rawDistance.toInt()}m, eff=${effDistance.toInt()}m, acc=${location.accuracy.toInt()}m, wifi=$wifiMatched"
             )
 
-            val (curShiftEsc, curDateEsc) = FullShiftLedgerEngine.resolveShiftWithFinalWindowPriority(context, store)
-            AntiLieGuard.observeBackgroundLocationForEscape(
-                context = context,
-                shiftKey = "${curDateEsc}_$curShiftEsc",
-                distanceMeters = rawDistance,
-                accuracyMeters = location.accuracy
-            )
             if (insideDutyZone) {
-                GatePunchTrigger.triggerIfNeededOnApproach(context, effDistance)
                 val (marked, message) = store.evaluateContinuousPresence(location)
                 if (marked) {
                     NotificationHelper.show(context, "Auto Hajri Verified", message, 1001)
