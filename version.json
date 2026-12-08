@@ -1,8 +1,8 @@
 {
-  "versionCode": 47,
-  "versionName": "11.7",
+  "versionCode": 48,
+  "versionName": "11.8",
   "workerApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Worker.apk",
   "masterApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Master.apk",
   "forceUpdate": false,
-  "releaseNotes": "V11.7: 100% Google Play Protect Clean + Fixed OTA Manifest + Adaptive Battery + Firebase Delta Sync + Zero-Lag Master UI + OemBatteryHelper"
+  "releaseNotes": "V11.8: 3-Step Visual + Kore Hindi Voice Permission Coach + Master AI Daily Attendance Audit Agent + Automated 08:15 AM/PM Cloud Audit + Play Protect Clean"
 }

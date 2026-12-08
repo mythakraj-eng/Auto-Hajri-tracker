@@ -182,6 +182,9 @@ class MainActivity : AppCompatActivity() {
             shareWorkerApkDownloadLink()
         }
 
+        findViewById<MaterialButton>(R.id.btnPermissionCoachPill)?.setOnClickListener {
+            PermissionCoachDialog.showNextStepIfNeeded(this, forceShow = true)
+        }
         findViewById<TextView>(R.id.btnFlipView).setOnClickListener {
             flipHideDatesMode = !flipHideDatesMode
             if (flipHideDatesMode) revealedFlipDateStr = null
@@ -294,6 +297,21 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (!BuildConfig.IS_MASTER_APP) {
+            val pHealth = PermissionCoachDialog.inspectHealth(this)
+            val coachBtn = findViewById<MaterialButton>(R.id.btnPermissionCoachPill)
+            if (pHealth.allGreen) {
+                coachBtn?.visibility = View.GONE
+            } else {
+                coachBtn?.visibility = View.VISIBLE
+                coachBtn?.text = "⚠️ हाजिरी चालू करने के लिए यहाँ दबाएं (स्टेप ${pHealth.missingStepNumber}/3)"
+                window.decorView.postDelayed({
+                    if (!isFinishing && !isDestroyed) {
+                        PermissionCoachDialog.showNextStepIfNeeded(this, forceShow = false)
+                    }
+                }, 900L)
+            }
+        }
         ShiftBoundaryAlarmReceiver.scheduleNextBoundaryPulse(this)
         if (GeofenceHelper.hasRequiredLocationPermissions(this)) {
             if (!isDeviceLocationEnabled()) {

@@ -640,6 +640,69 @@ class MasterExecutiveDashboard(
             }
         }
         body.addView(feedCard)
+
+        // V11.8 Master AI Daily Attendance Audit Agent Card
+        val auditReport = MasterDailyAuditAgent.runDailyAudit(workersList, "Auto Hajri Fleet")
+        val auditCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            background = roundedRect("#0F172A", dp(18), if (auditReport.redFlags.isNotEmpty()) "#F43F5E" else "#10B981", dp(2))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(10), 0, dp(6)) }
+        }
+        auditCard.addView(TextView(activity).apply {
+            text = "🤖 AI Daily Attendance Audit · ${auditReport.dateStr}"
+            setTextColor(Color.parseColor("#38BDF8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
+            setTypeface(null, Typeface.BOLD)
+        })
+        auditCard.addView(TextView(activity).apply {
+            text = "✅ P: ${auditReport.verifiedPresent}  •  ⚡ PP: ${auditReport.verifiedDouble}  •  ⏳ Work: ${auditReport.workingNow}  •  ⇄ ${auditReport.shiftChangeCount}  •  ❌ A: ${auditReport.absentCount}"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, dp(6), 0, dp(4))
+        })
+        val flagPreview = buildString {
+            if (auditReport.redFlags.isEmpty()) {
+                append("🟢 Zero fake P / room-sleep red flags detected today.\n")
+            } else {
+                append("🚨 Red Flags (${auditReport.redFlags.size}):\n")
+                auditReport.redFlags.take(3).forEach { append("• ${it.detail}\n") }
+            }
+            if (auditReport.dormantAlerts.isNotEmpty()) {
+                append("⚠️ Dormant / Incomplete Setup (${auditReport.dormantAlerts.size}):\n")
+                auditReport.dormantAlerts.take(3).forEach { append("• ${it.detail}\n") }
+            }
+        }.trim()
+        auditCard.addView(TextView(activity).apply {
+            text = flagPreview
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+            setPadding(0, dp(2), 0, dp(8))
+        })
+        val btnShareAudit = TextView(activity).apply {
+            text = "📤 Send Full AI Daily Audit to WhatsApp"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            background = roundedRect("#059669", dp(10))
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            setOnClickListener {
+                runCatching {
+                    val waIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_TEXT, auditReport.shareableText)
+                    }
+                    activity.startActivity(Intent.createChooser(waIntent, "Send AI Daily Audit Report"))
+                }
+            }
+        }
+        auditCard.addView(btnShareAudit)
+        body.addView(auditCard)
         host.addView(body)
     }
 

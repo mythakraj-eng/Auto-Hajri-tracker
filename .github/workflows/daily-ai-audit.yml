@@ -1,0 +1,27 @@
+name: Daily AI Attendance Audit Agent (08:15 AM & 08:15 PM IST)
+
+on:
+  schedule:
+    - cron: '45 2 * * *'   # 08:15 AM IST (Night Shift Final Audit)
+    - cron: '45 14 * * *'  # 08:15 PM IST (Day Shift Final Audit)
+  workflow_dispatch:
+
+jobs:
+  daily_audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Run Auto Hajri Daily AI Attendance Auditor
+        env:
+          FIREBASE_RTDB_URL: https://auto-hajri-default-rtdb.firebaseio.com
+          WHATSAPP_TOKEN: ${{ secrets.WHATSAPP_TOKEN }}
+          WHATSAPP_PHONE_ID: ${{ secrets.WHATSAPP_PHONE_ID }}
+          MANAGER_WHATSAPP: ${{ secrets.MANAGER_WHATSAPP }}
+        run: python3 scripts/daily_ai_audit.py

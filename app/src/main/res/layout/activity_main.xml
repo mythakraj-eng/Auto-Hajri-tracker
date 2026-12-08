@@ -172,6 +172,20 @@
                     android:textColor="#334155"
                     android:textSize="11sp" />
 
+                <!-- V11.8 Auto-Hiding Hindi Permission Coach Pill (only visible when setup incomplete) -->
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnPermissionCoachPill"
+                    android:layout_width="match_parent"
+                    android:layout_height="40dp"
+                    android:layout_marginTop="6dp"
+                    android:text="⚠️ हाजिरी चालू करने के लिए यहाँ दबाएं"
+                    android:textColor="#FFFFFF"
+                    android:textSize="12sp"
+                    android:textStyle="bold"
+                    android:visibility="gone"
+                    app:backgroundTint="#E11D48"
+                    app:cornerRadius="10dp" />
+
                 <!-- Hidden Header Info Views (shown in Dev Options) -->
                 <LinearLayout
                     android:id="@+id/llHeaderRadarStrip"

@@ -88,7 +88,11 @@ data class FirebaseWorkerNode(
     val doubleCount: Int,
     val shiftChangeCount: Int,
     val absentCount: Int,
-    val recordsMap: Map<String, HajriRecord>
+    val recordsMap: Map<String, HajriRecord>,
+    val permFineLoc: Boolean = true,
+    val permBgLoc: Boolean = true,
+    val gpsOn: Boolean = true,
+    val batteryUnrestricted: Boolean = true
 )
 
 class FirebaseSyncManager private constructor(context: Context) {
@@ -1229,6 +1233,12 @@ class FirebaseSyncManager private constructor(context: Context) {
             put("distanceMeters", if (lastDist >= 0f) lastDist.toDouble() else 0.0)
             put("insideZone", insideZone)
             put("aiScore", aiScore)
+            val permHealth = PermissionCoachDialog.inspectHealth(appContext)
+            val gpsEnabledNow = GuardianEngine.health(appContext).locationEnabled
+            put("permFineLoc", permHealth.fineLocation)
+            put("permBgLoc", permHealth.backgroundLocation)
+            put("gpsOn", gpsEnabledNow)
+            put("batteryUnrestricted", permHealth.batteryUnrestricted)
             put("aiMode", aiSummary)
             put("rlDriftMeters", rlTopo.driftCorrectedMeters.toDouble())
             put("rlConfidencePct", rlTopo.confidencePct)
@@ -1538,7 +1548,11 @@ class FirebaseSyncManager private constructor(context: Context) {
                     doubleCount = calcDouble,
                     shiftChangeCount = calcShift,
                     absentCount = calcAbsent,
-                    recordsMap = recMap
+                    recordsMap = recMap,
+                    permFineLoc = prof.optBoolean("permFineLoc", true),
+                    permBgLoc = prof.optBoolean("permBgLoc", true),
+                    gpsOn = prof.optBoolean("gpsOn", true),
+                    batteryUnrestricted = prof.optBoolean("batteryUnrestricted", true)
                 )
             )
         }
