@@ -120,7 +120,6 @@ class GeofenceBroadcastReceiver : BroadcastReceiver() {
                     store.saveLastRadarCheck(effectiveDistance, true)
                     store.primeEntrySessionFromGeofence(loc.time, effectiveDistance)
                     ActiveDwellVerificationWorker.scheduleAfterEnter(context, cfg.dwellMinutes)
-                    GatePunchTrigger.triggerIfNeededOnApproach(context, effectiveDistance)
                 }
             }
             Geofence.GEOFENCE_TRANSITION_EXIT -> {

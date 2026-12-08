@@ -160,19 +160,6 @@
                     android:layout_marginTop="4dp"
                     android:orientation="vertical" />
 
-                <!-- V12.0 Direct 1-Tap Gate IN / OUT Button -->
-                <com.google.android.material.button.MaterialButton
-                    android:id="@+id/btnGatePunchQuick"
-                    android:layout_width="match_parent"
-                    android:layout_height="44dp"
-                    android:layout_marginTop="8dp"
-                    android:text="🟢 TAP IN — START DUTY"
-                    android:textColor="#FFFFFF"
-                    android:textSize="13sp"
-                    android:textStyle="bold"
-                    app:backgroundTint="#059669"
-                    app:cornerRadius="12dp" />
-
                 <!-- 1-Line Selected Date Footer -->
                 <TextView
                     android:id="@+id/tvSelectedDateLog"

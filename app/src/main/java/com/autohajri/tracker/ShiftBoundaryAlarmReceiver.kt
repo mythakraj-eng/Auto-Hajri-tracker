@@ -22,7 +22,6 @@ class ShiftBoundaryAlarmReceiver : BroadcastReceiver() {
             val store = AttendanceStore(app)
             FullShiftLedgerEngine.finalizeCompletedShiftLedgersIfEligible(app, store)
         }
-        GatePunchTrigger.triggerIfNeededOnShiftBoundary(app)
         ActiveDwellVerificationWorker.triggerImmediateCheck(app)
         scheduleNextBoundaryPulse(app)
     }
