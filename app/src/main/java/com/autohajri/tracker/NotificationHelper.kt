@@ -38,7 +38,7 @@ object NotificationHelper {
             val statusChannel = NotificationChannel(
                 CHANNEL_STATUS_ID,
                 "Auto Hajri Live Shift Status (Silent)",
-                NotificationManager.IMPORTANCE_LOW
+                NotificationManager.IMPORTANCE_MIN
             ).apply {
                 description = "Shows live Working... and P / PP verified attendance status silently"
                 setSound(null, null)
@@ -48,7 +48,7 @@ object NotificationHelper {
             val alertChannel = NotificationChannel(
                 CHANNEL_ALERTS_ID,
                 "Auto Hajri GPS & Update Alerts",
-                NotificationManager.IMPORTANCE_DEFAULT
+                NotificationManager.IMPORTANCE_LOW
             ).apply {
                 description = "Alerts when GPS is turned off or a new app update is ready to install"
                 setSound(null, null)
@@ -88,7 +88,7 @@ object NotificationHelper {
             .setOngoing(true)
             .setSilent(true)
             .setOnlyAlertOnce(true)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setContentIntent(contentPi)
             .build()
@@ -117,7 +117,7 @@ object NotificationHelper {
                 .setSilent(true)
                 .setOnlyAlertOnce(true)
                 .setAutoCancel(id != NOTIF_ID_FOREGROUND_STATUS)
-                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setPriority(NotificationCompat.PRIORITY_MIN)
                 .setContentIntent(contentPi)
                 .build()
             nm.notify(id, notif)
@@ -126,6 +126,10 @@ object NotificationHelper {
 
     fun showGpsDisabledWarning(context: Context) {
         val appCtx = context.applicationContext
+        val p = appCtx.getSharedPreferences("auto_hajri_v116_opt", Context.MODE_PRIVATE)
+        val lastGpsWarn = p.getLong("last_gps_warn_ms", 0L)
+        if (lastGpsWarn > 0L && (System.currentTimeMillis() - lastGpsWarn) < 12L * 3600_000L) return
+        p.edit().putLong("last_gps_warn_ms", System.currentTimeMillis()).apply()
         ensureChannels(appCtx)
         if (!canPostNotifications(appCtx)) return
         runCatching {
@@ -146,7 +150,7 @@ object NotificationHelper {
                 .setSilent(true)
                 .setOnlyAlertOnce(true)
                 .setAutoCancel(true)
-                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
                 .setContentIntent(pi)
                 .build()
             nm.notify(NOTIF_ID_GPS_WARNING, notif)
@@ -157,6 +161,7 @@ object NotificationHelper {
         runCatching {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
             nm?.cancel(NOTIF_ID_GPS_WARNING)
+            context.applicationContext.getSharedPreferences("auto_hajri_v116_opt", Context.MODE_PRIVATE).edit().putLong("last_gps_warn_ms", 0L).apply()
         }
     }
 
@@ -186,7 +191,7 @@ object NotificationHelper {
                 .setContentText("Tap to download & install the latest verified update")
                 .setSilent(true)
                 .setOnlyAlertOnce(true)
-                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
                 .setAutoCancel(true)
                 .setContentIntent(pi)
                 .build()
@@ -223,7 +228,7 @@ object NotificationHelper {
                 .setSilent(true)
                 .setOnlyAlertOnce(true)
                 .setAutoCancel(true)
-                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
                 .setContentIntent(pi)
                 .build()
             nm.notify(NOTIF_ID_OTA_UPDATE, notif)

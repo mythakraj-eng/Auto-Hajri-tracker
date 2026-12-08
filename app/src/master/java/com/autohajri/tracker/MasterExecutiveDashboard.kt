@@ -142,7 +142,12 @@ class MasterExecutiveDashboard(
             workersList = if (allUnfiltered.isNotEmpty()) emptyList() else listOf(buildSelfFallbackWorkerNode())
             selectedWorker = workersList.firstOrNull()
         }
-        renderCurrentTab(preserveScroll = true)
+        val snapKey = "$activeTab|${selectedWorker?.deviceId}|${workersList.size}|" +
+            workersList.joinToString(";") { w -> "${w.deviceId}:${w.todayStatus}:${w.distanceMeters.toInt()}:${w.totalUnits}:${w.shiftSteps}" }
+        if (snapKey != lastRenderedSnapshotKey) {
+            lastRenderedSnapshotKey = snapKey
+            renderCurrentTab(preserveScroll = true)
+        }
     }
 
     fun refreshFirebaseData(showToast: Boolean = false) {

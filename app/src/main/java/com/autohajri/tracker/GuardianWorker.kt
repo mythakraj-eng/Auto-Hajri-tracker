@@ -45,8 +45,24 @@ class GuardianWorker(context: Context, params: WorkerParameters) : Worker(contex
             (shift == "NIGHT" && rec?.nightMarked == true)
         )
 
-        if (!shiftAlreadyLocked || isWorkingInProgress || inFinal40Window || GuardianEngine.checkpointDue(context)) {
-            sampleFreshLocation(context, store)
+        val (lastDistM, _, _) = store.getLastRadarSummary()
+        val adaptive = AdaptiveDutyPolicy.evaluate(
+            distanceToCompanyMeters = if (lastDistM >= 0f) lastDistM else 500f,
+            radiusMeters = cfg.radiusMeters,
+            isCurrentlyWorking = isWorkingInProgress,
+            isInFinalCommitWindow = inFinal40Window,
+            isVillageLeaveActive = lastDistM > 35_000f
+        )
+        val optPrefs = context.getSharedPreferences("auto_hajri_v116_opt", Context.MODE_PRIVATE)
+        val lastSampleMs = optPrefs.getLong("last_gps_sample_ms", 0L)
+        val elapsedSinceSampleMin = (System.currentTimeMillis() - lastSampleMs) / 60_000L
+        val effectiveMinInterval = if (shiftAlreadyLocked && !inFinal40Window) 60L else adaptive.intervalMinutes
+        val shouldSampleNow = inFinal40Window || elapsedSinceSampleMin >= effectiveMinInterval
+
+        if (shouldSampleNow && (!shiftAlreadyLocked || isWorkingInProgress || inFinal40Window || GuardianEngine.checkpointDue(context))) {
+            if (sampleFreshLocation(context, store, adaptive.allowHighAccuracyGps)) {
+                optPrefs.edit().putLong("last_gps_sample_ms", System.currentTimeMillis()).apply()
+            }
             if (GuardianEngine.shouldRequestHumanConfirmation(context, dutyDate, shift)) {
                 NotificationHelper.showConfirmationPrompt(context, shift, dutyDate)
             }
@@ -69,7 +85,7 @@ class GuardianWorker(context: Context, params: WorkerParameters) : Worker(contex
     }
 
     @SuppressLint("MissingPermission")
-    private fun sampleFreshLocation(context: Context, store: AttendanceStore): Boolean {
+    private fun sampleFreshLocation(context: Context, store: AttendanceStore, allowHighAccuracy: Boolean = false): Boolean {
         val fine = ContextCompat.checkSelfPermission(
             context, Manifest.permission.ACCESS_FINE_LOCATION
         ) == PackageManager.PERMISSION_GRANTED
@@ -80,7 +96,7 @@ class GuardianWorker(context: Context, params: WorkerParameters) : Worker(contex
         return try {
             val fused = LocationServices.getFusedLocationProviderClient(context)
             val location = Tasks.await(
-                fused.getCurrentLocation(Priority.PRIORITY_BALANCED_POWER_ACCURACY, null),
+                fused.getCurrentLocation(if (allowHighAccuracy) Priority.PRIORITY_HIGH_ACCURACY else Priority.PRIORITY_BALANCED_POWER_ACCURACY, null),
                 12, TimeUnit.SECONDS
             ) ?: run {
                 journalCheckpoint(context, "NO_FRESH_FIX", "Location provider returned no fresh current fix")
@@ -124,14 +140,14 @@ class GuardianWorker(context: Context, params: WorkerParameters) : Worker(contex
             if (insideDutyZone) {
                 val (marked, message) = store.evaluateContinuousPresence(location)
                 if (marked) {
-                    NotificationHelper.show(context, "Auto Hajri Verified", message, 1001)
+                    AutoHajriForegroundService.syncLiveNotification(context)
                 } else {
                     ActiveDwellVerificationWorker.scheduleAfterEnter(context, currentConfig.dwellMinutes)
                 }
             } else {
                 val (reverted, revMsg) = store.evaluateShortVisitExitReversal(rawDistance, location.time)
                 if (reverted) {
-                    NotificationHelper.show(context, "Short Visit Ignored", revMsg, 1005)
+                    AutoHajriForegroundService.syncLiveNotification(context)
                 }
                 store.resetPresenceSessionForCurrentShift()
             }

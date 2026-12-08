@@ -197,9 +197,15 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             runCatching { requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 901) }
         }
-        AutoAbsentWorker.schedule(this)
-        GuardianWorker.schedule(this)
-        ShiftBoundaryAlarmReceiver.scheduleNextBoundaryPulse(this)
+        window.decorView.post {
+            java.util.concurrent.Executors.newSingleThreadExecutor().execute {
+                runCatching {
+                    AutoAbsentWorker.schedule(applicationContext)
+                    GuardianWorker.schedule(applicationContext)
+                    ShiftBoundaryAlarmReceiver.scheduleNextBoundaryPulse(applicationContext)
+                }
+            }
+        }
         AutoHajriForegroundService.syncLiveNotification(this)
 
         findViewById<MaterialButton>(R.id.btnSetCurrentGps).setOnClickListener {

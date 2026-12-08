@@ -1024,6 +1024,18 @@ class FirebaseSyncManager private constructor(context: Context) {
                     for (r in all) {
                         mapJson.put(r.date, recordToJson(r))
                     }
+                    val payloadStr = mapJson.toString()
+                    val deltaPrefs = appContext.getSharedPreferences("auto_hajri_v116_opt", Context.MODE_PRIVATE)
+                    val payloadHash = payloadStr.hashCode().toString()
+                    val lastHash = deltaPrefs.getString("last_records_sync_hash", "") ?: ""
+                    val lastSyncMs = deltaPrefs.getLong("last_records_sync_ms", 0L)
+                    if (payloadHash == lastHash && (System.currentTimeMillis() - lastSyncMs) < 6L * 3600_000L) {
+                        return@runCatching
+                    }
+                    deltaPrefs.edit()
+                        .putString("last_records_sync_hash", payloadHash)
+                        .putLong("last_records_sync_ms", System.currentTimeMillis())
+                        .apply()
                     httpWriteWithQueue("PATCH", "$RTDB_BASE_URL/workers/$devId/records.json", mapJson.toString())
                 }
             }

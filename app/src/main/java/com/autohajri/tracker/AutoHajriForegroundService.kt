@@ -73,6 +73,11 @@ class AutoHajriForegroundService : Service() {
                 }
             }
 
+            val sig = "$title|$body"
+            val p = appCtx.getSharedPreferences("auto_hajri_v116_opt", Context.MODE_PRIVATE)
+            if (p.getString("last_fg_notif_sig", "") == sig) return
+            p.edit().putString("last_fg_notif_sig", sig).apply()
+
             if (!GeofenceHelper.hasRequiredLocationPermissions(appCtx)) {
                 NotificationHelper.show(appCtx, title, body, NotificationHelper.NOTIF_ID_FOREGROUND_STATUS)
                 return

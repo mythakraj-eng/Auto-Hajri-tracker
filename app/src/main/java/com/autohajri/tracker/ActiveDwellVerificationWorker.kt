@@ -29,6 +29,20 @@ class ActiveDwellVerificationWorker(
         val store = AttendanceStore(context)
         val cfg = store.getConfig()
         if (!cfg.isSet) return Result.success()
+        val (shift, dutyDate) = FullShiftLedgerEngine.resolveShiftWithFinalWindowPriority(context, store)
+        val existingRec = store.getRecord(dutyDate)
+        val isWorking = existingRec?.status == "WORKING" || existingRec?.status == "WORKING_DOUBLE"
+        val inFinal = FullShiftLedgerEngine.isInFinal40MinuteCommitWindow(shift)
+        val alreadyLocked = !isWorking && ((shift == "DAY" && existingRec?.dayMarked == true) || (shift == "NIGHT" && existingRec?.nightMarked == true))
+        if (alreadyLocked && !inFinal) return Result.success()
+        val (lastDistM, _, _) = store.getLastRadarSummary()
+        val cadence = AdaptiveDutyPolicy.evaluate(
+            distanceToCompanyMeters = if (lastDistM >= 0f) lastDistM else 500f,
+            radiusMeters = cfg.radiusMeters,
+            isCurrentlyWorking = isWorking,
+            isInFinalCommitWindow = inFinal,
+            isVillageLeaveActive = lastDistM > 35_000f
+        )
 
         val hasFine = ContextCompat.checkSelfPermission(
             context, Manifest.permission.ACCESS_FINE_LOCATION
@@ -39,7 +53,7 @@ class ActiveDwellVerificationWorker(
             val fused = LocationServices.getFusedLocationProviderClient(context)
             val loc = runCatching {
                 Tasks.await(
-                    fused.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null),
+                    fused.getCurrentLocation(if (cadence.allowHighAccuracyGps) Priority.PRIORITY_HIGH_ACCURACY else Priority.PRIORITY_BALANCED_POWER_ACCURACY, null),
                     12,
                     TimeUnit.SECONDS
                 )
@@ -75,7 +89,7 @@ class ActiveDwellVerificationWorker(
 
                 val (marked, msg) = store.evaluateContinuousPresence(loc)
                 if (marked) {
-                    NotificationHelper.show(context, "Auto Hajri Verified", msg, 1001)
+                    AutoHajriForegroundService.syncLiveNotification(context)
                 }
             }
         } catch (_: Exception) {

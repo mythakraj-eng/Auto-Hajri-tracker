@@ -129,7 +129,7 @@ class GeofenceBroadcastReceiver : BroadcastReceiver() {
                     if (!stillInside) {
                         val (reverted, revMsg) = store.evaluateShortVisitExitReversal(rawDistance, loc.time)
                         if (reverted) {
-                            NotificationHelper.show(context, "Short Visit Ignored", revMsg, id = 1005)
+                            AutoHajriForegroundService.syncLiveNotification(context)
                         }
                         store.resetPresenceSessionForCurrentShift()
                     }
@@ -159,7 +159,7 @@ class GeofenceBroadcastReceiver : BroadcastReceiver() {
                     Log.w("AutoHajriFence", "Could not journal attendance decision", journalError)
                 }
                 if (marked) {
-                    NotificationHelper.show(context, "Auto Hajri Marked", msg, id = 1001)
+                    AutoHajriForegroundService.syncLiveNotification(context)
                 }
             }
         }

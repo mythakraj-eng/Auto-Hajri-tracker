@@ -1,4 +1,4 @@
-name: Build Auto Hajri Pro V11.5 Master & Worker APKs + Firebase OTA
+name: Build Auto Hajri Pro V11.6 Master & Worker APKs + Firebase OTA
 
 on:
   push:
@@ -31,10 +31,10 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Build V11.5 Worker & Master APKs
+      - name: Build V11.6 Worker & Master APKs
         run: gradle assembleWorkerRelease assembleMasterRelease --no-daemon
 
-      - name: Run V11.5 Unit Tests
+      - name: Run V11.6 Unit Tests
         run: gradle testWorkerDebugUnitTest --no-daemon
 
       - name: Copy Named Master & Worker APKs
@@ -43,10 +43,10 @@ jobs:
           cp app/build/outputs/apk/master/release/app-master-release.apk AutoHajriPro_Master.apk
           cp app/build/outputs/apk/worker/release/app-worker-release.apk AutoHajriPro_v8.apk
 
-      - name: Upload V11.5 Master & Worker APK Artifacts
+      - name: Upload V11.6 Master & Worker APK Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: AutoHajriPro-v11.5-Master-And-Worker-APKs
+          name: AutoHajriPro-v11.6-Master-And-Worker-APKs
           path: |
             AutoHajriPro_Worker.apk
             AutoHajriPro_Master.apk
@@ -56,9 +56,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest-apk
-          name: Auto Hajri Pro V11.5 (6-Screen Master Executive Suite + Real Firebase + 2020-2061 Permanent Key)
+          name: Auto Hajri Pro V11.6 (6-Screen Master Executive Suite + Real Firebase + 2020-2061 Permanent Key)
           body: |
-            ### 👑 Auto Hajri Pro V11.5 — Executive Command Center & Real Firebase Edition
+            ### 👑 Auto Hajri Pro V11.6 — Executive Command Center & Real Firebase Edition
             - **`AutoHajriPro_Master.apk` (`com.autohajri.tracker.master`)**: Full 6-Screen Executive Command Center (`🏠 Home`, `👥 Workers`, `👤 Worker Profile Drill-Down`, `📊 Analytics & CSV/WhatsApp Export`, `📍 Live Radar Zone Map`, `⚙️ Settings`) synced live with Firebase `auto-hajri-default-rtdb` & Firestore `auto-hajri`.
             - **`AutoHajriPro_Worker.apk` (`com.autohajri.tracker`)**: Compact 3-Row Pop-Up Calendar Card (`P`, `PP`, `⇄`, `A`, `-`), strict 5-tap full-screen rule, auto-fetched Name/Mobile/Company onboarding, 10-Sensor Per-Worker Habit AI, Double-Duty food break protection, and 100% silent zero-notification operation.
             - **Permanent 2020–2061 Custom Signing Key (`autohajri_key`)**: Guarantees every future OTA update shares the exact same signature (`SHA256: 92:EB:C0:34...`).
