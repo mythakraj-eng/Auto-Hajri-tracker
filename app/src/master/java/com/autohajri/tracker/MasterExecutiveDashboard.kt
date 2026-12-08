@@ -48,6 +48,7 @@ class MasterExecutiveDashboard(
 ) : MasterDashboardHost {
 
     private var activeTab: String = "HOME"
+    private var lastRenderedSnapshotKey: String = ""
     private var workerFilter: String = "ALL"
     private var isWorkerEditUnlocked: Boolean = false
     private var workersList: List<FirebaseWorkerNode> = emptyList()
