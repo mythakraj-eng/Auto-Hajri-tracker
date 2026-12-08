@@ -1596,13 +1596,11 @@ class MasterExecutiveDashboard(
         }
         body.addView(zoneStrip)
 
-        val blueprint = AutonomousFactoryMapper.getBlueprintSummary(activity, store)
         val radarView = RadarZoneView(
             context = activity,
             projections = projections,
             selectedId = sel.deviceId,
             topo = topo,
-            blueprint = blueprint,
             centerLat = centerLat,
             centerLng = centerLng,
             onWorkerPinTapped = { tappedWorker ->
@@ -1840,9 +1838,8 @@ class MasterExecutiveDashboard(
                 Locale.US,
                 "• AI Locked Machine Floor Center: %.5f, %.5f\n" +
                     "• Street ➔ Gate Funnel Pin: %.5f, %.5f (Auto-shifted +%.0fm inside shed)\n" +
-                    "• 4-Zone Custom Map: 🟢 Floor (~%d sq.m) | 🟠 Gate Funnel (~%d sq.m) | 🛏️ Room (~%d sq.m) | 🟡 Canteen (${blueprint.canteenBreakCells * 25} sq.m)\n" +
-                    "• 📡 Borrowed Non-App Crowd Traffic: ~${blueprint.nonAppCrowdPhones} Co-Worker Phones & ${blueprint.fixedInfraBeacons} Fixed Factory Routers Sensed\n" +
-                    "• Crowdsourced OSM Shed Polygon: %.0fm Length × %.0fm Width • Auto-Radius: ${blueprint.adaptiveRadiusMeters.toInt()}m (%d%% Confidence)",
+                    "• Zone Footprint: 🟢 Floor (~%d sq.m) | 🟠 Gate Funnel (~%d sq.m) | 🛏️ Room (~%d sq.m)\n" +
+                    "• Shed Geometry: %.0fm Length × %.0fm Width (%d%% Confidence)",
                 centerLat, centerLng,
                 topo.seedLat, topo.seedLng, topo.driftCorrectedMeters,
                 floorSqMeters, gateSqMeters, roomSqMeters,
@@ -3192,7 +3189,6 @@ class MasterExecutiveDashboard(
         private val projections: List<WorkerRadarProjection>,
         private val selectedId: String,
         private val topo: SpatialTopologySummary,
-        private val blueprint: FactoryBlueprintSummary,
         private val centerLat: Double,
         private val centerLng: Double,
         private val onWorkerPinTapped: (FirebaseWorkerNode) -> Unit
@@ -3378,32 +3374,14 @@ class MasterExecutiveDashboard(
                 canvas.drawRoundRect(RectF(vx - 5f, vy - 5f, vx + 5f, vy + 5f), 2.5f, 2.5f, voxelPaint)
             }
 
-            // V11.1: Draw Crowdsourced / Self-Mapped Factory Building Polygon Outline
-            val polyPts = blueprint.buildingPolygonOffsetsM
-            if (polyPts.size >= 3) {
-                for (i in polyPts.indices) {
-                    val (e1, n1) = polyPts[i]
-                    val (e2, n2) = polyPts[(i + 1) % polyPts.size]
-                    val x1 = (cx + e1 * scaleCorePxPerM).coerceIn(cx - r150 * 0.92f, cx + r150 * 0.92f)
-                    val y1 = (cy - n1 * scaleCorePxPerM).coerceIn(cy - r150 * 0.92f, cy + r150 * 0.92f)
-                    val x2 = (cx + e2 * scaleCorePxPerM).coerceIn(cx - r150 * 0.92f, cx + r150 * 0.92f)
-                    val y2 = (cy - n2 * scaleCorePxPerM).coerceIn(cy - r150 * 0.92f, cy + r150 * 0.92f)
-                    canvas.drawLine(x1, y1, x2, y2, coreStroke)
-                }
-            }
-
-            // V11.1: Draw Street Approach Vector -> Entry Gate Choke-Point Funnel -> Machine Floor Center
-            val gLat = if (blueprint.gateLat > 1.0) blueprint.gateLat else topo.seedLat
-            val gLng = if (blueprint.gateLng > 1.0) blueprint.gateLng else topo.seedLng
+            // V12.0: Draw Gate Pin -> Machine Floor Center
+            val gLat = topo.seedLat
+            val gLng = topo.seedLng
             if (gLat != 0.0 && gLng != 0.0) {
                 val dNorthGate = ((gLat - centerLat) * 111_320.0).toFloat()
                 val dEastGate = ((gLng - centerLng) * 111_320.0 * kotlin.math.cos(centerLat * Math.PI / 180.0)).toFloat()
                 val gateX = (cx + dEastGate * scaleCorePxPerM).coerceIn(cx - r260 * 0.85f, cx + r260 * 0.85f)
                 val gateY = (cy - dNorthGate * scaleCorePxPerM).coerceIn(cy - r260 * 0.85f, cy + r260 * 0.85f)
-                val stRad = blueprint.streetBearingDeg * Math.PI / 180.0
-                val streetX = (gateX + kotlin.math.sin(stRad).toFloat() * 38f).coerceIn(24f, w - 24f)
-                val streetY = (gateY - kotlin.math.cos(stRad).toFloat() * 38f).coerceIn(24f, h - 24f)
-                canvas.drawLine(streetX, streetY, gateX, gateY, driftLinePaint)
                 canvas.drawLine(gateX, gateY, cx, cy, driftLinePaint)
                 pinPaint.color = Color.parseColor("#F59E0B")
                 canvas.drawCircle(gateX, gateY, 10f, pinPaint)

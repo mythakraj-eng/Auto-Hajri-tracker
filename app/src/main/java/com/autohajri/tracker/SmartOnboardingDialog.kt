@@ -144,11 +144,6 @@ object SmartOnboardingDialog {
                         isOtherComp -> "Auto-Detecting Workplace..."
                         else -> autoCompany.ifBlank { "Saboo Silk Mills" }
                     }
-                    AutonomousFactoryMapper.setProvisionalOrPendingMigrationMode(
-                        activity,
-                        isPendingOtherCompany = isOtherComp,
-                        isInstalledOnVillageLeave = isVillageLeave
-                    )
                     fb.saveLocalProfile(
                         name = name,
                         phone = phone,

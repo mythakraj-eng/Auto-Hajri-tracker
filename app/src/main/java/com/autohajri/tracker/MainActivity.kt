@@ -182,6 +182,13 @@ class MainActivity : AppCompatActivity() {
             shareWorkerApkDownloadLink()
         }
 
+        findViewById<MaterialButton>(R.id.btnGatePunchQuick)?.setOnClickListener {
+            val (shift, dutyDate) = FullShiftLedgerEngine.resolveShiftWithFinalWindowPriority(this, store)
+            val rec = store.getRecord(dutyDate)
+            val isWorking = rec?.status == "WORKING" || rec?.status == "WORKING_DOUBLE"
+            val mode = if (isWorking) GatePunchTrigger.MODE_OUT else GatePunchTrigger.MODE_IN
+            GatePunchTrigger.launchUnminimizablePopup(this, mode, shift, dutyDate, force = true)
+        }
         findViewById<TextView>(R.id.btnFlipView).setOnClickListener {
             flipHideDatesMode = !flipHideDatesMode
             if (flipHideDatesMode) revealedFlipDateStr = null
@@ -1297,6 +1304,37 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateSelectedDateLog(dateStr: String, rec: HajriRecord?, isWeekOff: Boolean) {
+        runCatching {
+            val btnPunch = findViewById<MaterialButton>(R.id.btnGatePunchQuick)
+            if (btnPunch != null) {
+                if (BuildConfig.IS_MASTER_APP) {
+                    btnPunch.visibility = View.GONE
+                } else {
+                    btnPunch.visibility = View.VISIBLE
+                    val (curShift, curDutyDate) = FullShiftLedgerEngine.resolveShiftWithFinalWindowPriority(this, store)
+                    val curRec = store.getRecord(curDutyDate)
+                    val isWorking = curRec?.status == "WORKING" || curRec?.status == "WORKING_DOUBLE"
+                    val shiftLocked = !isWorking && (
+                        (curShift == "DAY" && curRec?.dayMarked == true) ||
+                        (curShift == "NIGHT" && curRec?.nightMarked == true)
+                    )
+                    when {
+                        shiftLocked -> {
+                            btnPunch.text = "✅ $curShift HAJRI LOCKED (${if (curRec?.status == "DOUBLE") "PP" else "P"})"
+                            btnPunch.backgroundTintList = android.content.res.ColorStateList.valueOf(android.graphics.Color.parseColor("#334155"))
+                        }
+                        isWorking -> {
+                            btnPunch.text = "✅ TAP OUT — LOCK $curShift HAJRI (P)"
+                            btnPunch.backgroundTintList = android.content.res.ColorStateList.valueOf(android.graphics.Color.parseColor("#0284C7"))
+                        }
+                        else -> {
+                            btnPunch.text = "🟢 TAP IN — START $curShift DUTY"
+                            btnPunch.backgroundTintList = android.content.res.ColorStateList.valueOf(android.graphics.Color.parseColor("#059669"))
+                        }
+                    }
+                }
+            }
+        }
         val tv = findViewById<TextView>(R.id.tvSelectedDateLog)
         val cfg = store.getConfig()
         val hasPerms = GeofenceHelper.hasRequiredLocationPermissions(this)

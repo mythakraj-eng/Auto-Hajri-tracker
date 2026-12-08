@@ -216,8 +216,7 @@ class AttendanceStore(context: Context) {
 
             WifiAnchorHelper.learnCurrentWifiAnchor(appContext)
             WorkEnvironmentClassifier.observeVerifiedWorkSample(appContext, this)
-            AutonomousFactoryMapper.markCurrentWorkplaceAsVerified(appContext)
-
+    
             val yestCal = Calendar.getInstance().apply {
                 val parts = dutyDate.split("-").map { it.toInt() }
                 set(parts[0], parts[1] - 1, parts[2], 12, 0, 0)
@@ -584,33 +583,17 @@ class AttendanceStore(context: Context) {
             .putString("last_live_lat", location.latitude.toString())
             .putString("last_live_lng", location.longitude.toString())
             .apply()
-        if (!getConfig().isSet) {
-            AutonomousFactoryMapper.autoBootstrapCompanyIfUnconfigured(appContext, this, location)
-        }
         val cfg = getConfig()
-        if (!cfg.isSet) return false to "Auto-discovering workplace company from map & shift sensors..."
-
-        // V11.1 Street-to-Gate Trajectory Choke-Point + Borrowed Non-App Phone Crowd Radar
-        val trajCrowd = AutonomousFactoryMapper.observeTrajectoryAndCrowd(appContext, this, location)
+        if (!cfg.isSet) return false to "Company GPS not set yet"
 
         // V10.1 Spatial Reinforcement Learning + 5m x 5m Voxel Q-Table + Gate-Seed Drift Correction
-        val rlDecision = SpatialReinforcementEngine.observeAndEvaluate(appContext, this, location, wifiMatched || trajCrowd.nonAppCrowdPhones >= 6)
+        val rlDecision = SpatialReinforcementEngine.observeAndEvaluate(appContext, this, location, wifiMatched)
         val rawDistance = calculateDistanceMeters(location.latitude, location.longitude, cfg.lat, cfg.lng)
         val effDistance = rlDecision.effectiveDistanceToConvergedM
         val inside = rlDecision.insideWorkTopology ||
             (!rlDecision.vetoedByRoomOrNoise && ShiftPolicy.isInsideDutyZone(rawDistance, location.accuracy, cfg.radiusMeters, wifiMatched))
 
         if (!inside) {
-            // V11.2: Check if worker installed the app at a friend's company (or switched jobs)
-            // and is now working an active shift at their true workplace >250m away!
-            if (rawDistance >= 240f) {
-                val (migrated, migMsg) = AutonomousFactoryMapper.evaluateCandidateWorkplaceMigration(
-                    appContext, this, location
-                )
-                if (migrated) {
-                    return true to migMsg
-                }
-            }
             saveLastRadarCheck(effDistance, false)
             FullShiftLedgerEngine.onWorkerLeftCompanyLocation(appContext, this, effDistance)
             val (reverted, revMsg) = evaluateShortVisitExitReversal(rawDistance, location.time)
@@ -838,5 +821,76 @@ class AttendanceStore(context: Context) {
             }
         }
         return map
+    }
+
+    /**
+     * V12.0 Verified Gate TAP IN: Locks shift IN time and marks status as WORKING (or WORKING_DOUBLE).
+     */
+    fun recordVerifiedGatePunchIn(
+        shift: String,
+        dutyDate: String,
+        distanceMeters: Float
+    ): Pair<Boolean, String> = synchronized(RECORD_LOCK) {
+        val nowStr = nowTimeStr()
+        val existing = getRecord(dutyDate)
+        val hasOtherShiftLocked = (shift == "NIGHT" && existing?.dayMarked == true) ||
+            (shift == "DAY" && existing?.nightMarked == true)
+        val newStatus = if (hasOtherShiftLocked) "WORKING_DOUBLE" else "WORKING"
+        val dayMarked = existing?.dayMarked ?: false
+        val nightMarked = existing?.nightMarked ?: false
+        val dayTime = if (shift == "DAY") nowStr else (existing?.dayTime ?: "")
+        val nightTime = if (shift == "NIGHT") nowStr else (existing?.nightTime ?: "")
+        val note = "Verified TAP IN ($shift) at $nowStr (${distanceMeters.toInt()}m) · Tap OUT at shift end"
+        saveRecord(
+            HajriRecord(
+                date = dutyDate,
+                dayMarked = dayMarked,
+                dayTime = dayTime,
+                nightMarked = nightMarked,
+                nightTime = nightTime,
+                status = newStatus,
+                note = note
+            )
+        )
+        saveLastRadarCheck(distanceMeters, true)
+        true to "Shift IN locked at $nowStr — Have a safe shift!"
+    }
+
+    /**
+     * V12.0 Verified Gate TAP OUT: Commits 100% verified PRESENT (P) or DOUBLE (PP) after all 4 Anti-Lie checks pass.
+     */
+    fun recordVerifiedGatePunchOut(
+        shift: String,
+        dutyDate: String,
+        distanceMeters: Float
+    ): Pair<Boolean, String> = synchronized(RECORD_LOCK) {
+        val nowStr = nowTimeStr()
+        val existing = getRecord(dutyDate)
+        val dayMarked = if (shift == "DAY") true else (existing?.dayMarked ?: false)
+        val nightMarked = if (shift == "NIGHT") true else (existing?.nightMarked ?: false)
+        val newStatus = if (dayMarked && nightMarked) "DOUBLE" else "PRESENT"
+        val dayTime = if (shift == "DAY") {
+            val prevIn = existing?.dayTime?.takeIf { it.isNotBlank() } ?: nowStr
+            "$prevIn → $nowStr"
+        } else (existing?.dayTime ?: "")
+        val nightTime = if (shift == "NIGHT") {
+            val prevIn = existing?.nightTime?.takeIf { it.isNotBlank() } ?: nowStr
+            "$prevIn → $nowStr"
+        } else (existing?.nightTime ?: "")
+        val code = if (newStatus == "DOUBLE") "PP" else "P"
+        val note = "Verified TAP OUT ($shift) at $nowStr (${distanceMeters.toInt()}m) · 100% Anti-Lie Locked [$code]"
+        saveRecord(
+            HajriRecord(
+                date = dutyDate,
+                dayMarked = dayMarked,
+                dayTime = dayTime,
+                nightMarked = nightMarked,
+                nightTime = nightTime,
+                status = newStatus,
+                note = note
+            )
+        )
+        saveLastRadarCheck(distanceMeters, true)
+        true to "Hajri [$code] 100% Locked at $nowStr!"
     }
 }
