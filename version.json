@@ -1,8 +1,9 @@
 {
-  "versionCode": 49,
-  "versionName": "11.9",
+  "versionCode": 50,
+  "versionName": "11.10",
   "workerApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Worker.apk",
   "masterApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Master.apk",
   "forceUpdate": false,
-  "releaseNotes": "V11.8: 3-Step Visual + Kore Hindi Voice Permission Coach + Master AI Daily Attendance Audit Agent + Automated 08:15 AM/PM Cloud Audit + Play Protect Clean"
+  "releaseNotes": "V11.8: 3-Step Visual + Kore Hindi Voice Permission Coach + Master AI Daily Attendance Audit Agent + Automated 08:15 AM/PM Cloud Audit + Play Protect Clean",
+  "changelog": "V11.10: Master Owner Self-Profile Access (1-tap My Profile button on Home & Settings, full 3x11 Hajri calendar & profile edit, instant Include Me in Workers & Payroll toggle)."
 }

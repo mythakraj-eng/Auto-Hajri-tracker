@@ -1368,8 +1368,10 @@ class FirebaseSyncManager private constructor(context: Context) {
             val wKey = keys.next()
             val node = root.optJSONObject(wKey) ?: continue
             val p = node.optJSONObject("profile") ?: JSONObject()
+            // V11.10: Keep Master device in cachedWorkersMap so My Profile & toggle work instantly;
+            // getCachedWorkersInstant() cleanly filters Master out when hide_master_and_ghost_devices is ON.
             val isMasterDevice = p.optBoolean("isMaster", false)
-            if (isMasterDevice && root.length() > 1) continue
+            if (isMasterDevice && wKey != deviceId() && isHideMasterAndGhostDevicesEnabled() && root.length() > 1) continue
 
             val wSteps = p.optInt("shiftSteps", 0)
             val wAiMode = p.optString("aiMode", "")

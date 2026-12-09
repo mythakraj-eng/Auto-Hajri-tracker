@@ -130,18 +130,19 @@ class MasterExecutiveDashboard(
     }
 
     override fun syncInMemoryWorkersAndRender() {
+        val viewingSelf = selectedWorker != null && isSelfNode(selectedWorker!!)
         val instant = FirebaseSyncManager.get(activity).getCachedWorkersInstant()
         if (instant.isNotEmpty()) {
             workersList = instant
-            selectedWorker = if (selectedWorker == null) {
-                workersList.firstOrNull()
-            } else {
-                workersList.find { it.deviceId == selectedWorker?.deviceId } ?: workersList.firstOrNull()
+            selectedWorker = when {
+                viewingSelf -> buildSelfFallbackWorkerNode()
+                selectedWorker == null -> workersList.firstOrNull()
+                else -> workersList.find { it.deviceId == selectedWorker?.deviceId } ?: workersList.firstOrNull()
             }
         } else {
             val allUnfiltered = FirebaseSyncManager.get(activity).getCachedWorkersInstant(applyCompanyFilter = false)
             workersList = if (allUnfiltered.isNotEmpty()) emptyList() else listOf(buildSelfFallbackWorkerNode())
-            selectedWorker = workersList.firstOrNull()
+            selectedWorker = if (viewingSelf) buildSelfFallbackWorkerNode() else workersList.firstOrNull()
         }
         val snapKey = "$activeTab|${selectedWorker?.deviceId}|${workersList.size}|" +
             workersList.joinToString(";") { w -> "${w.deviceId}:${w.todayStatus}:${w.distanceMeters.toInt()}:${w.totalUnits}:${w.shiftSteps}" }
@@ -160,10 +161,11 @@ class MasterExecutiveDashboard(
         FirebaseSyncManager.get(activity).fetchAllWorkersFromFirebase { list ->
             val allUnfiltered = FirebaseSyncManager.get(activity).getCachedWorkersInstant(applyCompanyFilter = false)
             workersList = if (list.isNotEmpty()) list else if (allUnfiltered.isNotEmpty()) emptyList() else listOf(buildSelfFallbackWorkerNode())
-            if (selectedWorker == null) {
-                selectedWorker = workersList.firstOrNull()
-            } else {
-                selectedWorker = workersList.find { it.deviceId == selectedWorker?.deviceId } ?: workersList.firstOrNull()
+            val viewingSelfNow = selectedWorker != null && isSelfNode(selectedWorker!!)
+            selectedWorker = when {
+                viewingSelfNow -> buildSelfFallbackWorkerNode()
+                selectedWorker == null -> workersList.firstOrNull()
+                else -> workersList.find { it.deviceId == selectedWorker?.deviceId } ?: workersList.firstOrNull()
             }
             if (showToast) {
                 val compCount = FirebaseSyncManager.get(activity).getAllCompaniesInstant().size
@@ -175,6 +177,18 @@ class MasterExecutiveDashboard(
             }
             renderCurrentTab()
         }
+    }
+
+    private fun isSelfNode(w: FirebaseWorkerNode): Boolean {
+        return w.deviceId == FirebaseSyncManager.get(activity).deviceId()
+    }
+
+    private fun openMyOwnProfile() {
+        selectedWorker = buildSelfFallbackWorkerNode()
+        isWorkerEditUnlocked = false
+        activeTab = "PROFILE"
+        lastRenderedSnapshotKey = ""
+        renderCurrentTab()
     }
 
     private fun buildSelfFallbackWorkerNode(): FirebaseWorkerNode {
@@ -198,7 +212,7 @@ class MasterExecutiveDashboard(
             name = prof.name.ifBlank { "Master Owner" },
             phone = prof.phone.ifBlank { "+91 —" },
             companyName = prof.companyName.ifBlank { "Saboo Silk Mills" },
-            role = "Master Admin • Owner",
+            role = prof.role.ifBlank { "Master Admin • Owner" },
             deviceModel = prof.deviceModel,
             appVersion = BuildConfig.VERSION_NAME,
             lastActiveDate = dutyDate,
@@ -416,16 +430,30 @@ class MasterExecutiveDashboard(
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
         })
 
-        val btnCompactSwitch = TextView(activity).apply {
-            text = "📅 Card View"
-            setTextColor(Color.WHITE)
+        val btnMyProfile = TextView(activity).apply {
+            text = "👑 My Profile"
+            setTextColor(Color.parseColor("#1E1B4B"))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
             setTypeface(null, Typeface.BOLD)
             setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = roundedRect("#FDE047", dp(12), "#F59E0B", dp(1))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 0, dp(6), 0) }
+            setOnClickListener { openMyOwnProfile() }
+        }
+        val btnCompactSwitch = TextView(activity).apply {
+            text = "📅 Card"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(9), dp(6), dp(9), dp(6))
             background = roundedRect("#33FFFFFF", dp(12), "#55FFFFFF", dp(1))
             setOnClickListener { onSwitchToCalendarPopup() }
         }
         topBar.addView(titleCol)
+        topBar.addView(btnMyProfile)
         topBar.addView(btnCompactSwitch)
         hero.addView(topBar)
 
@@ -874,7 +902,9 @@ class MasterExecutiveDashboard(
     }
 
     private fun buildProfileTab(host: LinearLayout) {
-        val w = selectedWorker ?: workersList.firstOrNull() ?: buildSelfFallbackWorkerNode()
+        val baseNode = selectedWorker ?: workersList.firstOrNull() ?: buildSelfFallbackWorkerNode()
+        val isSelf = isSelfNode(baseNode)
+        val w = if (isSelf) buildSelfFallbackWorkerNode() else baseNode
         val topBar = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -882,18 +912,18 @@ class MasterExecutiveDashboard(
             setBackgroundColor(Color.parseColor("#1E1B4B"))
         }
         topBar.addView(TextView(activity).apply {
-            text = "← Workers"
+            text = if (isSelf) "← Home" else "← Workers"
             setTextColor(Color.parseColor("#C7D2FE"))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
             setTypeface(null, Typeface.BOLD)
             setOnClickListener {
-                activeTab = "WORKERS"
+                activeTab = if (isSelf) "HOME" else "WORKERS"
                 renderCurrentTab()
             }
         })
         topBar.addView(TextView(activity).apply {
-            text = "Worker Profile"
-            setTextColor(Color.WHITE)
+            text = if (isSelf) "👑 My Profile" else "Worker Profile"
+            setTextColor(if (isSelf) Color.parseColor("#FDE047") else Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f)
             setTypeface(null, Typeface.BOLD)
             gravity = Gravity.CENTER
@@ -1131,7 +1161,9 @@ class MasterExecutiveDashboard(
             setOnClickListener { requireUnlocked { confirmDeleteWorkerNodeDialog(w) } }
         }
         sysBtnRow2.addView(btnTransferCompany)
-        sysBtnRow2.addView(btnDeleteGhost)
+        if (!isSelf) {
+            sysBtnRow2.addView(btnDeleteGhost)
+        }
         sysCard.addView(sysBtnRow2)
 
         pCard.addView(sysCard)
@@ -2005,33 +2037,52 @@ class MasterExecutiveDashboard(
         mTop.addView(btnEditMaster)
         masterHero.addView(mTop)
 
+        val btnOpenMyProfileCard = TextView(activity).apply {
+            text = "👑 Open My Full Profile & Hajri Calendar →"
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#022C22"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = roundedRect("#34D399", dp(12), "#10B981", dp(1))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(12), 0, 0) }
+            setOnClickListener { openMyOwnProfile() }
+        }
+        masterHero.addView(btnOpenMyProfileCard)
+
         val hideToggleBar = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(12), dp(9), dp(12), dp(9))
             background = roundedRect(
-                if (hideGhost) "#065F46" else "#334155",
+                if (!hideGhost) "#065F46" else "#334155",
                 dp(12),
-                if (hideGhost) "#10B981" else "#64748B",
+                if (!hideGhost) "#10B981" else "#64748B",
                 dp(1)
             )
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(0, dp(12), 0, 0) }
+            ).apply { setMargins(0, dp(8), 0, 0) }
             setOnClickListener {
-                fb.setHideMasterAndGhostDevicesEnabled(!hideGhost)
+                val nextHide = !hideGhost
+                fb.setHideMasterAndGhostDevicesEnabled(nextHide)
+                lastRenderedSnapshotKey = ""
+                renderCurrentTab()
                 Toast.makeText(
                     activity,
-                    if (!hideGhost) "🛡️ Master phone & idle test devices hidden from Worker Radar!"
-                    else "👁️ Showing all devices (including Master phone) on Worker Radar",
+                    if (nextHide) "🛡️ Aapki profile alag rahegi (Workers & Payroll se separate)"
+                    else "✅ Aapki profile ab Workers List, Radar & Payroll mein bhi dikhegi!",
                     Toast.LENGTH_SHORT
                 ).show()
             }
         }
         hideToggleBar.addView(TextView(activity).apply {
-            text = if (hideGhost) "🛡️ Hide Master Phone from Worker Attendance & Radar: ON ✓"
-            else "👁️ Hide Master Phone from Worker Attendance & Radar: OFF (Tap)"
+            text = if (!hideGhost) "✅ Include Me in Workers & Payroll: ON (Tap to Separate)"
+            else "🛡️ Include Me in Workers & Payroll: OFF (Separate · Tap to Include)"
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
             setTypeface(null, Typeface.BOLD)
