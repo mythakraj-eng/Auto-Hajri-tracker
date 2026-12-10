@@ -1117,8 +1117,7 @@ class MasterExecutiveDashboard(
                 val cGps = if (w.gpsOn) "✓" else "✕"
                 val cBat = if (w.batteryUnrestricted) "✓" else "✕"
                 val cSav = if (!w.batterySaverOn) "✓" else "✕ ON"
-                "GPS Perm: $cFine  •  All-Time: $cBg  •  GPS Switch: $cGps
-Battery Unrestricted: $cBat  •  Battery Saver Off: $cSav  •  v${w.appVersion}"
+                "GPS Perm: $cFine  •  All-Time: $cBg  •  GPS Switch: $cGps\nBattery Unrestricted: $cBat  •  Battery Saver Off: $cSav  •  v${w.appVersion}"
             }
             setTextColor(Color.parseColor("#334155"))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
@@ -2065,8 +2064,7 @@ Battery Unrestricted: $cBat  •  Battery Saver Off: $cSav  •  v${w.appVersion
         })
         selHeader.addView(selTitleCol)
         selHeader.addView(TextView(activity).apply {
-            text = "${formatDistanceReadable(selProj.effectiveDistM)}
-${selProj.compassDir}"
+            text = "${formatDistanceReadable(selProj.effectiveDistM)}\n${selProj.compassDir}"
             gravity = Gravity.END
             setTextColor(Color.parseColor("#4F46E5"))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
@@ -2098,8 +2096,7 @@ ${selProj.compassDir}"
         })
 
         selCard.addView(TextView(activity).apply {
-            text = "📞 ${sel.phone}  •  🏭 ${sel.companyName}
-" +
+            text = "📞 ${sel.phone}  •  🏭 ${sel.companyName}\n" +
                 "👣 ${sel.shiftSteps} steps  •  🤖 Floor AI: ${sel.aiScore}%  •  ${selProj.calibrationLine}"
             setTextColor(Color.parseColor("#475569"))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
