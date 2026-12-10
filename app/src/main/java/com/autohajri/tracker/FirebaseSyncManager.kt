@@ -92,7 +92,11 @@ data class FirebaseWorkerNode(
     val permFineLoc: Boolean = true,
     val permBgLoc: Boolean = true,
     val gpsOn: Boolean = true,
-    val batteryUnrestricted: Boolean = true
+    val batteryUnrestricted: Boolean = true,
+    val batterySaverOn: Boolean = false,
+    val clockOk: Boolean = true,
+    val hasHealthTelemetry: Boolean = false,
+    val healthSummary: String = "Healthy"
 )
 
 class FirebaseSyncManager private constructor(context: Context) {
@@ -1235,10 +1239,15 @@ class FirebaseSyncManager private constructor(context: Context) {
             put("aiScore", aiScore)
             val permHealth = PermissionCoachDialog.inspectHealth(appContext)
             val gpsEnabledNow = GuardianEngine.health(appContext).locationEnabled
+            val appHealth = AppHealthManager.inspect(appContext, store)
             put("permFineLoc", permHealth.fineLocation)
             put("permBgLoc", permHealth.backgroundLocation)
             put("gpsOn", gpsEnabledNow)
             put("batteryUnrestricted", permHealth.batteryUnrestricted)
+            put("batterySaverOn", appHealth.batterySaverOn)
+            put("clockOk", appHealth.clockOk)
+            put("healthIssueCount", appHealth.issueCount)
+            put("healthSummary", appHealth.shortSummary())
             put("aiMode", aiSummary)
             put("rlDriftMeters", rlTopo.driftCorrectedMeters.toDouble())
             put("rlConfidencePct", rlTopo.confidencePct)
@@ -1554,7 +1563,11 @@ class FirebaseSyncManager private constructor(context: Context) {
                     permFineLoc = p.optBoolean("permFineLoc", true),
                     permBgLoc = p.optBoolean("permBgLoc", true),
                     gpsOn = p.optBoolean("gpsOn", true),
-                    batteryUnrestricted = p.optBoolean("batteryUnrestricted", true)
+                    batteryUnrestricted = p.optBoolean("batteryUnrestricted", true),
+                    batterySaverOn = p.optBoolean("batterySaverOn", false),
+                    clockOk = p.optBoolean("clockOk", true),
+                    hasHealthTelemetry = p.has("permFineLoc") || p.has("gpsOn") || p.has("batteryUnrestricted") || p.has("batterySaverOn"),
+                    healthSummary = p.optString("healthSummary", "Healthy")
                 )
             )
         }

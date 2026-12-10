@@ -183,7 +183,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         findViewById<MaterialButton>(R.id.btnPermissionCoachPill)?.setOnClickListener {
-            PermissionCoachDialog.showNextStepIfNeeded(this, forceShow = true)
+            AppHealthManager.showManagerSheet(this, store) { refreshAll() }
         }
         findViewById<TextView>(R.id.btnFlipView).setOnClickListener {
             flipHideDatesMode = !flipHideDatesMode
@@ -297,19 +297,28 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        // V11.11: Immediately sync foreground notification window (DAY/NIGHT) on every resume
+        AutoHajriForegroundService.syncLiveNotification(this)
         if (!BuildConfig.IS_MASTER_APP) {
             val pHealth = PermissionCoachDialog.inspectHealth(this)
+            val appHealth = AppHealthManager.inspect(this, store)
             val coachBtn = findViewById<MaterialButton>(R.id.btnPermissionCoachPill)
-            if (pHealth.allGreen) {
+            if (appHealth.isHealthy) {
                 coachBtn?.visibility = View.GONE
             } else {
                 coachBtn?.visibility = View.VISIBLE
-                coachBtn?.text = "Complete Auto-Hajri Setup · Step ${pHealth.missingStepNumber}/3  →"
-                window.decorView.postDelayed({
-                    if (!isFinishing && !isDestroyed) {
-                        PermissionCoachDialog.showNextStepIfNeeded(this, forceShow = false)
-                    }
-                }, 900L)
+                coachBtn?.text = if (!pHealth.allGreen) {
+                    "Complete Auto-Hajri Setup · Step ${pHealth.missingStepNumber}/3  →"
+                } else {
+                    appHealth.pillLabel()
+                }
+                if (!pHealth.allGreen) {
+                    window.decorView.postDelayed({
+                        if (!isFinishing && !isDestroyed) {
+                            PermissionCoachDialog.showNextStepIfNeeded(this, forceShow = false)
+                        }
+                    }, 900L)
+                }
             }
         }
         ShiftBoundaryAlarmReceiver.scheduleNextBoundaryPulse(this)
@@ -1358,9 +1367,24 @@ class MainActivity : AppCompatActivity() {
         tv.setTextColor(Color.parseColor("#334155"))
         tv.setOnClickListener(null)
 
+        val isTodaySelected = (dateStr == store.resolveShiftAndDutyDate().second)
+        if (isTodaySelected && AppHealthManager.isBatterySaverOn(this)) {
+            tv.setBackgroundColor(Color.parseColor("#FEF3C7"))
+            tv.setTextColor(Color.parseColor("#92400E"))
+            tv.text = "🔋 Battery Saver ON hai — background Hajri ruk sakti hai! Fix karne ke liye yahan tap karein."
+            tv.setOnClickListener { AppHealthManager.showManagerSheet(this, store) { refreshAll() } }
+            return
+        }
         if (rec == null) {
-            val suffix = if (isWeekOff) "Weekly Off Day (Chutti)" else "Auto Hajri Chalu Hai — Duty par aate hi hajri lagegi"
-            tv.text = "$dateStr  •  $suffix"
+            val liveDwell = if (isTodaySelected) store.getLiveDwellStatusText() else null
+            if (liveDwell != null) {
+                tv.setBackgroundColor(Color.parseColor("#ECFDF5"))
+                tv.setTextColor(Color.parseColor("#065F46"))
+                tv.text = "$dateStr  •  $liveDwell"
+            } else {
+                val suffix = if (isWeekOff) "Weekly Off Day (Chutti)" else "Auto Hajri Chalu Hai — Duty par aate hi hajri lagegi"
+                tv.text = "$dateStr  •  $suffix"
+            }
         } else {
             val dayPart = when {
                 rec.dayMarked -> "Day (08–20): ✓ ${rec.dayTime}"

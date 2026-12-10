@@ -116,7 +116,9 @@ class AttendanceStore(context: Context) {
         val lat = prefs.getString("duty_lat", "0.0")?.toDoubleOrNull() ?: 0.0
         val lng = prefs.getString("duty_lng", "0.0")?.toDoubleOrNull() ?: 0.0
         val radius = prefs.getFloat("duty_radius", 150f)
-        val dwell = prefs.getInt("dwell_minutes", 15)
+        val rawDwell = prefs.getInt("dwell_minutes", 5)
+        // V11.11: Upgrade legacy default 15m -> fast 5m Working dwell (final P/PP still locks 40m before shift end)
+        val dwell = if (rawDwell == 15) 5 else rawDwell.coerceIn(1, 30)
         val weekOff = prefs.getInt("week_off", Calendar.SUNDAY)
         return DutyConfig(lat, lng, radius, dwell, weekOff, isSet)
     }
@@ -127,6 +129,27 @@ class AttendanceStore(context: Context) {
             .putBoolean("last_inside_zone", insideZone)
             .putString("last_radar_time", nowTimeStr())
             .apply()
+    }
+
+    /**
+     * V11.11: Returns live dwell progress text when worker is inside factory zone
+     * waiting for the 5-minute dwell threshold before ⏳ Working is marked.
+     */
+    fun getLiveDwellStatusText(): String? {
+        val cfg = getConfig()
+        if (!cfg.isSet) return null
+        val (distM, inside, lastTimeStr) = getLastRadarSummary()
+        if (!inside || lastTimeStr.isBlank()) return null
+        val (shift, dutyDate) = resolveShiftAndDutyDate()
+        val rec = getRecord(dutyDate)
+        if (rec != null && rec.status != "ABSENT") return null
+        val entryKey = "continuous_entry_epoch_${dutyDate}_$shift"
+        val firstSeenMs = prefs.getLong(entryKey, 0L)
+        val elapsedMins = if (firstSeenMs > 0L) {
+            ((System.currentTimeMillis() - firstSeenMs) / 60_000L).coerceAtLeast(0L)
+        } else 0L
+        val distLabel = if (distM >= 0f) "${distM.toInt()}m" else "Inside"
+        return "📍 Factory ke andar ($distLabel) · Dwell ${elapsedMins.coerceAtMost(cfg.dwellMinutes.toLong())}/${cfg.dwellMinutes} min… (⏳ lagne wala hai)"
     }
 
     fun getLastRadarSummary(): Triple<Float, Boolean, String> {
