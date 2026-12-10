@@ -1107,21 +1107,6 @@ class MasterExecutiveDashboard(
         })
         body.addView(listContainer)
         host.addView(body)
-        return
-
-        if (filtered.isEmpty()) {
-            body.addView(TextView(activity).apply {
-                text = "No workers match this company/zone filter. Tap 'All' or '🔄 Switch' above."
-                setTextColor(Color.parseColor("#64748B"))
-                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
-                setPadding(dp(8), dp(16), dp(8), dp(8))
-            })
-        } else {
-            for (p in filtered) {
-                body.addView(buildProjectedWorkerRowView(p))
-            }
-        }
-        host.addView(body)
     }
 
     private fun buildProfileTab(host: LinearLayout) {
@@ -3272,15 +3257,6 @@ class MasterExecutiveDashboard(
 
     private fun showMasterOverrideDateDialog(w: FirebaseWorkerNode, dateStr: String, currentRec: HajriRecord?) {
         val curLabel = currentRec?.status ?: "EMPTY"
-        val options = arrayOf(
-            "✅ Set Single P — Day Shift (1 Hajri · Fix False PP)",
-            "🌙 Set Single P — Night Shift (1 Hajri)",
-            "⚡ Set Double PP — Day + Night (2 Hajri)",
-            "⇄ Set Shift Change (1 Hajri)",
-            "❌ Set Absent A (0 Hajri)",
-            "🗑️ Clear / Delete Record for $dateStr"
-        )
-        val statusCodes = arrayOf("PRESENT_DAY", "PRESENT_NIGHT", "DOUBLE", "SHIFT_CHANGE", "ABSENT", "CLEAR")
 
         fun applyStatus(chosen: String) {
             FirebaseSyncManager.get(activity).overrideRemoteWorkerDateRecord(
