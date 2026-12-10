@@ -95,6 +95,7 @@ data class FirebaseWorkerNode(
     val batteryUnrestricted: Boolean = true,
     val batterySaverOn: Boolean = false,
     val clockOk: Boolean = true,
+    val notifAllowed: Boolean = true,
     val hasHealthTelemetry: Boolean = false,
     val healthSummary: String = "Healthy"
 )
@@ -1188,7 +1189,7 @@ class FirebaseSyncManager private constructor(context: Context) {
                         .putString("pending_nudge_title", nTitle)
                         .putString("pending_nudge_msg", nMsg)
                         .apply()
-                    NotificationHelper.show(appContext, nTitle, nMsg, 9913)
+                    NotificationHelper.showMasterReminderNotification(appContext, nTitle, nMsg, 9913)
                     anyApplied = true
                 }
             }
@@ -1305,6 +1306,7 @@ class FirebaseSyncManager private constructor(context: Context) {
             put("batteryUnrestricted", permHealth.batteryUnrestricted)
             put("batterySaverOn", appHealth.batterySaverOn)
             put("clockOk", appHealth.clockOk)
+            put("notifAllowed", appHealth.notifAllowed)
             put("healthIssueCount", appHealth.issueCount)
             put("healthSummary", appHealth.shortSummary())
             put("aiMode", aiSummary)
@@ -1625,6 +1627,7 @@ class FirebaseSyncManager private constructor(context: Context) {
                     batteryUnrestricted = p.optBoolean("batteryUnrestricted", true),
                     batterySaverOn = p.optBoolean("batterySaverOn", false),
                     clockOk = p.optBoolean("clockOk", true),
+                    notifAllowed = p.optBoolean("notifAllowed", true),
                     hasHealthTelemetry = p.has("permFineLoc") || p.has("gpsOn") || p.has("batteryUnrestricted") || p.has("batterySaverOn"),
                     healthSummary = p.optString("healthSummary", "Healthy")
                 )

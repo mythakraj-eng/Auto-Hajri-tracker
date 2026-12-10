@@ -12,6 +12,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import java.io.File
@@ -27,6 +28,7 @@ object NotificationHelper {
 
     const val CHANNEL_STATUS_ID = "autohajri_silent_status_v104"
     const val CHANNEL_ALERTS_ID = "autohajri_smart_alerts_v104"
+    const val CHANNEL_REMINDERS_ID = "autohajri_master_reminders_v1114"
 
     const val NOTIF_ID_FOREGROUND_STATUS = 1001
     const val NOTIF_ID_GPS_WARNING = 1003
@@ -54,16 +56,61 @@ object NotificationHelper {
                 setSound(null, null)
                 enableVibration(false)
             }
+            val reminderChannel = NotificationChannel(
+                CHANNEL_REMINDERS_ID,
+                "Master Reminders & Important Updates",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "High-priority heads-up reminders and update alerts from Master Admin"
+                enableVibration(true)
+                enableLights(true)
+                setShowBadge(true)
+            }
             nm.createNotificationChannel(statusChannel)
             nm.createNotificationChannel(alertChannel)
+            nm.createNotificationChannel(reminderChannel)
         }
     }
 
-    private fun canPostNotifications(context: Context): Boolean {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+    fun isNotificationsAllowed(context: Context): Boolean {
+        val permOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
         } else {
             true
+        }
+        val sysOk = runCatching { NotificationManagerCompat.from(context).areNotificationsEnabled() }.getOrDefault(true)
+        return permOk && sysOk
+    }
+
+    private fun canPostNotifications(context: Context): Boolean = isNotificationsAllowed(context)
+
+    fun showMasterReminderNotification(context: Context, title: String, message: String, id: Int = 9913) {
+        val appCtx = context.applicationContext
+        ensureChannels(appCtx)
+        if (!canPostNotifications(appCtx)) return
+        runCatching {
+            val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            val openIntent = Intent(appCtx, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val piFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            } else {
+                PendingIntent.FLAG_UPDATE_CURRENT
+            }
+            val contentPi = PendingIntent.getActivity(appCtx, id, openIntent, piFlags)
+            val notif = NotificationCompat.Builder(appCtx, CHANNEL_REMINDERS_ID)
+                .setSmallIcon(R.drawable.ic_hajri_logo)
+                .setContentTitle(title)
+                .setContentText(message)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+                .setDefaults(NotificationCompat.DEFAULT_ALL)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_REMINDER)
+                .setAutoCancel(true)
+                .setContentIntent(contentPi)
+                .build()
+            nm.notify(id, notif)
         }
     }
 
@@ -185,13 +232,13 @@ object NotificationHelper {
                 openIntent,
                 piFlags
             )
-            val notif = NotificationCompat.Builder(appCtx, CHANNEL_ALERTS_ID)
+            val notif = NotificationCompat.Builder(appCtx, CHANNEL_REMINDERS_ID)
                 .setSmallIcon(R.drawable.ic_hajri_logo)
-                .setContentTitle("✨ Auto Hajri v$versionName Update Available")
-                .setContentText("Tap to download & install the latest verified update")
-                .setSilent(true)
-                .setOnlyAlertOnce(true)
-                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setContentTitle("⬇️ Auto Hajri v$versionName Update Ready")
+                .setContentText("Naya update aa gaya hai — 1 tap mein update karne ke liye yahan dabayein.")
+                .setDefaults(NotificationCompat.DEFAULT_ALL)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_REMINDER)
                 .setAutoCancel(true)
                 .setContentIntent(pi)
                 .build()

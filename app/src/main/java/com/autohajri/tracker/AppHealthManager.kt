@@ -46,6 +46,7 @@ object AppHealthManager {
         val batterySaverOn: Boolean,
         val clockOk: Boolean,
         val workplaceConfigured: Boolean,
+        val notifAllowed: Boolean,
         val anomalies: List<HealthAnomaly>
     ) {
         val isHealthy: Boolean get() = anomalies.isEmpty()
@@ -198,6 +199,19 @@ object AppHealthManager {
             )
         }
 
+        val notifOk = NotificationHelper.isNotificationsAllowed(context)
+        if (!notifOk) {
+            issues.add(
+                HealthAnomaly(
+                    code = "NOTIF_BLOCKED",
+                    severity = "WARNING",
+                    title = "Notifications Band Hain",
+                    detail = "Master ke reminders aur update alerts ke liye Auto Hajri ki Notifications ON karein.",
+                    fixLabel = "Allow Notif"
+                )
+            )
+        }
+
         return AppHealthReport(
             permFineLoc = pHealth.fineLocation,
             permBgLoc = pHealth.backgroundLocation,
@@ -206,6 +220,7 @@ object AppHealthManager {
             batterySaverOn = batterySaver,
             clockOk = clockOk,
             workplaceConfigured = workplaceSet,
+            notifAllowed = notifOk,
             anomalies = issues
         )
     }
@@ -449,6 +464,20 @@ object AppHealthManager {
                     SmartOnboardingDialog.showSmartProfileOnboardingIfNeeded(activity, AttendanceStore(activity), forceEdit = true) {
                         onRequestRefresh()
                     }
+                }
+            }
+            "NOTIF_BLOCKED" -> {
+                val opened = runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                            putExtra(Settings.EXTRA_APP_PACKAGE, activity.packageName)
+                        }
+                        activity.startActivity(intent)
+                        true
+                    } else false
+                }.getOrDefault(false)
+                if (!opened) {
+                    runCatching { activity.startActivity(Intent(Settings.ACTION_SETTINGS)) }
                 }
             }
         }

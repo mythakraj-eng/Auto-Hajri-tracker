@@ -254,6 +254,7 @@ class MasterExecutiveDashboard(
             batteryUnrestricted = AppHealthManager.inspect(activity, store).batteryUnrestricted,
             batterySaverOn = AppHealthManager.inspect(activity, store).batterySaverOn,
             clockOk = AppHealthManager.inspect(activity, store).clockOk,
+            notifAllowed = AppHealthManager.inspect(activity, store).notifAllowed,
             hasHealthTelemetry = true,
             healthSummary = AppHealthManager.inspect(activity, store).shortSummary()
         )
@@ -783,6 +784,7 @@ class MasterExecutiveDashboard(
         if (w.batterySaverOn) issues.add("🔋 Battery Saver ON")
         if (!w.batteryUnrestricted) issues.add("⚡ Battery Restricted")
         if (!w.clockOk) issues.add("🕒 Clock Off")
+        if (!w.notifAllowed) issues.add("🔕 Notif OFF")
         if (!AppHealthManager.isValidIndianMobile(w.phone)) issues.add("📱 Invalid Phone")
 
         if (issues.isEmpty()) {
