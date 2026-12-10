@@ -1170,7 +1170,65 @@ class FirebaseSyncManager private constructor(context: Context) {
                 }
             }
         }
+        // V11.13: Pull In-App Remote Nudge from Master (works even with ZERO phone number!)
+        runCatching {
+            val nudgeRaw = httpGet("$RTDB_BASE_URL/workers/$devId/remote_nudge.json")
+            if (!nudgeRaw.isNullOrBlank() && nudgeRaw != "null") {
+                val nObj = JSONObject(nudgeRaw)
+                val nudgeId = nObj.optLong("id", 0L)
+                val lastId = prefs.getLong("last_handled_nudge_id", 0L)
+                if (nudgeId > lastId) {
+                    val nType = nObj.optString("type", "UPDATE")
+                    val nTitle = nObj.optString("title", "Auto Hajri Reminder")
+                    val nMsg = nObj.optString("message", "Kripya Auto Hajri app kholkar apna update / setup check karein.")
+                    prefs.edit()
+                        .putLong("last_handled_nudge_id", nudgeId)
+                        .putString("pending_nudge_type", nType)
+                        .putString("pending_nudge_title", nTitle)
+                        .putString("pending_nudge_msg", nMsg)
+                        .apply()
+                    NotificationHelper.show(appContext, nTitle, nMsg, 9913)
+                    anyApplied = true
+                }
+            }
+        }
         return anyApplied
+    }
+
+    fun sendRemoteNudge(
+        targetDeviceId: String,
+        type: String,
+        title: String,
+        message: String,
+        onComplete: (Boolean) -> Unit = {}
+    ) {
+        fastExecutor.execute {
+            val payload = JSONObject().apply {
+                put("id", System.currentTimeMillis())
+                put("type", type)
+                put("title", title)
+                put("message", message)
+            }
+            val (code, _) = httpWriteWithQueue(
+                "PUT",
+                "$RTDB_BASE_URL/workers/$targetDeviceId/remote_nudge.json",
+                payload.toString()
+            )
+            mainHandler.post { onComplete(code in 200..299) }
+        }
+    }
+
+    fun consumePendingRemoteNudge(): Triple<String, String, String>? {
+        val nType = prefs.getString("pending_nudge_type", "") ?: ""
+        if (nType.isBlank()) return null
+        val nTitle = prefs.getString("pending_nudge_title", "Auto Hajri Reminder") ?: "Auto Hajri Reminder"
+        val nMsg = prefs.getString("pending_nudge_msg", "") ?: ""
+        prefs.edit()
+            .remove("pending_nudge_type")
+            .remove("pending_nudge_title")
+            .remove("pending_nudge_msg")
+            .apply()
+        return Triple(nType, nTitle, nMsg)
     }
 
     private fun pushProfileSummaryNow() {

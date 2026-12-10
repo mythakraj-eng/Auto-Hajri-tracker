@@ -348,6 +348,22 @@ class MainActivity : AppCompatActivity() {
         }
         FirebaseSyncManager.get(this).registerUiSyncListener(uiSyncCallback)
         FirebaseSyncManager.get(this).startRealtimeListener()
+        // V11.13: Act on Master's In-App Remote Reminder (Update / Fix Health / Fix Phone)
+        if (!BuildConfig.IS_MASTER_APP) {
+            val nudge = FirebaseSyncManager.get(this).consumePendingRemoteNudge()
+            if (nudge != null) {
+                val (nType, _, _) = nudge
+                window.decorView.postDelayed({
+                    if (!isFinishing && !isDestroyed) {
+                        when (nType) {
+                            "UPDATE" -> checkForOtaUpdateAutomatically(manualCheck = true)
+                            "FIX_PHONE" -> SmartOnboardingDialog.showSmartProfileOnboardingIfNeeded(this, store, forceEdit = true) { refreshAll() }
+                            else -> AppHealthManager.showManagerSheet(this, store) { refreshAll() }
+                        }
+                    }
+                }, 700L)
+            }
+        }
         checkForOtaUpdateAutomatically()
         refreshAll()
     }

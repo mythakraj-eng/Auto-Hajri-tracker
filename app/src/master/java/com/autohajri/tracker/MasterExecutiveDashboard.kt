@@ -783,6 +783,7 @@ class MasterExecutiveDashboard(
         if (w.batterySaverOn) issues.add("🔋 Battery Saver ON")
         if (!w.batteryUnrestricted) issues.add("⚡ Battery Restricted")
         if (!w.clockOk) issues.add("🕒 Clock Off")
+        if (!AppHealthManager.isValidIndianMobile(w.phone)) issues.add("📱 Invalid Phone")
 
         if (issues.isEmpty()) {
             return WorkerHealthBadge(
@@ -1086,25 +1087,15 @@ class MasterExecutiveDashboard(
                 background = roundedRect("#4F46E5", dp(8))
                 setOnClickListener { AppHealthManager.showManagerSheet(activity, store) { renderCurrentTab() } }
             })
-        } else if (profHealth.level != "HEALTHY") {
+        } else {
             hTop.addView(TextView(activity).apply {
-                text = "📲 WhatsApp Fix Alert"
+                text = "🔔 Send Reminder"
                 setTextColor(Color.WHITE)
                 setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10f)
                 setTypeface(null, Typeface.BOLD)
                 setPadding(dp(9), dp(5), dp(9), dp(5))
-                background = roundedRect("#059669", dp(8))
-                setOnClickListener {
-                    val digits = w.phone.filter { it.isDigit() }
-                    val msg = "Namaste ${w.name}, aapke Auto Hajri app mein yeh setting fix karni hai: ${profHealth.issues.joinToString(", ")}. Kripya Auto Hajri kholkar upar diye 'Fix' button par tap karein taaki aapki Hajri miss na ho."
-                    val uri = if (digits.length >= 10) {
-                        val waNum = if (digits.length == 10) "91$digits" else digits
-                        Uri.parse("https://wa.me/$waNum?text=${Uri.encode(msg)}")
-                    } else {
-                        Uri.parse("https://wa.me/?text=${Uri.encode(msg)}")
-                    }
-                    runCatching { activity.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
-                }
+                background = roundedRect("#4F46E5", dp(8))
+                setOnClickListener { showSendWorkerReminderDialog(w, profHealth.issues) }
             })
         }
         healthCard.addView(hTop)
@@ -3447,6 +3438,61 @@ class MasterExecutiveDashboard(
             .show()
     }
 
+    private fun showSendWorkerReminderDialog(w: FirebaseWorkerNode, issues: List<String>) {
+        val hasValidPhone = AppHealthManager.isValidIndianMobile(w.phone)
+        val options = arrayOf(
+            "🔔 In-App: App Update Reminder (No Phone Needed · Voice Guide)",
+            "🩺 In-App: Fix Permissions / Battery Reminder (No Phone Needed)",
+            "📱 In-App: Ask Worker to Enter 10-Digit Mobile Number",
+            if (hasValidPhone) "📲 WhatsApp: Send Update & Fix Link to ${w.phone}" else "📲 WhatsApp: Share Update Link to Factory Group"
+        )
+        AlertDialog.Builder(activity)
+            .setTitle("🔔 Send Reminder to ${w.name}")
+            .setItems(options) { _, which ->
+                val fb = FirebaseSyncManager.get(activity)
+                when (which) {
+                    0 -> fb.sendRemoteNudge(
+                        w.deviceId,
+                        "UPDATE",
+                        "⬇️ Auto Hajri Update Zaroori Hai",
+                        "Naya Auto Hajri update aa gaya hai. App kholkar 1 tap mein update kar lein."
+                    ) { ok ->
+                        Toast.makeText(activity, if (ok) "🔔 In-App Update Reminder bhej diya!" else "Firebase error", Toast.LENGTH_SHORT).show()
+                    }
+                    1 -> fb.sendRemoteNudge(
+                        w.deviceId,
+                        "FIX_HEALTH",
+                        "🩺 Auto Hajri Setting Fix Karein",
+                        "Aapke phone mein setting issue hai (${issues.joinToString(", ").ifBlank { "Permissions/Battery" }}). App kholkar Fix par tap karein."
+                    ) { ok ->
+                        Toast.makeText(activity, if (ok) "🔔 In-App Health Reminder bhej diya!" else "Firebase error", Toast.LENGTH_SHORT).show()
+                    }
+                    2 -> fb.sendRemoteNudge(
+                        w.deviceId,
+                        "FIX_PHONE",
+                        "📱 Apna 10-Digit Mobile Number Daalein",
+                        "Auto Hajri mein aapka mobile number galat ya missing hai. App kholkar sahi 10-digit number save karein."
+                    ) { ok ->
+                        Toast.makeText(activity, if (ok) "🔔 Mobile Number Reminder bhej diya!" else "Firebase error", Toast.LENGTH_SHORT).show()
+                    }
+                    3 -> {
+                        val apkLink = "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Worker.apk"
+                        val issueNote = if (issues.isNotEmpty()) " (${issues.joinToString(", ")})" else ""
+                        val msg = "Namaste ${w.name}, Auto Hajri Pro ka naya update aa gaya hai$issueNote. Is link par tap karke update kar lein: $apkLink"
+                        val ten = AppHealthManager.extractTenDigitIndianMobile(w.phone)
+                        val uri = if (ten != null) {
+                            Uri.parse("https://wa.me/91$ten?text=${Uri.encode(msg)}")
+                        } else {
+                            Uri.parse("https://wa.me/?text=${Uri.encode(msg)}")
+                        }
+                        runCatching { activity.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     private fun showEditWorkerDialog(w: FirebaseWorkerNode) {
         val layout = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -3457,9 +3503,9 @@ class MasterExecutiveDashboard(
             setText(w.name)
         }
         val etPhone = EditText(activity).apply {
-            hint = "Mobile Number"
+            hint = "10-Digit Mobile Number (e.g. 9876543210)"
             inputType = InputType.TYPE_CLASS_PHONE
-            setText(w.phone)
+            setText(AppHealthManager.extractTenDigitIndianMobile(w.phone) ?: w.phone)
         }
         val etCompany = EditText(activity).apply {
             hint = "Company / Unit Name"
@@ -3474,22 +3520,36 @@ class MasterExecutiveDashboard(
         layout.addView(etCompany)
         layout.addView(etRole)
 
-        AlertDialog.Builder(activity)
+        val dlg = AlertDialog.Builder(activity)
             .setTitle("✏️ Edit Worker Profile (Firebase Sync)")
             .setView(layout)
-            .setPositiveButton("Save to Firebase") { _, _ ->
+            .setPositiveButton("Save to Firebase", null)
+            .setNegativeButton("Cancel", null)
+            .create()
+
+        dlg.setOnShowListener {
+            dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val rawPhone = etPhone.text.toString().trim()
+                val normalized = if (rawPhone.isBlank()) "" else AppHealthManager.normalizeIndianMobile(rawPhone)
+                if (rawPhone.isNotBlank() && normalized == null) {
+                    etPhone.error = "Exact 10-digit Indian mobile chahiye (6–9 se shuru)"
+                    etPhone.requestFocus()
+                    Toast.makeText(activity, "Galat number! Exact 10-digit mobile daalein.", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
                 FirebaseSyncManager.get(activity).updateRemoteWorkerProfile(
                     w.deviceId,
-                    etName.text.toString(),
-                    etPhone.text.toString(),
-                    etCompany.text.toString(),
-                    etRole.text.toString()
+                    etName.text.toString().trim(),
+                    normalized ?: "",
+                    etCompany.text.toString().trim(),
+                    etRole.text.toString().trim()
                 ) {
                     refreshFirebaseData(showToast = true)
                 }
+                dlg.dismiss()
             }
-            .setNegativeButton("Cancel", null)
-            .show()
+        }
+        dlg.show()
     }
 
     private fun exportAllWorkersCsv(list: List<FirebaseWorkerNode>) {

@@ -4,7 +4,10 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.text.Editable
+import android.text.InputFilter
 import android.text.InputType
+import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.View
 import android.widget.EditText
@@ -51,15 +54,46 @@ object SmartOnboardingDialog {
                 }
             }
 
+            val initialDigits = AppHealthManager.extractTenDigitIndianMobile(refreshed.phone)
+                ?: refreshed.phone.filter { it.isDigit() }.takeLast(10)
+
             val etPhone = EditText(activity).apply {
-                hint = "Mobile Number (10-Digit)"
+                hint = "10-Digit Mobile Number (e.g. 9876543210)"
                 inputType = InputType.TYPE_CLASS_PHONE
-                setText(refreshed.phone)
+                filters = arrayOf(InputFilter.LengthFilter(14))
+                setText(initialDigits)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     setAutofillHints(View.AUTOFILL_HINT_PHONE)
                     importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_YES
                 }
             }
+
+            val tvPhoneHint = TextView(activity).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+                setTypeface(null, Typeface.BOLD)
+                setPadding(dp(4), dp(2), dp(4), dp(6))
+            }
+
+            fun refreshPhoneHint(raw: String) {
+                val normalized = AppHealthManager.normalizeIndianMobile(raw)
+                val digitsOnly = raw.filter { it.isDigit() }
+                if (normalized != null) {
+                    tvPhoneHint.text = "✓ Valid 10-digit mobile ($normalized)"
+                    tvPhoneHint.setTextColor(Color.parseColor("#047857"))
+                } else {
+                    val count = digitsOnly.length
+                    tvPhoneHint.text = "✕ Exact 10-digit Indian mobile chahiye (6–9 se shuru · Abhi: $count digits)"
+                    tvPhoneHint.setTextColor(Color.parseColor("#BE123C"))
+                }
+            }
+            refreshPhoneHint(etPhone.text.toString())
+            etPhone.addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    refreshPhoneHint(s?.toString().orEmpty())
+                }
+                override fun afterTextChanged(s: Editable?) {}
+            })
 
             val etCompany = EditText(activity).apply {
                 hint = "Company / Factory Name (Ya Blank Chhodein Auto-Detect ke liye)"
@@ -123,19 +157,38 @@ object SmartOnboardingDialog {
 
             layout.addView(etName)
             layout.addView(etPhone)
+            layout.addView(tvPhoneHint)
             layout.addView(etCompany)
             if (!BuildConfig.IS_MASTER_APP) {
                 layout.addView(tvWorkplaceModeToggle)
             }
 
-            AlertDialog.Builder(activity)
+            val dlg = AlertDialog.Builder(activity)
                 .setTitle(if (BuildConfig.IS_MASTER_APP) "👑 Master Profile & Company Setup" else "👷 Auto Hajri 1-Time Setup")
-                .setMessage("Naam, Mobile Number aur Company confirm karein (Firebase Cloud Backup & Auto-Map ke liye):")
+                .setMessage("Apna Naam aur sahi 10-digit Mobile Number daalein (Cloud Backup & Auto-Map ke liye):")
                 .setView(layout)
                 .setCancelable(forceEdit)
-                .setPositiveButton("Save & Activate") { _, _ ->
-                    val name = etName.text.toString().trim().ifBlank { refreshed.name }
-                    val phone = etPhone.text.toString().trim()
+                .setPositiveButton("Save & Activate", null)
+                .apply {
+                    if (forceEdit) setNegativeButton("Cancel", null)
+                }
+                .create()
+
+            dlg.setOnShowListener {
+                dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                    val name = etName.text.toString().trim()
+                    if (name.length < 2) {
+                        etName.error = "Apna sahi naam likhein"
+                        etName.requestFocus()
+                        return@setOnClickListener
+                    }
+                    val normalizedPhone = AppHealthManager.normalizeIndianMobile(etPhone.text.toString())
+                    if (normalizedPhone == null) {
+                        etPhone.error = "Exact 10-digit mobile number daalein (6–9 se shuru)"
+                        etPhone.requestFocus()
+                        Toast.makeText(activity, "Galat number! Sahi 10-digit mobile number daalein.", Toast.LENGTH_SHORT).show()
+                        return@setOnClickListener
+                    }
                     val typedComp = etCompany.text.toString().trim()
                     val isOtherComp = onboardingWorkMode == 2
                     val isVillageLeave = onboardingWorkMode == 1
@@ -151,7 +204,7 @@ object SmartOnboardingDialog {
                     )
                     fb.saveLocalProfile(
                         name = name,
-                        phone = phone,
+                        phone = normalizedPhone,
                         companyName = comp,
                         role = if (BuildConfig.IS_MASTER_APP) "Master Admin • Owner" else "Worker • Auto Shift"
                     )
@@ -164,12 +217,11 @@ object SmartOnboardingDialog {
                         },
                         Toast.LENGTH_LONG
                     ).show()
+                    dlg.dismiss()
                     onSaved?.invoke()
                 }
-                .apply {
-                    if (forceEdit) setNegativeButton("Cancel", null)
-                }
-                .show()
+            }
+            dlg.show()
         }
     }
 }

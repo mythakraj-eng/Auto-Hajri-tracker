@@ -20,6 +20,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
 
 /**
  * V11.11 On-Device App Health & Anomaly Manager:
@@ -64,6 +65,24 @@ object AppHealthManager {
             }
         }
     }
+
+    fun extractTenDigitIndianMobile(raw: String): String? {
+        val digits = raw.filter { it.isDigit() }
+        val ten = when {
+            digits.length == 10 -> digits
+            digits.length == 11 && digits.startsWith("0") -> digits.substring(1)
+            digits.length == 12 && digits.startsWith("91") -> digits.substring(2)
+            else -> return null
+        }
+        return if (ten.length == 10 && ten[0] in '6'..'9') ten else null
+    }
+
+    fun normalizeIndianMobile(raw: String): String? {
+        val ten = extractTenDigitIndianMobile(raw) ?: return null
+        return "+91$ten"
+    }
+
+    fun isValidIndianMobile(raw: String): Boolean = extractTenDigitIndianMobile(raw) != null
 
     fun isBatterySaverOn(context: Context): Boolean {
         return runCatching {
@@ -163,6 +182,18 @@ object AppHealthManager {
                     title = "Company GPS Set Nahi Hai",
                     detail = "Company ke andar khade hokar 1 baar GPS Lock karein taaki Auto Hajri shuru ho sake.",
                     fixLabel = "Auto-Detect GPS"
+                )
+            )
+        }
+        val localPhone = runCatching { FirebaseSyncManager.get(context).getLocalProfile().phone }.getOrDefault("")
+        if (!isValidIndianMobile(localPhone)) {
+            issues.add(
+                HealthAnomaly(
+                    code = "PHONE_INVALID",
+                    severity = "WARNING",
+                    title = "Mobile Number Galat / Missing",
+                    detail = "Exact 10-digit Indian mobile number daalein taaki attendance backup aur alerts mil sakein.",
+                    fixLabel = "Enter Number"
                 )
             )
         }
@@ -412,6 +443,13 @@ object AppHealthManager {
                 ActiveDwellVerificationWorker.triggerImmediateCheck(activity)
                 Toast.makeText(activity, "Company GPS auto-detect chalu kar diya hai — 10 second wait karein.", Toast.LENGTH_SHORT).show()
                 onRequestRefresh()
+            }
+            "PHONE_INVALID" -> {
+                if (activity is AppCompatActivity) {
+                    SmartOnboardingDialog.showSmartProfileOnboardingIfNeeded(activity, AttendanceStore(activity), forceEdit = true) {
+                        onRequestRefresh()
+                    }
+                }
             }
         }
     }

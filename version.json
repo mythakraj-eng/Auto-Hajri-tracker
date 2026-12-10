@@ -1,9 +1,9 @@
 {
-  "versionCode": 52,
-  "versionName": "11.12",
+  "versionCode": 53,
+  "versionName": "11.13",
   "workerApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Worker.apk",
   "masterApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Master.apk",
   "forceUpdate": false,
   "releaseNotes": "V11.8: 3-Step Visual + Kore Hindi Voice Permission Coach + Master AI Daily Attendance Audit Agent + Automated 08:15 AM/PM Cloud Audit + Play Protect Clean",
-  "changelog": "V11.12: Interactive HD Satellite & Street Live Location Map (Esri Satellite + OSM + Offline Radar toggle, pulsing worker markers, 150m geofence circle, pinch-zoom & tap-to-focus), interactive zone KPI filters, equal-height Maps/Call/Teach/Profile action bar, and live freshness + health indicators."
+  "changelog": "V11.13: Play-Protect-safe Kore Hindi Voice-Guided Update Sheet (Chrome handoff), Strict 10-Digit Indian Mobile Validation across onboarding & edit, and Zero-Phone-Number In-App Firebase Reminders from Master."
 }
