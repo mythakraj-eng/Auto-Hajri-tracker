@@ -1172,8 +1172,9 @@ class FirebaseSyncManager private constructor(context: Context) {
         }
         // V11.13: Pull In-App Remote Nudge from Master (works even with ZERO phone number!)
         runCatching {
-            val nudgeRaw = httpGet("$RTDB_BASE_URL/workers/$devId/remote_nudge.json")
-            if (!nudgeRaw.isNullOrBlank() && nudgeRaw != "null") {
+            val myDevId = deviceId()
+            val (nCode, nudgeRaw) = httpRequest("GET", "$RTDB_BASE_URL/workers/$myDevId/remote_nudge.json", null)
+            if (nCode in 200..299 && !nudgeRaw.isNullOrBlank() && nudgeRaw != "null") {
                 val nObj = JSONObject(nudgeRaw)
                 val nudgeId = nObj.optLong("id", 0L)
                 val lastId = prefs.getLong("last_handled_nudge_id", 0L)
