@@ -13,10 +13,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * V11.12 Interactive HD Satellite & Street Live Location Map for Master Executive Dashboard.
- * Uses Esri World Imagery (free HD satellite tiles) & OpenStreetMap via Leaflet inside WebView
- * with zero API keys, smooth pinch-zoom/pan inside ScrollView, pulsing worker markers,
- * factory geofence rings, and 1-tap marker focus callbacks.
+ * V11.15 High-Speed Reusable Interactive HD Satellite & Street Live Map.
+ * Keeps a single WebView alive across tab updates and pushes 0ms JS pin/style updates
+ * without ever reloading tiles or leaking WebView memory.
  */
 @SuppressLint("SetJavaScriptEnabled")
 class LiveSatelliteMapView(
@@ -25,11 +24,14 @@ class LiveSatelliteMapView(
     private val centerLng: Double,
     private val factoryName: String,
     private val radiusMeters: Float,
-    private val initialStyle: String, // "SATELLITE" or "STREET"
+    private val initialStyle: String,
     private val workersJson: String,
     private val selectedDeviceId: String,
-    private val onWorkerTapped: (String) -> Unit
+    private var onWorkerTapped: (String) -> Unit
 ) : WebView(context) {
+
+    @Volatile private var pageLoaded = false
+    private var pendingUpdateJs: String? = null
 
     init {
         setBackgroundColor(Color.parseColor("#0B1120"))
@@ -43,7 +45,15 @@ class LiveSatelliteMapView(
         settings.loadWithOverviewMode = true
 
         webChromeClient = WebChromeClient()
-        webViewClient = WebViewClient()
+        webViewClient = object : WebViewClient() {
+            override fun onPageFinished(view: WebView?, url: String?) {
+                pageLoaded = true
+                pendingUpdateJs?.let { js ->
+                    pendingUpdateJs = null
+                    evaluateJavascript(js, null)
+                }
+            }
+        }
 
         addJavascriptInterface(object {
             @JavascriptInterface
@@ -61,6 +71,22 @@ class LiveSatelliteMapView(
         )
     }
 
+    fun updateMapState(
+        newWorkersJson: String,
+        newSelectedId: String,
+        newStyleMode: String,
+        newRadiusMeters: Float,
+        newOnWorkerTapped: (String) -> Unit
+    ) {
+        onWorkerTapped = newOnWorkerTapped
+        val js = "if(window.updateAutoHajriMap){window.updateAutoHajriMap($newWorkersJson, ${JSONObject.quote(newSelectedId)}, ${JSONObject.quote(newStyleMode)}, $newRadiusMeters);}"
+        if (pageLoaded) {
+            post { evaluateJavascript(js, null) }
+        } else {
+            pendingUpdateJs = js
+        }
+    }
+
     override fun onTouchEvent(event: MotionEvent?): Boolean {
         when (event?.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> parent?.requestDisallowInterceptTouchEvent(true)
@@ -70,7 +96,6 @@ class LiveSatelliteMapView(
     }
 
     private fun buildLeafletHtml(): String {
-        val safeFactory = JSONObject.quote(factoryName.ifBlank { "Company Factory" })
         val safeSelected = JSONObject.quote(selectedDeviceId)
         val safeStyle = JSONObject.quote(initialStyle)
 
@@ -152,10 +177,7 @@ class LiveSatelliteMapView(
   var cLat = $centerLat;
   var cLng = $centerLng;
   var radM = $radiusMeters;
-  var facName = $safeFactory;
-  var selId = $safeSelected;
-  var styleMode = $safeStyle;
-  var workers = $workersJson;
+  var curStyle = $safeStyle;
 
   var map = L.map('map', { zoomControl: false, attributionControl: true }).setView([cLat, cLng], 17);
 
@@ -169,64 +191,78 @@ class LiveSatelliteMapView(
     maxZoom: 19, attribution: 'OSM'
   });
 
-  if (styleMode === 'STREET') {
-    streetLayer.addTo(map);
-  } else {
-    satLayer.addTo(map);
-    satLabels.addTo(map);
+  function applyStyle(styleMode) {
+    if (map.hasLayer(satLayer)) map.removeLayer(satLayer);
+    if (map.hasLayer(satLabels)) map.removeLayer(satLabels);
+    if (map.hasLayer(streetLayer)) map.removeLayer(streetLayer);
+    if (styleMode === 'STREET') {
+      streetLayer.addTo(map);
+    } else {
+      satLayer.addTo(map);
+      satLabels.addTo(map);
+    }
+    curStyle = styleMode;
   }
+  applyStyle(curStyle);
 
-  // Factory 150m floor circle & 260m buffer ring
-  L.circle([cLat, cLng], {
+  var floorCircle = L.circle([cLat, cLng], {
     radius: radM, color: '#10B981', weight: 2.2, fillColor: '#10B981', fillOpacity: 0.14
   }).addTo(map);
-  L.circle([cLat, cLng], {
+  var bufCircle = L.circle([cLat, cLng], {
     radius: Math.max(260, radM + 100), color: '#818CF8', weight: 1.5, dashArray: '6 5', fillOpacity: 0.0
   }).addTo(map);
 
-  // Factory center icon
   L.marker([cLat, cLng], {
     interactive: false,
     icon: L.divIcon({ className: '', html: '<div class="fac-pin">🏭</div>', iconSize: [26, 26] })
   }).addTo(map);
 
+  var markerGroup = L.layerGroup().addTo(map);
   var boundsPts = [[cLat, cLng]];
-  var selLatLng = null;
 
-  workers.forEach(function(w) {
-    var isSel = (w.id === selId);
-    var pulseHtml = (w.zone === 'WORKING' || w.zone === 'FLOOR')
-      ? '<div class="wk-pulse" style="background:' + w.color + ';"></div>'
-      : '';
-    var html = '<div class="wk-wrap">' + pulseHtml +
-      '<div class="wk-pin' + (isSel ? ' selected' : '') + '" style="background:' + w.color + ';">' + w.initials + '</div>' +
-      '<div class="wk-label' + (isSel ? ' selected' : '') + '">' + w.shortName + ' · ' + w.dist + '</div>' +
-      '</div>';
-
-    var m = L.marker([w.lat, w.lng], {
-      zIndexOffset: isSel ? 900 : (w.zone === 'WORKING' ? 500 : 200),
-      icon: L.divIcon({ className: '', html: html, iconSize: [0, 0] })
-    }).addTo(map);
-
-    m.on('click', function() {
-      if (window.AndroidMapBridge && window.AndroidMapBridge.onWorkerSelected) {
-        window.AndroidMapBridge.onWorkerSelected(w.id);
-      }
+  function renderPins(workers, selId, shouldPan) {
+    markerGroup.clearLayers();
+    boundsPts = [[cLat, cLng]];
+    var selLatLng = null;
+    workers.forEach(function(w) {
+      var isSel = (w.id === selId);
+      var pulseHtml = (w.zone === 'WORKING' || w.zone === 'FLOOR')
+        ? '<div class="wk-pulse" style="background:' + w.color + ';"></div>'
+        : '';
+      var html = '<div class="wk-wrap">' + pulseHtml +
+        '<div class="wk-pin' + (isSel ? ' selected' : '') + '" style="background:' + w.color + ';">' + w.initials + '</div>' +
+        '<div class="wk-label' + (isSel ? ' selected' : '') + '">' + w.shortName + ' · ' + w.dist + '</div>' +
+        '</div>';
+      var m = L.marker([w.lat, w.lng], {
+        zIndexOffset: isSel ? 900 : (w.zone === 'WORKING' ? 500 : 200),
+        icon: L.divIcon({ className: '', html: html, iconSize: [0, 0] })
+      }).addTo(markerGroup);
+      m.on('click', function() {
+        if (window.AndroidMapBridge && window.AndroidMapBridge.onWorkerSelected) {
+          window.AndroidMapBridge.onWorkerSelected(w.id);
+        }
+      });
+      if (w.distM < 3000) boundsPts.push([w.lat, w.lng]);
+      if (isSel) selLatLng = [w.lat, w.lng];
     });
-
-    if (w.distM < 3000) {
-      boundsPts.push([w.lat, w.lng]);
+    if (shouldPan && selLatLng) {
+      map.panTo(selLatLng, { animate: true, duration: 0.3 });
     }
-    if (isSel) {
-      selLatLng = [w.lat, w.lng];
-    }
-  });
+  }
 
-  if (selLatLng) {
-    map.setView(selLatLng, 17, { animate: false });
-  } else if (boundsPts.length > 1) {
+  renderPins($workersJson, $safeSelected, false);
+  if (boundsPts.length > 1) {
     map.fitBounds(boundsPts, { padding: [38, 38], maxZoom: 17 });
   }
+
+  window.updateAutoHajriMap = function(newWorkers, newSelId, newStyle, newRadius) {
+    if (newStyle && newStyle !== curStyle) applyStyle(newStyle);
+    if (newRadius && newRadius > 50) {
+      floorCircle.setRadius(newRadius);
+      bufCircle.setRadius(Math.max(260, newRadius + 100));
+    }
+    renderPins(newWorkers, newSelId, true);
+  };
 
   window.centerFactory = function() {
     map.setView([cLat, cLng], 17, { animate: true });

@@ -52,6 +52,10 @@ class MasterExecutiveDashboard(
     private var workerFilter: String = "ALL"
     private var mapViewMode: String = "SATELLITE" // "SATELLITE", "STREET", "RADAR"
     private var mapZoneFilter: String = "ALL" // "ALL", "FLOOR", "WORKING", "ROOM", "OUTSIDE"
+    private var previousTabBeforeProfile: String = "WORKERS"
+    private var workerSearchQuery: String = ""
+    private var cachedSatMap: LiveSatelliteMapView? = null
+    private var cachedSatMapCenterKey: String = ""
     private var isWorkerEditUnlocked: Boolean = false
     private var workersList: List<FirebaseWorkerNode> = emptyList()
     private var selectedWorker: FirebaseWorkerNode? = null
@@ -186,11 +190,34 @@ class MasterExecutiveDashboard(
     }
 
     private fun openMyOwnProfile() {
+        if (activeTab != "PROFILE") previousTabBeforeProfile = activeTab
         selectedWorker = buildSelfFallbackWorkerNode()
         isWorkerEditUnlocked = false
         activeTab = "PROFILE"
         lastRenderedSnapshotKey = ""
         renderCurrentTab()
+    }
+
+    override fun handleBackPress(): Boolean {
+        if (activeTab == "PROFILE") {
+            activeTab = if (previousTabBeforeProfile == "PROFILE") "HOME" else previousTabBeforeProfile
+            renderCurrentTab(preserveScroll = false)
+            return true
+        }
+        if (activeTab != "HOME") {
+            activeTab = "HOME"
+            renderCurrentTab(preserveScroll = false)
+            return true
+        }
+        return false
+    }
+
+    override fun onDestroy() {
+        runCatching {
+            (cachedSatMap?.parent as? ViewGroup)?.removeView(cachedSatMap)
+            cachedSatMap?.destroy()
+        }
+        cachedSatMap = null
     }
 
     private fun buildSelfFallbackWorkerNode(): FirebaseWorkerNode {
@@ -209,6 +236,8 @@ class MasterExecutiveDashboard(
             "ABSENT" -> "A"
             else -> "P"
         }
+        val cachedTopo = SpatialReinforcementEngine.getTopologySummary(activity, store)
+        val cachedHealth = AppHealthManager.inspect(activity, store)
         return FirebaseWorkerNode(
             deviceId = prof.deviceId,
             name = prof.name.ifBlank { "Master Owner" },
@@ -239,24 +268,24 @@ class MasterExecutiveDashboard(
             insideZone = inZone,
             isResident = false,
             aiScore = 95,
-            aiMode = SpatialReinforcementEngine.getTopologySummary(activity, store).statusHeadline,
-            rlDriftMeters = SpatialReinforcementEngine.getTopologySummary(activity, store).driftCorrectedMeters,
-            rlConfidencePct = SpatialReinforcementEngine.getTopologySummary(activity, store).confidencePct,
-            rlWorkVoxels = SpatialReinforcementEngine.getTopologySummary(activity, store).coreWorkVoxelCount,
+            aiMode = cachedTopo.statusHeadline,
+            rlDriftMeters = cachedTopo.driftCorrectedMeters,
+            rlConfidencePct = cachedTopo.confidencePct,
+            rlWorkVoxels = cachedTopo.coreWorkVoxelCount,
             totalUnits = monthMap.values.sumOf { it.hajriUnits() },
             doubleCount = monthMap.values.count { it.status == "DOUBLE" },
             shiftChangeCount = monthMap.values.count { it.status == "SHIFT_CHANGE" },
             absentCount = monthMap.values.count { it.status == "ABSENT" },
             recordsMap = monthMap,
-            permFineLoc = AppHealthManager.inspect(activity, store).permFineLoc,
-            permBgLoc = AppHealthManager.inspect(activity, store).permBgLoc,
-            gpsOn = AppHealthManager.inspect(activity, store).gpsOn,
-            batteryUnrestricted = AppHealthManager.inspect(activity, store).batteryUnrestricted,
-            batterySaverOn = AppHealthManager.inspect(activity, store).batterySaverOn,
-            clockOk = AppHealthManager.inspect(activity, store).clockOk,
-            notifAllowed = AppHealthManager.inspect(activity, store).notifAllowed,
+            permFineLoc = cachedHealth.permFineLoc,
+            permBgLoc = cachedHealth.permBgLoc,
+            gpsOn = cachedHealth.gpsOn,
+            batteryUnrestricted = cachedHealth.batteryUnrestricted,
+            batterySaverOn = cachedHealth.batterySaverOn,
+            clockOk = cachedHealth.clockOk,
+            notifAllowed = cachedHealth.notifAllowed,
             hasHealthTelemetry = true,
-            healthSummary = AppHealthManager.inspect(activity, store).shortSummary()
+            healthSummary = cachedHealth.shortSummary()
         )
     }
 
@@ -818,6 +847,7 @@ class MasterExecutiveDashboard(
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { setMargins(0, dp(8), 0, 0) }
             setOnClickListener {
+                if (activeTab != "PROFILE") previousTabBeforeProfile = activeTab
                 selectedWorker = w
                 isWorkerEditUnlocked = false
                 activeTab = "PROFILE"
@@ -948,17 +978,136 @@ class MasterExecutiveDashboard(
         filterScroll.addView(filterRow)
         body.addView(filterScroll)
 
-        val filtered = projections.filter { p ->
-            when (workerFilter) {
-                "ISSUES" -> evaluateWorkerHealthBadge(p.worker).level != "HEALTHY"
-                "FLOOR", "PRESENT" -> p.zoneCategory == "FLOOR" || p.zoneCategory == "WORKING"
-                "WORKING" -> p.zoneCategory == "WORKING"
-                "ROOM" -> p.zoneCategory == "ROOM"
-                "OUTSIDE" -> p.zoneCategory == "OUTSIDE"
-                "DOUBLE" -> p.worker.todayStatus == "DOUBLE"
-                else -> true
+        // V11.15 Instant Worker Search Pill
+        val searchWrap = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(4), dp(10), dp(4))
+            background = roundedRect("#FFFFFF", dp(14), "#CBD5E1", dp(1))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(8), 0, dp(4)) }
+        }
+        val etSearchWk = EditText(activity).apply {
+            hint = "🔍 Search worker by name or mobile..."
+            setText(workerSearchQuery)
+            setSelection(workerSearchQuery.length)
+            setTextColor(Color.parseColor("#0F172A"))
+            setHintTextColor(Color.parseColor("#94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
+            background = null
+            setSingleLine(true)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        searchWrap.addView(etSearchWk)
+        if (workerSearchQuery.isNotBlank()) {
+            searchWrap.addView(TextView(activity).apply {
+                text = "✕"
+                setTextColor(Color.parseColor("#64748B"))
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
+                setTypeface(null, Typeface.BOLD)
+                setPadding(dp(8), dp(4), dp(4), dp(4))
+                setOnClickListener {
+                    workerSearchQuery = ""
+                    renderCurrentTab(preserveScroll = true)
+                }
+            })
+        }
+        body.addView(searchWrap)
+
+        // V11.15 1-Tap Bulk Remind All Issues Banner
+        if (healthIssueCnt > 0 && (workerFilter == "ISSUES" || workerFilter == "ALL")) {
+            val issueWorkers = projections.filter { evaluateWorkerHealthBadge(it.worker).level != "HEALTHY" }.map { it.worker }
+            val bulkBar = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(12), dp(9), dp(12), dp(9))
+                background = roundedRect("#FFF1F2", dp(12), "#FDA4AF", dp(1))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { setMargins(0, dp(6), 0, dp(2)) }
+            }
+            bulkBar.addView(TextView(activity).apply {
+                text = "🩺 $healthIssueCnt workers have setup / update issues"
+                setTextColor(Color.parseColor("#9F1239"))
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+                setTypeface(null, Typeface.BOLD)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            bulkBar.addView(TextView(activity).apply {
+                text = "🔔 Remind All"
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+                setTypeface(null, Typeface.BOLD)
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                background = roundedRect("#E11D48", dp(9))
+                setOnClickListener {
+                    val fb = FirebaseSyncManager.get(activity)
+                    for (iw in issueWorkers) {
+                        val b = evaluateWorkerHealthBadge(iw)
+                        val nType = if (b.level == "OLD_APK") "UPDATE" else "FIX_HEALTH"
+                        fb.sendRemoteNudge(
+                            iw.deviceId,
+                            nType,
+                            if (nType == "UPDATE") "⬇️ Auto Hajri Update Zaroori Hai" else "🩺 Auto Hajri Setting Fix Karein",
+                            "Kripya Auto Hajri kholkar apna setup / update fix kar lein (${b.issues.joinToString(", ")})."
+                        )
+                    }
+                    Toast.makeText(activity, "🔔 Sent high-priority in-app reminder to ${issueWorkers.size} workers!", Toast.LENGTH_LONG).show()
+                }
+            })
+            body.addView(bulkBar)
+        }
+
+        val listContainer = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        fun renderFilteredRows(queryText: String) {
+            listContainer.removeAllViews()
+            val q = queryText.trim().lowercase(Locale.US)
+            val filtered = projections.filter { p ->
+                val matchesZone = when (workerFilter) {
+                    "ISSUES" -> evaluateWorkerHealthBadge(p.worker).level != "HEALTHY"
+                    "FLOOR", "PRESENT" -> p.zoneCategory == "FLOOR" || p.zoneCategory == "WORKING"
+                    "WORKING" -> p.zoneCategory == "WORKING"
+                    "ROOM" -> p.zoneCategory == "ROOM"
+                    "OUTSIDE" -> p.zoneCategory == "OUTSIDE"
+                    "DOUBLE" -> p.worker.todayStatus == "DOUBLE"
+                    else -> true
+                }
+                val matchesSearch = q.isEmpty() ||
+                    p.worker.name.lowercase(Locale.US).contains(q) ||
+                    p.worker.phone.contains(q) ||
+                    p.worker.companyName.lowercase(Locale.US).contains(q)
+                matchesZone && matchesSearch
+            }
+            if (filtered.isEmpty()) {
+                listContainer.addView(TextView(activity).apply {
+                    text = "No workers match this filter/search."
+                    setTextColor(Color.parseColor("#64748B"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+                    setPadding(dp(8), dp(16), dp(8), dp(8))
+                })
+            } else {
+                for (p in filtered) {
+                    listContainer.addView(buildProjectedWorkerRowView(p))
+                }
             }
         }
+        renderFilteredRows(workerSearchQuery)
+        etSearchWk.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                workerSearchQuery = s?.toString().orEmpty()
+                renderFilteredRows(workerSearchQuery)
+            }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+        body.addView(listContainer)
+        host.addView(body)
+        return
 
         if (filtered.isEmpty()) {
             body.addView(TextView(activity).apply {
@@ -1970,23 +2119,45 @@ class MasterExecutiveDashboard(
                 )
             }
             val workersJson = LiveSatelliteMapView.buildWorkersJson(pinList, centerLat, centerLng)
-            val satMap = LiveSatelliteMapView(
-                context = activity,
-                centerLat = centerLat,
-                centerLng = centerLng,
-                factoryName = activeComp.companyName,
-                radiusMeters = activeComp.radiusMeters.coerceAtLeast(100f),
-                initialStyle = mapViewMode,
-                workersJson = workersJson,
-                selectedDeviceId = sel.deviceId,
-                onWorkerTapped = { devId ->
-                    val match = allProjections.find { it.worker.deviceId == devId }?.worker
-                    if (match != null) {
-                        selectedWorker = match
-                        renderCurrentTab(preserveScroll = true)
-                    }
+            val centerKey = String.format(Locale.US, "%.4f,%.4f", centerLat, centerLng)
+            val onPinTap: (String) -> Unit = { devId ->
+                val match = allProjections.find { it.worker.deviceId == devId }?.worker
+                if (match != null) {
+                    selectedWorker = match
+                    renderCurrentTab(preserveScroll = true)
                 }
-            ).apply {
+            }
+            val satMap = if (cachedSatMap != null && cachedSatMapCenterKey == centerKey) {
+                val reused = cachedSatMap!!
+                (reused.parent as? ViewGroup)?.removeView(reused)
+                reused.updateMapState(
+                    workersJson,
+                    sel.deviceId,
+                    mapViewMode,
+                    activeComp.radiusMeters.coerceAtLeast(100f),
+                    onPinTap
+                )
+                reused
+            } else {
+                runCatching {
+                    (cachedSatMap?.parent as? ViewGroup)?.removeView(cachedSatMap)
+                    cachedSatMap?.destroy()
+                }
+                LiveSatelliteMapView(
+                    context = activity,
+                    centerLat = centerLat,
+                    centerLng = centerLng,
+                    factoryName = activeComp.companyName,
+                    radiusMeters = activeComp.radiusMeters.coerceAtLeast(100f),
+                    initialStyle = mapViewMode,
+                    workersJson = workersJson,
+                    selectedDeviceId = sel.deviceId,
+                    onWorkerTapped = onPinTap
+                ).also {
+                    cachedSatMap = it
+                    cachedSatMapCenterKey = centerKey
+                }
+            }.apply {
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.MATCH_PARENT
@@ -2135,6 +2306,7 @@ class MasterExecutiveDashboard(
             showSupervisedAiZoneTeachDialog(sel)
         })
         selBtnRow.addView(makeActionBtn("👤 Profile", "#4F46E5") {
+            if (activeTab != "PROFILE") previousTabBeforeProfile = activeTab
             selectedWorker = sel
             isWorkerEditUnlocked = false
             activeTab = "PROFILE"
@@ -3110,26 +3282,34 @@ class MasterExecutiveDashboard(
         )
         val statusCodes = arrayOf("PRESENT_DAY", "PRESENT_NIGHT", "DOUBLE", "SHIFT_CHANGE", "ABSENT", "CLEAR")
 
-        AlertDialog.Builder(activity)
-            .setTitle("📅 Edit Hajri: ${w.name} ($dateStr · Now: $curLabel)")
-            .setItems(options) { _, which ->
-                val chosen = statusCodes[which]
-                FirebaseSyncManager.get(activity).overrideRemoteWorkerDateRecord(
-                    targetDeviceId = w.deviceId,
-                    dateStr = dateStr,
-                    newStatus = chosen,
-                    existingInTime = currentRec?.dayTime?.ifBlank { w.inTime } ?: w.inTime
-                ) { ok ->
-                    Toast.makeText(
-                        activity,
-                        if (ok) "Updated $dateStr to $chosen for ${w.name} on Firebase!" else "Firebase sync error",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                    refreshFirebaseData()
-                }
+        fun applyStatus(chosen: String) {
+            FirebaseSyncManager.get(activity).overrideRemoteWorkerDateRecord(
+                targetDeviceId = w.deviceId,
+                dateStr = dateStr,
+                newStatus = chosen,
+                existingInTime = currentRec?.dayTime?.ifBlank { w.inTime } ?: w.inTime
+            ) { ok ->
+                Toast.makeText(
+                    activity,
+                    if (ok) "Updated $dateStr to $chosen for ${w.name}!" else "Firebase sync error",
+                    Toast.LENGTH_SHORT
+                ).show()
+                refreshFirebaseData()
             }
-            .setNegativeButton("Cancel", null)
-            .show()
+        }
+        MasterSheetUi.showOptionsSheet(
+            activity = activity,
+            title = "Edit Hajri · ${w.name}",
+            subtitle = "$dateStr  •  Current status: $curLabel",
+            options = listOf(
+                MasterSheetUi.SheetOption("P", "Single P — Day Shift", "1 Hajri (08:00 AM – 08:00 PM)", "#ECFDF5", "#047857") { applyStatus("PRESENT_DAY") },
+                MasterSheetUi.SheetOption("🌙", "Single P — Night Shift", "1 Hajri (08:00 PM – 08:00 AM)", "#EEF2FF", "#3730A3") { applyStatus("PRESENT_NIGHT") },
+                MasterSheetUi.SheetOption("PP", "Double Duty — Day + Night", "2 Hajri Units (24H Shift)", "#E0F2FE", "#0369A1") { applyStatus("DOUBLE") },
+                MasterSheetUi.SheetOption("⇄", "Shift Change", "1 Hajri (Day ⇄ Night transition)", "#FEF3C7", "#B45309") { applyStatus("SHIFT_CHANGE") },
+                MasterSheetUi.SheetOption("A", "Mark Absent", "0 Hajri Units", "#FFF1F2", "#BE123C") { applyStatus("ABSENT") },
+                MasterSheetUi.SheetOption("🗑️", "Clear / Delete Record", "Remove attendance entry for $dateStr", "#F1F5F9", "#475569") { applyStatus("CLEAR") }
+            )
+        )
     }
 
     private fun showRemoteWorkerAllSystemsDialog(w: FirebaseWorkerNode) {
@@ -3441,19 +3621,21 @@ class MasterExecutiveDashboard(
     }
 
     private fun showSendWorkerReminderDialog(w: FirebaseWorkerNode, issues: List<String>) {
+        val fb = FirebaseSyncManager.get(activity)
         val hasValidPhone = AppHealthManager.isValidIndianMobile(w.phone)
-        val options = arrayOf(
-            "🔔 In-App: App Update Reminder (No Phone Needed · Voice Guide)",
-            "🩺 In-App: Fix Permissions / Battery Reminder (No Phone Needed)",
-            "📱 In-App: Ask Worker to Enter 10-Digit Mobile Number",
-            if (hasValidPhone) "📲 WhatsApp: Send Update & Fix Link to ${w.phone}" else "📲 WhatsApp: Share Update Link to Factory Group"
-        )
-        AlertDialog.Builder(activity)
-            .setTitle("🔔 Send Reminder to ${w.name}")
-            .setItems(options) { _, which ->
-                val fb = FirebaseSyncManager.get(activity)
-                when (which) {
-                    0 -> fb.sendRemoteNudge(
+        MasterSheetUi.showOptionsSheet(
+            activity = activity,
+            title = "Send Reminder · ${w.name}",
+            subtitle = if (hasValidPhone) "Phone: ${w.phone} • Choose in-app push or WhatsApp" else "No phone saved — In-App Push works directly via device ID",
+            options = listOf(
+                MasterSheetUi.SheetOption(
+                    "⬇️",
+                    "App Update Reminder (In-App + Voice)",
+                    "High-priority notification + Kore Hindi update guide (No phone needed)",
+                    "#ECFDF5",
+                    "#047857"
+                ) {
+                    fb.sendRemoteNudge(
                         w.deviceId,
                         "UPDATE",
                         "⬇️ Auto Hajri Update Zaroori Hai",
@@ -3461,7 +3643,15 @@ class MasterExecutiveDashboard(
                     ) { ok ->
                         Toast.makeText(activity, if (ok) "🔔 In-App Update Reminder bhej diya!" else "Firebase error", Toast.LENGTH_SHORT).show()
                     }
-                    1 -> fb.sendRemoteNudge(
+                },
+                MasterSheetUi.SheetOption(
+                    "🩺",
+                    "Fix Permissions / Battery Reminder",
+                    "Opens App Health Manager with 1-tap fix on worker's phone",
+                    "#FFF1F2",
+                    "#BE123C"
+                ) {
+                    fb.sendRemoteNudge(
                         w.deviceId,
                         "FIX_HEALTH",
                         "🩺 Auto Hajri Setting Fix Karein",
@@ -3469,7 +3659,15 @@ class MasterExecutiveDashboard(
                     ) { ok ->
                         Toast.makeText(activity, if (ok) "🔔 In-App Health Reminder bhej diya!" else "Firebase error", Toast.LENGTH_SHORT).show()
                     }
-                    2 -> fb.sendRemoteNudge(
+                },
+                MasterSheetUi.SheetOption(
+                    "📱",
+                    "Request Valid 10-Digit Mobile Number",
+                    "Prompts worker to enter their real 10-digit Indian mobile number",
+                    "#FEF3C7",
+                    "#B45309"
+                ) {
+                    fb.sendRemoteNudge(
                         w.deviceId,
                         "FIX_PHONE",
                         "📱 Apna 10-Digit Mobile Number Daalein",
@@ -3477,81 +3675,41 @@ class MasterExecutiveDashboard(
                     ) { ok ->
                         Toast.makeText(activity, if (ok) "🔔 Mobile Number Reminder bhej diya!" else "Firebase error", Toast.LENGTH_SHORT).show()
                     }
-                    3 -> {
-                        val apkLink = "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Worker.apk"
-                        val issueNote = if (issues.isNotEmpty()) " (${issues.joinToString(", ")})" else ""
-                        val msg = "Namaste ${w.name}, Auto Hajri Pro ka naya update aa gaya hai$issueNote. Is link par tap karke update kar lein: $apkLink"
-                        val ten = AppHealthManager.extractTenDigitIndianMobile(w.phone)
-                        val uri = if (ten != null) {
-                            Uri.parse("https://wa.me/91$ten?text=${Uri.encode(msg)}")
-                        } else {
-                            Uri.parse("https://wa.me/?text=${Uri.encode(msg)}")
-                        }
-                        runCatching { activity.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+                },
+                MasterSheetUi.SheetOption(
+                    "📲",
+                    if (hasValidPhone) "Send Update Link on WhatsApp" else "Share Update Link to Factory Group",
+                    if (hasValidPhone) "Opens WhatsApp directly for ${w.phone}" else "Pick your factory WhatsApp group or contact",
+                    "#EEF2FF",
+                    "#3730A3"
+                ) {
+                    val apkLink = "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Worker.apk"
+                    val issueNote = if (issues.isNotEmpty()) " (${issues.joinToString(", ")})" else ""
+                    val msg = "Namaste ${w.name}, Auto Hajri Pro ka naya update aa gaya hai$issueNote. Is link par tap karke update kar lein: $apkLink"
+                    val ten = AppHealthManager.extractTenDigitIndianMobile(w.phone)
+                    val uri = if (ten != null) {
+                        Uri.parse("https://wa.me/91$ten?text=${Uri.encode(msg)}")
+                    } else {
+                        Uri.parse("https://wa.me/?text=${Uri.encode(msg)}")
                     }
+                    runCatching { activity.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
                 }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+            )
+        )
     }
 
     private fun showEditWorkerDialog(w: FirebaseWorkerNode) {
-        val layout = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(14), dp(20), dp(8))
-        }
-        val etName = EditText(activity).apply {
-            hint = "Worker Full Name"
-            setText(w.name)
-        }
-        val etPhone = EditText(activity).apply {
-            hint = "10-Digit Mobile Number (e.g. 9876543210)"
-            inputType = InputType.TYPE_CLASS_PHONE
-            setText(AppHealthManager.extractTenDigitIndianMobile(w.phone) ?: w.phone)
-        }
-        val etCompany = EditText(activity).apply {
-            hint = "Company / Unit Name"
-            setText(w.companyName)
-        }
-        val etRole = EditText(activity).apply {
-            hint = "Role / Shift (e.g. Operator • Day Shift)"
-            setText(w.role)
-        }
-        layout.addView(etName)
-        layout.addView(etPhone)
-        layout.addView(etCompany)
-        layout.addView(etRole)
-
-        val dlg = AlertDialog.Builder(activity)
-            .setTitle("✏️ Edit Worker Profile (Firebase Sync)")
-            .setView(layout)
-            .setPositiveButton("Save to Firebase", null)
-            .setNegativeButton("Cancel", null)
-            .create()
-
-        dlg.setOnShowListener {
-            dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                val rawPhone = etPhone.text.toString().trim()
-                val normalized = if (rawPhone.isBlank()) "" else AppHealthManager.normalizeIndianMobile(rawPhone)
-                if (rawPhone.isNotBlank() && normalized == null) {
-                    etPhone.error = "Exact 10-digit Indian mobile chahiye (6–9 se shuru)"
-                    etPhone.requestFocus()
-                    Toast.makeText(activity, "Galat number! Exact 10-digit mobile daalein.", Toast.LENGTH_SHORT).show()
-                    return@setOnClickListener
-                }
-                FirebaseSyncManager.get(activity).updateRemoteWorkerProfile(
-                    w.deviceId,
-                    etName.text.toString().trim(),
-                    normalized ?: "",
-                    etCompany.text.toString().trim(),
-                    etRole.text.toString().trim()
-                ) {
-                    refreshFirebaseData(showToast = true)
-                }
-                dlg.dismiss()
+        MasterSheetUi.showEditWorkerSheet(activity, w) { name, phone, company, role ->
+            FirebaseSyncManager.get(activity).updateRemoteWorkerProfile(
+                w.deviceId,
+                name,
+                phone,
+                company,
+                role
+            ) {
+                refreshFirebaseData(showToast = true)
             }
         }
-        dlg.show()
     }
 
     private fun exportAllWorkersCsv(list: List<FirebaseWorkerNode>) {

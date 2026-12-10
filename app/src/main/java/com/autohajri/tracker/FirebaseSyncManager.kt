@@ -134,7 +134,7 @@ class FirebaseSyncManager private constructor(context: Context) {
                 }
             }
             if (realtimeLoopActive) {
-                mainHandler.postDelayed(this, 6000L)
+                mainHandler.postDelayed(this, 15000L)
             }
         }
     }

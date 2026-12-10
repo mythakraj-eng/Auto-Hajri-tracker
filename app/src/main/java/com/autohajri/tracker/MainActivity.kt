@@ -23,6 +23,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import android.content.Context
@@ -250,7 +251,27 @@ class MainActivity : AppCompatActivity() {
         if (BuildConfig.IS_MASTER_APP) {
             setupMasterExecutiveOverlay()
         }
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (BuildConfig.IS_MASTER_APP && !masterExecutiveModeActive && masterDashboard != null) {
+                    masterExecutiveModeActive = true
+                    val bDrop = findViewById<android.widget.FrameLayout>(R.id.backdropOverlay)
+                    applyMasterModeLayout(bDrop, bDrop.getChildAt(0))
+                    return
+                }
+                if (masterDashboard?.handleBackPress() == true) {
+                    return
+                }
+                isEnabled = false
+                onBackPressedDispatcher.onBackPressed()
+            }
+        })
         refreshAll()
+    }
+
+    override fun onDestroy() {
+        masterDashboard?.onDestroy()
+        super.onDestroy()
     }
 
     private fun setupMasterExecutiveOverlay() {

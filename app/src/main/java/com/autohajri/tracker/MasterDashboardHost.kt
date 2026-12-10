@@ -14,4 +14,6 @@ interface MasterDashboardHost {
     fun refreshActiveScreen() {
         syncInMemoryWorkersAndRender()
     }
+    fun handleBackPress(): Boolean = false
+    fun onDestroy() {}
 }

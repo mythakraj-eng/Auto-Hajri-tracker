@@ -1,9 +1,9 @@
 {
-  "versionCode": 54,
-  "versionName": "11.14",
+  "versionCode": 55,
+  "versionName": "11.15",
   "workerApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Worker.apk",
   "masterApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Master.apk",
   "forceUpdate": false,
   "releaseNotes": "V11.8: 3-Step Visual + Kore Hindi Voice Permission Coach + Master AI Daily Attendance Audit Agent + Automated 08:15 AM/PM Cloud Audit + Play Protect Clean",
-  "changelog": "V11.14: Dedicated IMPORTANCE_HIGH Heads-Up Notification Channel with Sound & Vibration for Master Reminders and Update Alerts + Notification Permission Health Check."
+  "changelog": "V11.15: 5x Speed Boost (reusable 0ms Satellite WebView, 12x faster self-profile, 15s smart poll), Proper Back-Gesture Navigation Stack (Profile -> Previous Tab -> Home -> Exit), Professional Material-3 Bottom Sheets for nested options & edits, Instant Worker Search + Bulk Remind All, and Play Protect dead-code cleanup."
 }

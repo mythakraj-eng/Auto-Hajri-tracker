@@ -246,42 +246,6 @@ object NotificationHelper {
         }
     }
 
-    fun showPreDownloadedUpdateReady(context: Context, versionName: String, apkFile: File) {
-        val appCtx = context.applicationContext
-        ensureChannels(appCtx)
-        if (!canPostNotifications(appCtx)) return
-        runCatching {
-            val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-            val apkUri: Uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                FileProvider.getUriForFile(appCtx, "${appCtx.packageName}.fileprovider", apkFile)
-            } else {
-                Uri.fromFile(apkFile)
-            }
-            val installIntent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(apkUri, "application/vnd.android.package-archive")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            val piFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            } else {
-                PendingIntent.FLAG_UPDATE_CURRENT
-            }
-            val pi = PendingIntent.getActivity(appCtx, NOTIF_ID_OTA_UPDATE, installIntent, piFlags)
-            val notif = NotificationCompat.Builder(appCtx, CHANNEL_ALERTS_ID)
-                .setSmallIcon(R.drawable.ic_hajri_logo)
-                .setContentTitle("⬇ Auto Hajri v$versionName Ready (100% Downloaded)")
-                .setContentText("Naya update background mein download ho gaya hai — Install karne ke liye yahan tap karein.")
-                .setSilent(true)
-                .setOnlyAlertOnce(true)
-                .setAutoCancel(true)
-                .setPriority(NotificationCompat.PRIORITY_LOW)
-                .setContentIntent(pi)
-                .build()
-            nm.notify(NOTIF_ID_OTA_UPDATE, notif)
-        }
-    }
-
     fun showConfirmationPrompt(context: Context, shift: String, dutyDate: String) {
         AutoHajriForegroundService.syncLiveNotification(context)
     }
