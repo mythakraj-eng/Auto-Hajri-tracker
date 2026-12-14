@@ -123,6 +123,7 @@ class MasterExecutiveDashboard(
 
         rootLayout.addView(viewportScroll)
         rootLayout.addView(bottomNavRow)
+        MasterHourlyReminderScheduler.syncSchedule(activity)
 
         val instantList = FirebaseSyncManager.get(activity).getCachedWorkersInstant()
         workersList = if (instantList.isNotEmpty()) instantList else listOf(buildSelfFallbackWorkerNode())
@@ -2560,6 +2561,10 @@ class MasterExecutiveDashboard(
         })
         masterHero.addView(hideToggleBar)
         body.addView(masterHero)
+        body.addView(MasterHourlyReminderUi.buildSettingsCard(activity, store) {
+            lastRenderedSnapshotKey = ""
+            renderCurrentTab()
+        })
 
         val compHubCard = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
