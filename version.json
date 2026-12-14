@@ -1,9 +1,9 @@
 {
-  "versionCode": 56,
-  "versionName": "11.16",
+  "versionCode": 57,
+  "versionName": "11.16.1",
   "workerApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Worker.apk",
   "masterApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Master.apk",
   "forceUpdate": false,
   "releaseNotes": "V11.8: 3-Step Visual + Kore Hindi Voice Permission Coach + Master AI Daily Attendance Audit Agent + Automated 08:15 AM/PM Cloud Audit + Play Protect Clean",
-  "changelog": "V11.16: Master-Only Full-Control Hourly Duty Reminder \u2014 Shift-aware (Auto Day/Night, Custom Hours, 24x7), Full-Screen Alarm Over Any App + Lock-Screen Wake, Per-Hour Custom Reminder Content + On-Device Hindi/English TTS, and Hands-Free Custom Voice Commands (Dismiss / Snooze / Mute). Zero changes to Worker APK."
+  "changelog": "V11.16.1: Fixed MasterHourlyReminderUi compile bug so the full-control Hourly Duty Reminder card now appears in Master -> More tab (Full-Screen Over Any App, Per-Hour Custom Content, TTS, and Custom Voice Commands)."
 }
