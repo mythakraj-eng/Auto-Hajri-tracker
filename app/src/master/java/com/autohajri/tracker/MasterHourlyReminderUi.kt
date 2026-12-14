@@ -371,6 +371,47 @@ object MasterHourlyReminderUi {
         }
     }
 
+    private fun <T> addChipStrip(
+        activity: Activity,
+        col: LinearLayout,
+        items: List<Pair<T, String>>,
+        selected: () -> T,
+        onSelect: (T) -> Unit
+    ) {
+        val hs = HorizontalScrollView(activity).apply { isHorizontalScrollBarEnabled = false }
+        val row = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        val views = mutableListOf<Pair<T, TextView>>()
+        fun paint() {
+            val cur = selected()
+            views.forEach { (v, tv) ->
+                val on = v == cur
+                tv.setTextColor(if (on) Color.parseColor("#0F172A") else Color.parseColor("#CBD5E1"))
+                tv.background = pill(activity, if (on) "#EAB308" else "#1E293B", 14, if (on) "#EAB308" else "#475569", 1)
+            }
+        }
+        items.forEach { (value, label) ->
+            val tv = TextView(activity).apply {
+                text = label
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+                setTypeface(null, Typeface.BOLD)
+                setPadding(dp(activity, 12), dp(activity, 7), dp(activity, 12), dp(activity, 7))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { setMargins(0, 0, dp(activity, 6), dp(activity, 6)) }
+                setOnClickListener {
+                    onSelect(value)
+                    paint()
+                }
+            }
+            views.add(value to tv)
+            row.addView(tv)
+        }
+        paint()
+        hs.addView(row)
+        col.addView(hs)
+    }
+
     /**
      * Full-Control Material-3 Bottom Sheet exposing EVERY reminder setting.
      */
@@ -461,40 +502,7 @@ object MasterHourlyReminderUi {
             }.also { col.addView(it) }
         }
 
-        fun <T> chipStrip(items: List<Pair<T, String>>, selected: () -> T, onSelect: (T) -> Unit) {
-            val hs = HorizontalScrollView(activity).apply { isHorizontalScrollBarEnabled = false }
-            val row = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-            val views = mutableListOf<Pair<T, TextView>>()
-            fun paint() {
-                val cur = selected()
-                views.forEach { (v, tv) ->
-                    val on = v == cur
-                    tv.setTextColor(if (on) Color.parseColor("#0F172A") else Color.parseColor("#CBD5E1"))
-                    tv.background = pill(activity, if (on) "#EAB308" else "#1E293B", 14, if (on) "#EAB308" else "#475569", 1)
-                }
-            }
-            items.forEach { (value, label) ->
-                val tv = TextView(activity).apply {
-                    text = label
-                    setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
-                    setTypeface(null, Typeface.BOLD)
-                    setPadding(dp(activity, 12), dp(activity, 7), dp(activity, 12), dp(activity, 7))
-                    layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply { setMargins(0, 0, dp(activity, 6), dp(activity, 6)) }
-                    setOnClickListener {
-                        onSelect(value)
-                        paint()
-                    }
-                }
-                views.add(value to tv)
-                row.addView(tv)
-            }
-            paint()
-            hs.addView(row)
-            col.addView(hs)
-        }
+
 
         fun toggleRow(label: String, getter: () -> Boolean, setter: (Boolean) -> Unit) {
             val row = LinearLayout(activity).apply {
@@ -535,7 +543,9 @@ object MasterHourlyReminderUi {
 
         // 1. SHIFT & SCHEDULE TIMING
         sectionHeader("1. SHIFT WINDOW & CADENCE")
-        chipStrip(
+        addChipStrip(
+            activity,
+            col,
             listOf(
                 MasterHourlyReminderStore.SHIFT_AUTO to "Auto Shift",
                 MasterHourlyReminderStore.SHIFT_DAY_ONLY to "Day (08-20)",
@@ -590,7 +600,9 @@ object MasterHourlyReminderUi {
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
             setPadding(0, dp(activity, 2), 0, dp(activity, 4))
         })
-        chipStrip(
+        addChipStrip(
+            activity,
+            col,
             listOf(30 to "30 min", 45 to "45 min", 60 to "1 Hour", 90 to "90 min", 120 to "2 Hours"),
             selected = { working.intervalMinutes },
             onSelect = { working = working.copy(intervalMinutes = it) }
@@ -602,7 +614,9 @@ object MasterHourlyReminderUi {
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
             setPadding(0, dp(activity, 2), 0, dp(activity, 4))
         })
-        chipStrip(
+        addChipStrip(
+            activity,
+            col,
             listOf(0 to ":00", 5 to ":05", 15 to ":15", 30 to ":30", 45 to ":45"),
             selected = { working.minuteOffset },
             onSelect = { working = working.copy(minuteOffset = it) }
@@ -622,7 +636,7 @@ object MasterHourlyReminderUi {
             working.defaultMessage,
             "e.g. Hourly floor & machine round"
         )
-        col.addView(TextView(activity).apply {
+        val btnPerHour = TextView(activity).apply {
             text = "🕒 Edit Per-Hour Custom Messages (${working.perHourMessages.size} configured) ›"
             setTextColor(Color.parseColor("#FDE68A"))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
@@ -633,13 +647,14 @@ object MasterHourlyReminderUi {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { setMargins(0, dp(activity, 2), 0, dp(activity, 6)) }
-            setOnClickListener {
-                showPerHourMessagesSheet(activity, working) { updatedMap ->
-                    working = working.copy(perHourMessages = updatedMap)
-                    text = "🕒 Edit Per-Hour Custom Messages (${updatedMap.size} configured) ›"
-                }
+        }
+        btnPerHour.setOnClickListener {
+            showPerHourMessagesSheet(activity, working) { updatedMap ->
+                working = working.copy(perHourMessages = updatedMap)
+                btnPerHour.text = "🕒 Edit Per-Hour Custom Messages (${updatedMap.size} configured) ›"
             }
-        })
+        }
+        col.addView(btnPerHour)
 
         // 3. DISPLAY, AUDIO & TTS CONTROLS
         sectionHeader("3. FULL-SCREEN, VOICE & AUDIO")
@@ -665,7 +680,9 @@ object MasterHourlyReminderUi {
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
             setPadding(0, dp(activity, 4), 0, dp(activity, 4))
         })
-        chipStrip(
+        addChipStrip(
+            activity,
+            col,
             listOf(
                 MasterHourlyReminderStore.LANG_HI_IN to "Hindi / Hinglish",
                 MasterHourlyReminderStore.LANG_EN_IN to "English (India)"
@@ -673,7 +690,9 @@ object MasterHourlyReminderUi {
             selected = { working.ttsLanguage },
             onSelect = { working = working.copy(ttsLanguage = it) }
         )
-        chipStrip(
+        addChipStrip(
+            activity,
+            col,
             listOf(0.8f to "Slow 0.8×", 1.0f to "Normal 1.0×", 1.2f to "Fast 1.2×"),
             selected = { working.ttsSpeechRate },
             onSelect = { working = working.copy(ttsSpeechRate = it) }
@@ -685,7 +704,9 @@ object MasterHourlyReminderUi {
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
             setPadding(0, dp(activity, 4), 0, dp(activity, 4))
         })
-        chipStrip(
+        addChipStrip(
+            activity,
+            col,
             listOf(5 to "5 min", 10 to "10 min", 15 to "15 min", 20 to "20 min"),
             selected = { working.snoozeMinutes },
             onSelect = { working = working.copy(snoozeMinutes = it) }
@@ -697,7 +718,9 @@ object MasterHourlyReminderUi {
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
             setPadding(0, dp(activity, 4), 0, dp(activity, 4))
         })
-        chipStrip(
+        addChipStrip(
+            activity,
+            col,
             listOf(30 to "30 sec", 60 to "60 sec", 120 to "2 min", 0 to "Never"),
             selected = { working.autoDismissSeconds },
             onSelect = { working = working.copy(autoDismissSeconds = it) }
