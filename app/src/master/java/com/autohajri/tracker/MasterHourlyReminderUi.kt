@@ -138,7 +138,7 @@ object MasterHourlyReminderUi {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(0, dp(10), 0, dp(10)) }
+            ).apply { setMargins(0, dp(activity, 10), 0, dp(activity, 10)) }
             if (muted) {
                 setOnClickListener {
                     MasterHourlyReminderStore.clearMute(activity)
