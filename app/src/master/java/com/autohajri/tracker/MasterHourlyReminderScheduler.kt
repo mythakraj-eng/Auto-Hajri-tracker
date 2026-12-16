@@ -11,16 +11,13 @@ import android.media.RingtoneManager
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
-import android.speech.tts.TextToSpeech
 import androidx.core.app.NotificationCompat
 import java.util.Calendar
-import java.util.Locale
 
 /**
- * V11.16 Master-Only Hourly Duty Reminder Scheduler & Trigger Dispatcher.
- * Schedules exact top-of-hour pulses via AlarmManager.setAlarmClock (Play-Protect safe,
- * no SCHEDULE_EXACT_ALARM needed) and dispatches Full-Screen Over-Any-App overlays,
- * Lock-Screen Full-Screen Intents, or High-Priority Voice/Chime banners.
+ * V11.17 Master-Only Hourly Duty Reminder Scheduler & Trigger Dispatcher.
+ * Uses MasterReminderVoiceEngine for smooth Studio Human / Neural HD / Custom Audio playback
+ * even when running in banner-only mode.
  */
 object MasterHourlyReminderScheduler {
 
@@ -41,14 +38,15 @@ object MasterHourlyReminderScheduler {
     const val EXTRA_PROGRESS_LINE = "extra_progress_line"
     const val EXTRA_COMPANY_NAME = "extra_company_name"
 
+    private var bgVoiceEngine: MasterReminderVoiceEngine? = null
+
     fun ensureChannel(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
         if (nm.getNotificationChannel(CHANNEL_ID) != null) return
-        val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+        val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
         val audioAttrs = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_ALARM)
+            .setUsage(AudioAttributes.USAGE_NOTIFICATION)
             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
             .build()
         val ch = NotificationChannel(
@@ -58,7 +56,7 @@ object MasterHourlyReminderScheduler {
         ).apply {
             description = "Shift-aware hourly duty reminders & full-screen alarms for Auto Hajri Master"
             enableVibration(true)
-            vibrationPattern = longArrayOf(0L, 350L, 200L, 350L)
+            vibrationPattern = longArrayOf(0L, 300L, 180L, 300L)
             lockscreenVisibility = NotificationCompat.VISIBILITY_PUBLIC
             setSound(soundUri, audioAttrs)
         }
@@ -96,6 +94,8 @@ object MasterHourlyReminderScheduler {
     }
 
     fun cancelNotification(context: Context) {
+        runCatching { bgVoiceEngine?.release() }
+        bgVoiceEngine = null
         val nm = context.applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         runCatching { nm?.cancel(NOTIFICATION_ID) }
     }
@@ -200,6 +200,10 @@ object MasterHourlyReminderScheduler {
 
         val timeLabel = MasterHourlyReminderStore.formatTimeShort(now.timeInMillis)
         val wantsFullScreen = cfg.alertStyle == MasterHourlyReminderStore.STYLE_FULL_SCREEN || cfg.fullScreenOverApps
+        val canOverlay = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(app)
+        val pm = app.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val screenOff = pm != null && !pm.isInteractive
+        val launchingActivity = wantsFullScreen && (isTest || canOverlay || screenOff)
 
         val notifBuilder = NotificationCompat.Builder(app, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_hajri_logo)
@@ -210,6 +214,7 @@ object MasterHourlyReminderScheduler {
             .setCategory(NotificationCompat.CATEGORY_ALARM)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setAutoCancel(true)
+            .setSilent(launchingActivity) // Prevent notification sound from overlapping Activity's clean voice engine!
             .setContentIntent(fullScreenPi)
             .addAction(0, "Dismiss", dismissPi)
             .addAction(0, "Snooze ${cfg.snoozeMinutes}m", snoozePi)
@@ -222,29 +227,15 @@ object MasterHourlyReminderScheduler {
         val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         runCatching { nm?.notify(NOTIFICATION_ID, notifBuilder.build()) }
 
-        val canOverlay = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(app)
-        val pm = app.getSystemService(Context.POWER_SERVICE) as? PowerManager
-        val screenOff = pm != null && !pm.isInteractive
-
-        if (wantsFullScreen && (isTest || canOverlay || screenOff)) {
+        if (launchingActivity) {
             runCatching { app.startActivity(fullScreenIntent) }
         } else if (cfg.speakAloud && cfg.alertStyle != MasterHourlyReminderStore.STYLE_CHIME_ONLY) {
-            speakOnceInBackground(app, message, cfg)
-        }
-    }
-
-    private fun speakOnceInBackground(context: Context, text: String, cfg: MasterHourlyReminderStore.Config) {
-        var ttsRef: TextToSpeech? = null
-        ttsRef = TextToSpeech(context.applicationContext) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                val loc = if (cfg.ttsLanguage == MasterHourlyReminderStore.LANG_EN_IN) {
-                    Locale("en", "IN")
-                } else {
-                    Locale("hi", "IN")
-                }
-                ttsRef?.language = loc
-                ttsRef?.setSpeechRate(cfg.ttsSpeechRate)
-                ttsRef?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "master_bg_hourly")
+            runCatching { bgVoiceEngine?.release() }
+            val engine = MasterReminderVoiceEngine(app)
+            bgVoiceEngine = engine
+            engine.playAlertSequence(message, cfg.copy(playChime = false)) {
+                runCatching { engine.release() }
+                if (bgVoiceEngine === engine) bgVoiceEngine = null
             }
         }
     }
