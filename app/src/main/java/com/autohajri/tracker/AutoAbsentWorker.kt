@@ -169,7 +169,7 @@ class AutoAbsentWorker(
             if (nowMins < 8 * 60 + 5) return
 
             val target = (now.clone() as Calendar).apply { add(Calendar.DAY_OF_MONTH, -1) }
-            if (target.get(Calendar.DAY_OF_WEEK) == cfg.weekOffDay) return
+            if (cfg.weekOffDay > 0 && target.get(Calendar.DAY_OF_WEEK) == cfg.weekOffDay) return
             val dateStr = store.formatDate(target)
             val targetStart = (target.clone() as Calendar).apply {
                 set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)

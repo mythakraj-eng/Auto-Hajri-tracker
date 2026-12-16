@@ -258,7 +258,7 @@ class MasterExecutiveDashboard(
             "DOUBLE" -> "PP"
             "WORKING" -> "⏳"
             "WORKING_DOUBLE" -> "P⏳"
-            "SHIFT_CHANGE" -> "⇄"
+            "SHIFT_CHANGE" -> "P⇄"
             "ABSENT" -> "A"
             else -> "P"
         }
@@ -753,7 +753,7 @@ class MasterExecutiveDashboard(
             setTypeface(null, Typeface.BOLD)
         })
         auditCard.addView(TextView(activity).apply {
-            text = "✅ P: ${auditReport.verifiedPresent}  •  ⚡ PP: ${auditReport.verifiedDouble}  •  ⏳ Work: ${auditReport.workingNow}  •  ⇄ ${auditReport.shiftChangeCount}  •  ❌ A: ${auditReport.absentCount}"
+            text = "✅ P: ${auditReport.verifiedPresent}  •  ⚡ PP: ${auditReport.verifiedDouble}  •  ⏳ Work: ${auditReport.workingNow}  •  P⇄ ${auditReport.shiftChangeCount}  •  ❌ A: ${auditReport.absentCount}"
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
             setTypeface(null, Typeface.BOLD)
@@ -928,7 +928,7 @@ class MasterExecutiveDashboard(
             "PP" -> "#EEF2FF" to "#3730A3"
             "P" -> "#ECFDF5" to "#047857"
             "⏳", "P⏳" -> "#E0F2FE" to "#0369A1"
-            "⇄" -> "#FEF3C7" to "#92400E"
+            "P⇄", "⇄" -> "#FEF3C7" to "#92400E"
             "A" -> "#FFE4E6" to "#9F1239"
             else -> "#F1F5F9" to "#475569"
         }
@@ -1674,7 +1674,7 @@ class MasterExecutiveDashboard(
             ).apply { setMargins(0, dp(12), 0, 0) }
         }
         calCard.addView(TextView(activity).apply {
-            text = "📅 Monthly 3×11 Hajri Calendar (${w.totalUnits}P • ${w.doubleCount}PP • ${w.shiftChangeCount}⇄ • ${w.absentCount}A)"
+            text = "📅 Monthly 3×11 Hajri Calendar (${w.totalUnits}P • ${w.doubleCount}PP • ${w.shiftChangeCount}P⇄ • ${w.absentCount}A)"
             setTextColor(Color.parseColor("#0F172A"))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
             setTypeface(null, Typeface.BOLD)
@@ -1713,7 +1713,7 @@ class MasterExecutiveDashboard(
                         "DOUBLE" -> Triple("#EEF2FF", "#3730A3", "PP")
                         "WORKING" -> Triple("#E0F2FE", "#0369A1", "⏳")
                         "WORKING_DOUBLE" -> Triple("#FEF3C7", "#B45309", "P⏳")
-                        "SHIFT_CHANGE" -> Triple("#FEF3C7", "#92400E", "⇄")
+                        "SHIFT_CHANGE" -> Triple("#FEF3C7", "#92400E", "P⇄")
                         "ABSENT" -> Triple("#FFE4E6", "#9F1239", "A")
                         else -> Triple("#F8FAFC", "#64748B", "·")
                     }
@@ -3478,7 +3478,7 @@ class MasterExecutiveDashboard(
                 MasterSheetUi.SheetOption("P", "Single P — Day Shift", "1 Hajri (08:00 AM – 08:00 PM)", "#ECFDF5", "#047857") { applyStatus("PRESENT_DAY") },
                 MasterSheetUi.SheetOption("🌙", "Single P — Night Shift", "1 Hajri (08:00 PM – 08:00 AM)", "#EEF2FF", "#3730A3") { applyStatus("PRESENT_NIGHT") },
                 MasterSheetUi.SheetOption("PP", "Double Duty — Day + Night", "2 Hajri Units (24H Shift)", "#E0F2FE", "#0369A1") { applyStatus("DOUBLE") },
-                MasterSheetUi.SheetOption("⇄", "Shift Change", "1 Hajri (Day ⇄ Night transition)", "#FEF3C7", "#B45309") { applyStatus("SHIFT_CHANGE") },
+                MasterSheetUi.SheetOption("P⇄", "Shift Change", "1 Hajri (Day ⇄ Night transition)", "#FEF3C7", "#B45309") { applyStatus("SHIFT_CHANGE") },
                 MasterSheetUi.SheetOption("A", "Mark Absent", "0 Hajri Units", "#FFF1F2", "#BE123C") { applyStatus("ABSENT") },
                 MasterSheetUi.SheetOption("🗑️", "Clear / Delete Record", "Remove attendance entry for $dateStr", "#F1F5F9", "#475569") { applyStatus("CLEAR") }
             )

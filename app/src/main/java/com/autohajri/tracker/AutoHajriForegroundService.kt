@@ -61,7 +61,7 @@ class AutoHajriForegroundService : Service() {
             val (title, body) = when (rec?.status) {
                 "DOUBLE" -> "✅ Double Hajri Locked (PP)" to "Aaj ki Day + Night (2 Hajri) pakki ho gayi · ${rec.note}"
                 "PRESENT" -> "✅ Aaj ki Hajri Locked (P)" to "${rec.note}"
-                "SHIFT_CHANGE" -> "✅ Shift Change Locked (⇄)" to "${rec.note}"
+                "SHIFT_CHANGE" -> "✅ Shift Change Locked (P⇄)" to "${rec.note}"
                 "WORKING_DOUBLE" -> "⏳ Working Double Duty (P + ⏳)" to "${rec.note}"
                 "WORKING" -> "⏳ Working $shift Shift…" to "${rec.note}"
                 else -> {

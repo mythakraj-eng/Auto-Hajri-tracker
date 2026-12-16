@@ -98,6 +98,7 @@ class AttendanceStore(context: Context) {
             .putFloat("duty_radius", radiusMeters)
             .putInt("dwell_minutes", dwellMinutes)
             .putInt("week_off", weekOffDay)
+            .putBoolean("week_off_explicit_v1117", true)
             .commit()
         val curCfg = getConfig()
         FirebaseSyncManager.get(appContext).onLocalDutyConfigUpdated(
@@ -119,7 +120,7 @@ class AttendanceStore(context: Context) {
         val rawDwell = prefs.getInt("dwell_minutes", 5)
         // V11.11: Upgrade legacy default 15m -> fast 5m Working dwell (final P/PP still locks 40m before shift end)
         val dwell = if (rawDwell == 15) 5 else rawDwell.coerceIn(1, 30)
-        val weekOff = prefs.getInt("week_off", Calendar.SUNDAY)
+        val weekOff = if (prefs.getBoolean("week_off_explicit_v1117", false)) prefs.getInt("week_off", 0) else 0
         return DutyConfig(lat, lng, radius, dwell, weekOff, isSet)
     }
 
@@ -241,12 +242,7 @@ class AttendanceStore(context: Context) {
             WorkEnvironmentClassifier.observeVerifiedWorkSample(appContext, this)
             AutonomousFactoryMapper.markCurrentWorkplaceAsVerified(appContext)
 
-            val yestCal = Calendar.getInstance().apply {
-                val parts = dutyDate.split("-").map { it.toInt() }
-                set(parts[0], parts[1] - 1, parts[2], 12, 0, 0)
-                add(Calendar.DAY_OF_MONTH, -1)
-            }
-            val yesterdayRec = getRecord(formatDate(yestCal))
+            val lastWorkedRec = findLastWorkedRecordBefore(dutyDate, 7)
 
             val dayMarked = (existing?.dayMarked == true) || (shift == "DAY")
             val dayTime = if (shift == "DAY") (existing?.dayTime?.ifBlank { effectiveInTime } ?: effectiveInTime) else (existing?.dayTime ?: "")
@@ -257,11 +253,11 @@ class AttendanceStore(context: Context) {
                 dayMarked && nightMarked -> {
                     "DOUBLE" to "Double Hajri PP (24H Day + Night Full-Shift Verified · Locked @ $timeNow)"
                 }
-                shift == "DAY" && yesterdayRec?.nightMarked == true -> {
-                    "SHIFT_CHANGE" to "Shift Change ⇄ (Night ➔ Day Full-Shift Verified · Locked @ $timeNow)"
+                shift == "DAY" && lastWorkedRec != null && lastWorkedRec.nightMarked && !lastWorkedRec.dayMarked -> {
+                    "SHIFT_CHANGE" to "Shift Change P⇄ (Night ➔ Day Full-Shift Verified · Locked @ $timeNow)"
                 }
-                shift == "NIGHT" && yesterdayRec?.dayMarked == true && !dayMarked -> {
-                    "SHIFT_CHANGE" to "Shift Change ⇄ (Day ➔ Night Full-Shift Verified · Locked @ $timeNow)"
+                shift == "NIGHT" && lastWorkedRec != null && lastWorkedRec.dayMarked && !lastWorkedRec.nightMarked && !dayMarked -> {
+                    "SHIFT_CHANGE" to "Shift Change P⇄ (Day ➔ Night Full-Shift Verified · Locked @ $timeNow)"
                 }
                 shift == "DAY" -> {
                     "PRESENT" to "Day Shift P (08:00–20:00 · In: $dayTime · Final Locked @ $timeNow · $sourceTag)"
@@ -397,12 +393,7 @@ class AttendanceStore(context: Context) {
             savePreArrivalSnapshot(dutyDate, shift, existing, cal.timeInMillis)
             WifiAnchorHelper.learnCurrentWifiAnchor(appContext)
 
-            val yestCal = Calendar.getInstance().apply {
-                val parts = dutyDate.split("-").map { it.toInt() }
-                set(parts[0], parts[1] - 1, parts[2], 12, 0, 0)
-                add(Calendar.DAY_OF_MONTH, -1)
-            }
-            val yesterdayRec = getRecord(formatDate(yestCal))
+            val lastWorkedRec = findLastWorkedRecordBefore(dutyDate, 7)
 
             val dayMarked = (existing?.dayMarked == true) || (shift == "DAY")
             val dayTime = if (shift == "DAY") timeNow else (existing?.dayTime ?: "")
@@ -413,11 +404,11 @@ class AttendanceStore(context: Context) {
                 dayMarked && nightMarked -> {
                     "DOUBLE" to "Double Hajri 2x (Day + Night Continuous Duty)"
                 }
-                shift == "DAY" && yesterdayRec?.nightMarked == true -> {
-                    "SHIFT_CHANGE" to "Shift Change (Night ➔ Day Continuous/Transition)"
+                shift == "DAY" && lastWorkedRec != null && lastWorkedRec.nightMarked && !lastWorkedRec.dayMarked -> {
+                    "SHIFT_CHANGE" to "Shift Change P⇄ (Night ➔ Day Transition)"
                 }
-                shift == "NIGHT" && yesterdayRec?.dayMarked == true && !dayMarked -> {
-                    "SHIFT_CHANGE" to "Shift Change (Day ➔ Night Rotation)"
+                shift == "NIGHT" && lastWorkedRec != null && lastWorkedRec.dayMarked && !lastWorkedRec.nightMarked && !dayMarked -> {
+                    "SHIFT_CHANGE" to "Shift Change P⇄ (Day ➔ Night Rotation)"
                 }
                 shift == "DAY" -> {
                     "PRESENT" to "Day Shift (08:00 – 20:00) · Verified ($sourceTag)"
@@ -816,6 +807,22 @@ class AttendanceStore(context: Context) {
             )
             true
         }
+    }
+
+    private fun findLastWorkedRecordBefore(dutyDate: String, maxDaysBack: Int = 7): HajriRecord? {
+        val parts = dutyDate.split("-").mapNotNull { it.toIntOrNull() }
+        if (parts.size != 3) return null
+        val cal = Calendar.getInstance().apply {
+            set(parts[0], parts[1] - 1, parts[2], 12, 0, 0)
+        }
+        for (i in 1..maxDaysBack) {
+            cal.add(Calendar.DAY_OF_MONTH, -1)
+            val rec = getRecord(formatDate(cal))
+            if (rec != null && (rec.dayMarked || rec.nightMarked) && rec.status != "ABSENT") {
+                return rec
+            }
+        }
+        return null
     }
 
     private fun saveRecord(rec: HajriRecord) {

@@ -949,9 +949,9 @@ class MainActivity : AppCompatActivity() {
             setTypeface(null, Typeface.BOLD)
             setPadding(0, dp(12), 0, 0)
         }
-        val days = listOf("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
+        val days = listOf("No Week-Off (7-Day Mill)", "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
         val dayConsts = listOf(
-            Calendar.SUNDAY, Calendar.MONDAY, Calendar.TUESDAY, Calendar.WEDNESDAY,
+            0, Calendar.SUNDAY, Calendar.MONDAY, Calendar.TUESDAY, Calendar.WEDNESDAY,
             Calendar.THURSDAY, Calendar.FRIDAY, Calendar.SATURDAY
         )
         val spOff = Spinner(this).apply {
@@ -1138,7 +1138,7 @@ class MainActivity : AppCompatActivity() {
                 tvBadge.setTextColor(Color.parseColor("#3730A3"))
             }
             "SHIFT_CHANGE" -> {
-                tvStatus.text = "Shift Change Verified (⇄)"
+                tvStatus.text = "Shift Change Verified (P⇄)"
                 tvStatus.setTextColor(Color.parseColor("#D97706"))
                 tvDetail.text = rec.note
                 tvBadge.text = "SHIFT CHANGE"
@@ -1208,13 +1208,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         val dayNames = mapOf(
-            Calendar.SUNDAY to "Sunday", Calendar.MONDAY to "Monday",
+            0 to "None (7-Day)", Calendar.SUNDAY to "Sunday", Calendar.MONDAY to "Monday",
             Calendar.TUESDAY to "Tuesday", Calendar.WEDNESDAY to "Wednesday",
             Calendar.THURSDAY to "Thursday", Calendar.FRIDAY to "Friday",
             Calendar.SATURDAY to "Saturday"
         )
         findViewById<TextView>(R.id.tvRuleSummary).text =
-            "Dwell: ${cfg.dwellMinutes}m + Active Timer · <35m Short-Visit Reversal: ON · Rollover Alarms: 08:02/20:02 · Off: ${dayNames[cfg.weekOffDay] ?: "Sunday"}"
+            "Dwell: ${cfg.dwellMinutes}m + Active Timer · <35m Short-Visit Reversal: ON · Rollover Alarms: 08:02/20:02 · Off: ${dayNames[cfg.weekOffDay] ?: "None (7-Day)"}"
 
         renderCalendar()
         masterDashboard?.syncInMemoryWorkersAndRender()
@@ -1293,14 +1293,14 @@ class MainActivity : AppCompatActivity() {
                     val cellCal = Calendar.getInstance().apply {
                         set(viewYear, viewMonth, d)
                     }
-                    val isWeekOff = cellCal.get(Calendar.DAY_OF_WEEK) == cfg.weekOffDay
+                    val isWeekOff = cfg.weekOffDay > 0 && cellCal.get(Calendar.DAY_OF_WEEK) == cfg.weekOffDay
 
                     val (bgColor, txtColor, mark) = when (rec?.status) {
                         "PRESENT" -> Triple("#ECFDF5", "#047857", "P")
                         "DOUBLE" -> Triple("#EEF2FF", "#3730A3", "PP")
                         "WORKING" -> Triple("#E0F2FE", "#0369A1", "⏳")
                         "WORKING_DOUBLE" -> Triple("#FEF3C7", "#B45309", "P⏳")
-                        "SHIFT_CHANGE" -> Triple("#FEF3C7", "#92400E", "⇄")
+                        "SHIFT_CHANGE" -> Triple("#FEF3C7", "#92400E", "P⇄")
                         "ABSENT" -> Triple("#FFE4E6", "#9F1239", "A")
                         else -> if (isWeekOff) {
                             Triple("#F1F5F9", "#94A3B8", "-")
@@ -1391,7 +1391,7 @@ class MainActivity : AppCompatActivity() {
                 clear()
                 set(selParts[0].toInt(), selParts[1].toInt() - 1, selParts[2].toInt())
             }
-            sc.get(Calendar.DAY_OF_WEEK) == cfg.weekOffDay
+            (cfg.weekOffDay > 0 && sc.get(Calendar.DAY_OF_WEEK) == cfg.weekOffDay)
         } else false
         updateSelectedDateLog(selectedDateStr, monthMap[selectedDateStr], selIsWeekOff)
     }

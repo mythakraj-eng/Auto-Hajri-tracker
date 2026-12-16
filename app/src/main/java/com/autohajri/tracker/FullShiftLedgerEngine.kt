@@ -326,7 +326,7 @@ object FullShiftLedgerEngine {
                 val finalRec = store.getRecord(dutyDate)
                 val badge = when (finalRec?.status) {
                     "DOUBLE" -> "PP"
-                    "SHIFT_CHANGE" -> "⇄"
+                    "SHIFT_CHANGE" -> "P⇄"
                     else -> "P"
                 }
                 return ShiftLedgerOutcome(

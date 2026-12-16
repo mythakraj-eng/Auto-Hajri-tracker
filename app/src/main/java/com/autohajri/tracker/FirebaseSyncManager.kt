@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -339,7 +340,7 @@ class FirebaseSyncManager private constructor(context: Context) {
             val fLng = meta?.floorLng?.takeIf { it > 1.0 } ?: cLng
             val rad = meta?.radiusMeters?.takeIf { it >= 50f } ?: (firstWk?.dutyRadiusMeters ?: 150f)
             val dwell = meta?.dwellMinutes?.takeIf { it >= 5 } ?: (firstWk?.dwellMinutes ?: 15)
-            val weekOff = meta?.weekOffDay ?: Calendar.SUNDAY
+            val weekOff = meta?.weekOffDay ?: 0
 
             val presentCnt = wkList.count {
                 it.todayStatus == "PRESENT" || it.todayStatus == "DOUBLE" ||
@@ -391,7 +392,7 @@ class FirebaseSyncManager private constructor(context: Context) {
         lng: Double,
         radiusMeters: Float = 150f,
         dwellMinutes: Int = 15,
-        weekOffDay: Int = Calendar.SUNDAY,
+        weekOffDay: Int = 0,
         setAsActiveFilter: Boolean = true,
         onComplete: ((Boolean) -> Unit)? = null
     ) {
@@ -993,7 +994,7 @@ class FirebaseSyncManager private constructor(context: Context) {
                                 .putString("duty_lng", rLng.toString())
                                 .putFloat("duty_radius", prof.optDouble("dutyRadius", 150.0).toFloat())
                                 .putInt("dwell_minutes", prof.optInt("dwellMinutes", 15))
-                                .putInt("week_off", prof.optInt("weekOffDay", Calendar.SUNDAY))
+                                .putInt("week_off", prof.optInt("weekOffDay", 0))
                                 .apply()
                         }
                     }
@@ -1583,7 +1584,7 @@ class FirebaseSyncManager private constructor(context: Context) {
                 floorLng = obj.optDouble("floorLng", obj.optDouble("lng", 72.93793)),
                 radiusMeters = obj.optDouble("radiusMeters", 150.0).toFloat(),
                 dwellMinutes = obj.optInt("dwellMinutes", 15),
-                weekOffDay = obj.optInt("weekOffDay", Calendar.SUNDAY),
+                weekOffDay = obj.optInt("weekOffDay", 0),
                 workerCount = 0,
                 presentCount = 0,
                 workingCount = 0
@@ -1818,7 +1819,7 @@ class FirebaseSyncManager private constructor(context: Context) {
                     remoteRefApplied = p.optBoolean("remoteRefApplied", false),
                     roomMode = p.optInt("roomMode", 0),
                     dwellMinutes = p.optInt("dwellMinutes", 15),
-                    weekOffDay = p.optInt("weekOffDay", Calendar.SUNDAY),
+                    weekOffDay = p.optInt("weekOffDay", 0),
                     workerSettingsLockedByMaster = p.optBoolean("workerSettingsLockedByMaster", false),
                     shiftSteps = wSteps,
                     distanceMeters = wDistM,
@@ -1866,7 +1867,7 @@ class FirebaseSyncManager private constructor(context: Context) {
         "PRESENT" -> "P"
         "WORKING" -> "⏳"
         "WORKING_DOUBLE" -> "P⏳"
-        "SHIFT_CHANGE" -> "⇄"
+        "SHIFT_CHANGE" -> "P⇄"
         "ABSENT" -> "A"
         else -> if (isResident) "🏠" else "·"
     }
