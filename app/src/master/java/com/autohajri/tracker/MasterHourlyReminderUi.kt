@@ -28,13 +28,13 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 
 /**
- * V11.16 Master-Only Hourly Duty Reminder Settings Card & Full-Control Material-3 Sheets.
- * Lives exclusively inside the Master APK ("More" tab) and gives complete control over
- * every reminder setting: Shift Window, Interval, Minute Offset, Factory Geofence Gate,
- * Week-Off Skip, Default & Per-Hour Reminder Content, Full-Screen Over-Apps Overlay,
- * Voice/Chime/Vibration, Language/Speech Rate, Snooze/Auto-Dismiss, and Custom Voice Commands.
+ * V11.17 Master-Only Hourly Duty Reminder Settings Card & Full-Control Material-3 Sheets.
+ * Adds Studio Human Voice, Google Neural HD Voice Picker with live audition, Voice Pitch &
+ * Natural Speed controls, and Custom Recorded Voice / MP3 Picker.
  */
 object MasterHourlyReminderUi {
+
+    private var previewEngine: MasterReminderVoiceEngine? = null
 
     private fun dp(activity: Activity, v: Int): Int =
         (v * activity.resources.displayMetrics.density).toInt()
@@ -82,7 +82,6 @@ object MasterHourlyReminderUi {
             ).apply { setMargins(0, 0, 0, dp(activity, 12)) }
         }
 
-        // Top Row: Title + Master ON/OFF Toggle Pill
         val topRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -118,7 +117,6 @@ object MasterHourlyReminderUi {
         })
         card.addView(topRow)
 
-        // Shift & Next Pulse Status Pill
         val shiftText = MasterHourlyReminderStore.shiftBannerLabel(cfg)
         val nextLine = if (muted) {
             "Muted until ${MasterHourlyReminderStore.formatTimeShort(cfg.mutedUntilEpochMs)} (Tap to Unmute)"
@@ -148,7 +146,6 @@ object MasterHourlyReminderUi {
             }
         })
 
-        // Quick Toggle 1: Only inside Factory (150m)
         card.addView(buildQuickToggleRow(
             activity,
             "Only when inside Factory (${store.getConfig().radiusMeters.toInt()}m)",
@@ -158,7 +155,6 @@ object MasterHourlyReminderUi {
             onRefresh()
         })
 
-        // Quick Toggle 2: Full-Screen Over Any App
         card.addView(buildQuickToggleRow(
             activity,
             "Full-Screen Over Any App" + if (!canOverlay) " (Tap Permission ↓)" else "",
@@ -177,7 +173,6 @@ object MasterHourlyReminderUi {
             onRefresh()
         })
 
-        // Permission Action Chips if needed
         if ((cfg.fullScreenOverApps && !canOverlay) || (cfg.voiceCommandsEnabled && !hasMic)) {
             val permRow = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -223,8 +218,12 @@ object MasterHourlyReminderUi {
             card.addView(permRow)
         }
 
-        // Default Reminder Message Quick Summary + Tap to Edit
         val perHourCount = cfg.perHourMessages.size
+        val voiceBadge = when (cfg.voiceSource) {
+            MasterHourlyReminderStore.VOICE_CUSTOM_AUDIO -> "🎵 ${cfg.customAudioLabel.ifBlank { "Custom Audio" }}"
+            MasterHourlyReminderStore.VOICE_NEURAL_TTS -> "🎙️ Neural HD Voice"
+            else -> "✨ Studio Human Voice"
+        }
         val msgBox = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(activity, 12), dp(activity, 10), dp(activity, 12), dp(activity, 10))
@@ -236,8 +235,8 @@ object MasterHourlyReminderUi {
             setOnClickListener { showAllControlsSheet(activity, store, onRefresh) }
         }
         msgBox.addView(TextView(activity).apply {
-            text = "Reminder Content" + if (perHourCount > 0) "  ·  +$perHourCount custom hour(s)" else ""
-            setTextColor(Color.parseColor("#94A3B8"))
+            text = "$voiceBadge" + if (perHourCount > 0) "  ·  +$perHourCount custom hour(s)" else ""
+            setTextColor(Color.parseColor("#FDE68A"))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
             setTypeface(null, Typeface.BOLD)
         })
@@ -249,7 +248,6 @@ object MasterHourlyReminderUi {
         })
         card.addView(msgBox)
 
-        // Alert Style Chips
         val styleRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
@@ -289,7 +287,6 @@ object MasterHourlyReminderUi {
         }
         card.addView(styleRow)
 
-        // Action Row: Test Reminder Now + All Controls
         val actionRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
         }
@@ -412,9 +409,6 @@ object MasterHourlyReminderUi {
         col.addView(hs)
     }
 
-    /**
-     * Full-Control Material-3 Bottom Sheet exposing EVERY reminder setting.
-     */
     fun showAllControlsSheet(
         activity: Activity,
         store: AttendanceStore,
@@ -437,7 +431,6 @@ object MasterHourlyReminderUi {
             }
         }
 
-        // Handle bar
         root.addView(View(activity).apply {
             background = pill(activity, "#475569", 4)
             layoutParams = LinearLayout.LayoutParams(dp(activity, 42), dp(activity, 4)).apply {
@@ -453,7 +446,7 @@ object MasterHourlyReminderUi {
             setTypeface(null, Typeface.BOLD)
         })
         root.addView(TextView(activity).apply {
-            text = "Customize shift window, cadence, per-hour content, voice, audio & hands-free commands"
+            text = "Shift window, cadence, per-hour content, Studio/Neural human voice, custom audio & voice commands"
             setTextColor(Color.parseColor("#94A3B8"))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
             setPadding(0, dp(activity, 3), 0, dp(activity, 10))
@@ -501,8 +494,6 @@ object MasterHourlyReminderUi {
                 ).apply { setMargins(0, 0, 0, dp(activity, 6)) }
             }.also { col.addView(it) }
         }
-
-
 
         fun toggleRow(label: String, getter: () -> Boolean, setter: (Boolean) -> Unit) {
             val row = LinearLayout(activity).apply {
@@ -656,18 +647,18 @@ object MasterHourlyReminderUi {
         }
         col.addView(btnPerHour)
 
-        // 3. DISPLAY, AUDIO & TTS CONTROLS
-        sectionHeader("3. FULL-SCREEN, VOICE & AUDIO")
+        // 3. HUMAN VOICE, STUDIO AUDIO & DISPLAY CONTROLS
+        sectionHeader("3. HUMAN VOICE, STUDIO AUDIO & DISPLAY")
         toggleRow("Full-Screen Alarm Over Any App", { working.fullScreenOverApps }) {
             working = working.copy(
                 fullScreenOverApps = it,
                 alertStyle = if (it) MasterHourlyReminderStore.STYLE_FULL_SCREEN else MasterHourlyReminderStore.STYLE_VOICE_CHIME
             )
         }
-        toggleRow("Speak Reminder Aloud (On-Device TTS)", { working.speakAloud }) {
+        toggleRow("Speak Reminder Aloud", { working.speakAloud }) {
             working = working.copy(speakAloud = it)
         }
-        toggleRow("Play Notification Chime", { working.playChime }) {
+        toggleRow("Short Clean Chime Before Voice", { working.playChime }) {
             working = working.copy(playChime = it)
         }
         toggleRow("Vibration Alert", { working.vibrate }) {
@@ -675,10 +666,28 @@ object MasterHourlyReminderUi {
         }
 
         col.addView(TextView(activity).apply {
-            text = "Voice Language & Speech Speed"
+            text = "Voice Source (Studio Human = zero robot sound!)"
             setTextColor(Color.parseColor("#CBD5E1"))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
             setPadding(0, dp(activity, 4), 0, dp(activity, 4))
+        })
+        addChipStrip(
+            activity,
+            col,
+            listOf(
+                MasterHourlyReminderStore.VOICE_STUDIO_HUMAN to "✨ Studio Human",
+                MasterHourlyReminderStore.VOICE_NEURAL_TTS to "🎙️ Neural HD TTS",
+                MasterHourlyReminderStore.VOICE_CUSTOM_AUDIO to "🎵 My Audio File"
+            ),
+            selected = { working.voiceSource },
+            onSelect = { working = working.copy(voiceSource = it) }
+        )
+
+        col.addView(TextView(activity).apply {
+            text = "Voice Language"
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+            setPadding(0, dp(activity, 2), 0, dp(activity, 4))
         })
         addChipStrip(
             activity,
@@ -688,12 +697,92 @@ object MasterHourlyReminderUi {
                 MasterHourlyReminderStore.LANG_EN_IN to "English (India)"
             ),
             selected = { working.ttsLanguage },
-            onSelect = { working = working.copy(ttsLanguage = it) }
+            onSelect = { working = working.copy(ttsLanguage = it, selectedVoiceName = "") }
+        )
+
+        // Neural HD Voice Picker button
+        val btnVoicePicker = TextView(activity).apply {
+            val shortName = if (working.selectedVoiceName.isBlank()) "Auto Best Neural HD"
+            else working.selectedVoiceName.substringAfterLast("-x-", working.selectedVoiceName).take(18)
+            text = "🎙️ Neural Voice: $shortName  (Tap to Audition & Pick) ›"
+            setTextColor(Color.parseColor("#A7F3D0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(activity, 12), dp(activity, 10), dp(activity, 12), dp(activity, 10))
+            background = pill(activity, "#064E3B", 12, "#10B981", 1)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(activity, 2), 0, dp(activity, 6)) }
+        }
+        btnVoicePicker.setOnClickListener {
+            showNeuralVoicePickerSheet(activity, working) { pickedName ->
+                working = working.copy(selectedVoiceName = pickedName)
+                val shortName = if (pickedName.isBlank()) "Auto Best Neural HD"
+                else pickedName.substringAfterLast("-x-", pickedName).take(18)
+                btnVoicePicker.text = "🎙️ Neural Voice: $shortName  (Tap to Audition & Pick) ›"
+            }
+        }
+        col.addView(btnVoicePicker)
+
+        // Custom Audio / Recorded Voice Picker Row
+        val customAudioRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 0, 0, dp(activity, 8)) }
+        }
+        customAudioRow.addView(TextView(activity).apply {
+            val lbl = working.customAudioLabel.ifBlank { "Pick My Voice / MP3" }
+            text = "🎵 $lbl"
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#FDE68A"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(activity, 10), dp(activity, 9), dp(activity, 10), dp(activity, 9))
+            background = pill(activity, "#1E293B", 12, "#CA8A04", 1)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.5f).apply {
+                setMargins(0, 0, dp(activity, 6), 0)
+            }
+            setOnClickListener {
+                dlgRef?.dismiss()
+                activity.startActivity(Intent(activity, MasterAudioPickerActivity::class.java))
+            }
+        })
+        customAudioRow.addView(TextView(activity).apply {
+            text = "▶ Test Voice"
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#0F172A"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(activity, 10), dp(activity, 9), dp(activity, 10), dp(activity, 9))
+            background = pill(activity, "#EAB308", 12)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                val sampleMsg = etDefaultMsg.text.toString().trim().ifBlank { working.defaultMessage }
+                playQuickVoicePreview(activity, sampleMsg, working)
+            }
+        })
+        col.addView(customAudioRow)
+
+        col.addView(TextView(activity).apply {
+            text = "Voice Pitch & Natural Speed (for Neural HD TTS)"
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+            setPadding(0, dp(activity, 2), 0, dp(activity, 4))
+        })
+        addChipStrip(
+            activity,
+            col,
+            listOf(0.88f to "Deep 0.88×", 1.0f to "Natural 1.0×", 1.08f to "Bright 1.08×"),
+            selected = { working.ttsPitch },
+            onSelect = { working = working.copy(ttsPitch = it) }
         )
         addChipStrip(
             activity,
             col,
-            listOf(0.8f to "Slow 0.8×", 1.0f to "Normal 1.0×", 1.2f to "Fast 1.2×"),
+            listOf(0.88f to "Relaxed 0.88×", 0.96f to "Natural 0.96×", 1.08f to "Crisp 1.08×"),
             selected = { working.ttsSpeechRate },
             onSelect = { working = working.copy(ttsSpeechRate = it) }
         )
@@ -767,6 +856,7 @@ object MasterHourlyReminderUi {
                 setMargins(0, 0, dp(activity, 8), 0)
             }
             setOnClickListener {
+                stopPreviewEngine()
                 MasterHourlyReminderStore.resetToDefaults(activity)
                 MasterHourlyReminderScheduler.syncSchedule(activity)
                 dlgRef?.dismiss()
@@ -784,10 +874,11 @@ object MasterHourlyReminderUi {
             background = pill(activity, "#EAB308", 14)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.5f)
             setOnClickListener {
+                stopPreviewEngine()
                 val finalCfg = working.copy(
                     customStartHour = etStartH.text.toString().toIntOrNull()?.coerceIn(0, 23) ?: working.customStartHour,
                     customEndHour = etEndH.text.toString().toIntOrNull()?.coerceIn(0, 23) ?: working.customEndHour,
-                    defaultMessage = etDefaultMsg.text.toString().trim().ifBlank { "Hourly floor & machine round" },
+                    defaultMessage = etDefaultMsg.text.toString().trim().ifBlank { MasterHourlyReminderStore.DEFAULT_MESSAGE_TEXT },
                     dismissKeywords = etDismissCmd.text.toString().trim().ifBlank { "dismiss,done,ho gaya" },
                     snoozeKeywords = etSnoozeCmd.text.toString().trim().ifBlank { "snooze,later,baad mein" },
                     muteKeywords = etMuteCmd.text.toString().trim().ifBlank { "mute,quiet,aaj band karo" }
@@ -805,6 +896,199 @@ object MasterHourlyReminderUi {
             .setView(root)
             .setCancelable(true)
             .create()
+        dlg.setOnDismissListener { stopPreviewEngine() }
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dlg.show()
+        dlg.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setGravity(Gravity.BOTTOM)
+            setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        dlgRef = dlg
+    }
+
+    private fun playQuickVoicePreview(
+        activity: Activity,
+        message: String,
+        cfg: MasterHourlyReminderStore.Config
+    ) {
+        stopPreviewEngine()
+        val eng = MasterReminderVoiceEngine(activity)
+        previewEngine = eng
+        eng.playAlertSequence(message, cfg.copy(speakAloud = true)) {
+            if (previewEngine === eng) {
+                runCatching { eng.release() }
+                previewEngine = null
+            }
+        }
+    }
+
+    private fun stopPreviewEngine() {
+        runCatching { previewEngine?.release() }
+        previewEngine = null
+    }
+
+    private fun showNeuralVoicePickerSheet(
+        activity: Activity,
+        cfg: MasterHourlyReminderStore.Config,
+        onSelected: (String) -> Unit
+    ) {
+        var dlgRef: AlertDialog? = null
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(activity, 18), dp(activity, 14), dp(activity, 18), dp(activity, 18))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0F172A"))
+                cornerRadii = floatArrayOf(
+                    dp(activity, 24).toFloat(), dp(activity, 24).toFloat(),
+                    dp(activity, 24).toFloat(), dp(activity, 24).toFloat(),
+                    0f, 0f, 0f, 0f
+                )
+            }
+        }
+        root.addView(TextView(activity).apply {
+            text = "🎙️ Pick Google Neural HD Voice"
+            setTextColor(Color.parseColor("#FACC15"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16f)
+            setTypeface(null, Typeface.BOLD)
+        })
+        root.addView(TextView(activity).apply {
+            text = "Tap ▶ to hear how each voice speaks, or tap the row to select it."
+            setTextColor(Color.parseColor("#94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+            setPadding(0, dp(activity, 3), 0, dp(activity, 10))
+        })
+
+        val scroll = ScrollView(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (activity.resources.displayMetrics.heightPixels * 0.50f).toInt()
+            )
+        }
+        val listCol = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        listCol.addView(TextView(activity).apply {
+            text = "Loading installed Google Neural voices…"
+            setTextColor(Color.parseColor("#94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
+            setPadding(dp(activity, 8), dp(activity, 12), dp(activity, 8), dp(activity, 12))
+        })
+        scroll.addView(listCol)
+        root.addView(scroll)
+
+        MasterReminderVoiceEngine.queryInstalledVoices(activity, cfg.ttsLanguage) { voices ->
+            if (activity.isFinishing || activity.isDestroyed) return@queryInstalledVoices
+            listCol.removeAllViews()
+
+            // Auto Best option
+            val autoRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(activity, 12), dp(activity, 11), dp(activity, 12), dp(activity, 11))
+                background = pill(
+                    activity,
+                    if (cfg.selectedVoiceName.isBlank()) "#1C1A12" else "#1E293B",
+                    12,
+                    if (cfg.selectedVoiceName.isBlank()) "#EAB308" else "#334155",
+                    1
+                )
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { setMargins(0, 0, 0, dp(activity, 8)) }
+                setOnClickListener {
+                    stopPreviewEngine()
+                    onSelected("")
+                    dlgRef?.dismiss()
+                }
+            }
+            autoRow.addView(TextView(activity).apply {
+                text = "✨ Auto Best Neural HD Voice (Recommended)"
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
+                setTypeface(null, Typeface.BOLD)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            listCol.addView(autoRow)
+
+            if (voices.isEmpty()) {
+                listCol.addView(TextView(activity).apply {
+                    text = "No extra voices found. Install 'Speech Recognition & Synthesis from Google' for HD Neural voices, or use Studio Human Voice mode."
+                    setTextColor(Color.parseColor("#94A3B8"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+                    setPadding(dp(activity, 4), dp(activity, 8), dp(activity, 4), dp(activity, 8))
+                })
+            } else {
+                voices.take(16).forEach { v ->
+                    val isSel = cfg.selectedVoiceName == v.name
+                    val row = LinearLayout(activity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(activity, 12), dp(activity, 10), dp(activity, 10), dp(activity, 10))
+                        background = pill(
+                            activity,
+                            if (isSel) "#1C1A12" else "#1E293B",
+                            12,
+                            if (isSel) "#EAB308" else "#334155",
+                            1
+                        )
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { setMargins(0, 0, 0, dp(activity, 6)) }
+                        setOnClickListener {
+                            stopPreviewEngine()
+                            onSelected(v.name)
+                            dlgRef?.dismiss()
+                        }
+                    }
+                    val textCol = LinearLayout(activity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                    textCol.addView(TextView(activity).apply {
+                        text = v.label
+                        setTextColor(Color.WHITE)
+                        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
+                        setTypeface(null, Typeface.BOLD)
+                    })
+                    textCol.addView(TextView(activity).apply {
+                        text = "${v.qualityTag}${if (v.isNetwork) " · Cloud HD" else " · On-Device"}"
+                        setTextColor(Color.parseColor("#34D399"))
+                        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+                    })
+                    row.addView(textCol)
+                    row.addView(TextView(activity).apply {
+                        text = "▶"
+                        gravity = Gravity.CENTER
+                        setTextColor(Color.parseColor("#0F172A"))
+                        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+                        setTypeface(null, Typeface.BOLD)
+                        setPadding(dp(activity, 12), dp(activity, 7), dp(activity, 12), dp(activity, 7))
+                        background = pill(activity, "#EAB308", 10)
+                        setOnClickListener {
+                            val testCfg = cfg.copy(
+                                voiceSource = MasterHourlyReminderStore.VOICE_NEURAL_TTS,
+                                selectedVoiceName = v.name,
+                                playChime = false
+                            )
+                            val sample = if (cfg.ttsLanguage == MasterHourlyReminderStore.LANG_HI_IN) {
+                                "नमस्ते, यह आपकी ड्यूटी रिमाइंडर आवाज़ है।"
+                            } else {
+                                "Hello, this is your hourly duty reminder voice."
+                            }
+                            playQuickVoicePreview(activity, sample, testCfg)
+                        }
+                    })
+                    listCol.addView(row)
+                }
+            }
+        }
+
+        val dlg = AlertDialog.Builder(activity)
+            .setView(root)
+            .setCancelable(true)
+            .create()
+        dlg.setOnDismissListener { stopPreviewEngine() }
         dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
         dlg.show()
         dlg.window?.apply {
@@ -857,7 +1141,6 @@ object MasterHourlyReminderUi {
         val listCol = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         val editors = mutableMapOf<Int, EditText>()
 
-        // Order hours naturally starting from 08:00 AM through 07:00 AM
         val orderedHours = (8..23).toList() + (0..7).toList()
         for (h in orderedHours) {
             val row = LinearLayout(activity).apply {
