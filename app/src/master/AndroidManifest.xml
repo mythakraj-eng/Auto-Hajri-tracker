@@ -8,6 +8,7 @@
     <uses-permission android:name="android.permission.VIBRATE" />
 
     <queries>
+        <package android:name="com.google.android.tts" />
         <intent>
             <action android:name="android.speech.RecognitionService" />
         </intent>
@@ -27,6 +28,12 @@
             android:taskAffinity=""
             android:screenOrientation="portrait"
             android:theme="@style/Theme.Material3.Dark.NoActionBar" />
+
+        <activity
+            android:name=".MasterAudioPickerActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:theme="@style/Theme.AutoHajri" />
 
         <receiver
             android:name=".MasterHourlyReminderReceiver"
