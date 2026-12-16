@@ -8,8 +8,6 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.media.Ringtone
-import android.media.RingtoneManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -20,8 +18,6 @@ import android.os.VibratorManager
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
-import android.speech.tts.TextToSpeech
-import android.speech.tts.UtteranceProgressListener
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -36,17 +32,15 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * V11.16 Master-Only Full-Screen Hourly Duty Reminder Overlay Activity.
- * Pops up over any open app (when overlay permission is granted) and wakes the lock screen.
- * Supports Chime, Vibration, On-Device TTS (Hindi/English), Auto-Dismiss timer, and
- * Hands-Free Custom Voice Commands (Dismiss / Snooze / Mute).
+ * V11.17 Master-Only Full-Screen Hourly Duty Reminder Overlay Activity.
+ * Uses MasterReminderVoiceEngine for zero-overlap Studio Human / Google Neural HD / Custom Audio
+ * speech playback, followed smoothly by hands-free Custom Voice Command listening.
  */
 class MasterHourlyReminderActivity : AppCompatActivity() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var cfg: MasterHourlyReminderStore.Config
-    private var ringtone: Ringtone? = null
-    private var tts: TextToSpeech? = null
+    private var voiceEngine: MasterReminderVoiceEngine? = null
     private var speechRecognizer: SpeechRecognizer? = null
     private var vibrator: Vibrator? = null
     private var isClosing = false
@@ -142,7 +136,6 @@ class MasterHourlyReminderActivity : AppCompatActivity() {
             )
         }
 
-        // Top Brand Header
         root.addView(TextView(this).apply {
             text = "👑  AUTO HAJRI MASTER"
             setTextColor(Color.parseColor("#EAB308"))
@@ -165,7 +158,6 @@ class MasterHourlyReminderActivity : AppCompatActivity() {
             ).apply { setMargins(0, dp(10), 0, dp(26)) }
         })
 
-        // Big Digital Clock
         val timeNow = SimpleDateFormat("hh:mm a", Locale.US).format(Date())
         root.addView(TextView(this).apply {
             text = timeNow
@@ -184,7 +176,6 @@ class MasterHourlyReminderActivity : AppCompatActivity() {
             setPadding(0, dp(4), 0, dp(24))
         })
 
-        // Frosted Dark Slate Reminder Card
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -211,8 +202,13 @@ class MasterHourlyReminderActivity : AppCompatActivity() {
             setPadding(0, dp(10), 0, dp(8))
         })
 
+        val voiceLabel = when (cfg.voiceSource) {
+            MasterHourlyReminderStore.VOICE_CUSTOM_AUDIO -> "Custom Voice"
+            MasterHourlyReminderStore.VOICE_NEURAL_TTS -> "Neural HD Voice"
+            else -> "Studio Human Voice"
+        }
         val audioSummary = buildList {
-            if (cfg.speakAloud) add("Voice")
+            if (cfg.speakAloud) add(voiceLabel)
             if (cfg.playChime) add("Chime")
             if (cfg.vibrate) add("Vibrate")
         }.joinToString(" + ").ifBlank { "Silent Visual" }
@@ -224,8 +220,7 @@ class MasterHourlyReminderActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
         })
 
-        // Live Voice Command Status Pill
-        tvVoiceStatus = TextView(this).apply {
+        val voiceTv = TextView(this).apply {
             val hasMic = ContextCompat.checkSelfPermission(
                 this@MasterHourlyReminderActivity,
                 Manifest.permission.RECORD_AUDIO
@@ -233,7 +228,7 @@ class MasterHourlyReminderActivity : AppCompatActivity() {
             text = when {
                 !cfg.voiceCommandsEnabled -> "🎤 Voice commands OFF"
                 !hasMic -> "🎤 Mic permission needed for voice commands"
-                else -> "🎤 Preparing hands-free voice listener…"
+                else -> "🔊 Speaking smoothly… voice listener ready next"
             }
             setTextColor(if (cfg.voiceCommandsEnabled && hasMic) Color.parseColor("#34D399") else Color.parseColor("#94A3B8"))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
@@ -249,15 +244,14 @@ class MasterHourlyReminderActivity : AppCompatActivity() {
                 if (cfg.voiceCommandsEnabled) startVoiceCommandListener()
             }
         }
-        card.addView(tvVoiceStatus)
+        tvVoiceStatus = voiceTv
+        card.addView(voiceTv)
         root.addView(card)
 
-        // Spacer
         root.addView(View(this).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
         })
 
-        // Primary Dismiss Button (Royal Gold)
         root.addView(TextView(this).apply {
             text = "✓  Dismiss"
             gravity = Gravity.CENTER
@@ -273,7 +267,6 @@ class MasterHourlyReminderActivity : AppCompatActivity() {
             setOnClickListener { dismissAndClose("Reminder dismissed") }
         })
 
-        // Secondary Snooze Button
         root.addView(TextView(this).apply {
             text = "⏰  Snooze ${cfg.snoozeMinutes} min"
             gravity = Gravity.CENTER
@@ -289,7 +282,6 @@ class MasterHourlyReminderActivity : AppCompatActivity() {
             setOnClickListener { snoozeAndClose() }
         })
 
-        // Mute for rest of shift
         root.addView(TextView(this).apply {
             text = if (isTest) "Close Test Preview" else "Mute for rest of shift"
             gravity = Gravity.CENTER
@@ -297,21 +289,19 @@ class MasterHourlyReminderActivity : AppCompatActivity() {
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
             setPadding(dp(12), dp(8), dp(12), dp(8))
             setOnClickListener {
-                if (isTest) {
-                    dismissAndClose("Test preview closed")
-                } else {
-                    muteShiftAndClose()
-                }
+                if (isTest) dismissAndClose("Test preview closed")
+                else muteShiftAndClose()
             }
         })
 
-        tvAutoDismiss = TextView(this).apply {
+        val autoTv = TextView(this).apply {
             text = if (cfg.autoDismissSeconds > 0) "Auto-dismiss in ${cfg.autoDismissSeconds}s" else ""
             setTextColor(Color.parseColor("#64748B"))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
             gravity = Gravity.CENTER
         }
-        root.addView(tvAutoDismiss)
+        tvAutoDismiss = autoTv
+        root.addView(autoTv)
 
         return root
     }
@@ -326,7 +316,7 @@ class MasterHourlyReminderActivity : AppCompatActivity() {
                     @Suppress("DEPRECATION")
                     getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
                 }
-                val pattern = longArrayOf(0L, 400L, 250L, 400L)
+                val pattern = longArrayOf(0L, 320L, 200L, 320L)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     vibrator?.vibrate(VibrationEffect.createWaveform(pattern, -1))
                 } else {
@@ -336,42 +326,13 @@ class MasterHourlyReminderActivity : AppCompatActivity() {
             }
         }
 
-        if (cfg.playChime) {
-            runCatching {
-                val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-                    ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-                ringtone = RingtoneManager.getRingtone(this, uri)?.also { it.play() }
-                mainHandler.postDelayed({ runCatching { ringtone?.stop() } }, 3000L)
-            }
-        }
-
-        if (cfg.speakAloud) {
-            tts = TextToSpeech(this) { status ->
-                if (status == TextToSpeech.SUCCESS && !isClosing) {
-                    val loc = if (cfg.ttsLanguage == MasterHourlyReminderStore.LANG_EN_IN) {
-                        Locale("en", "IN")
-                    } else {
-                        Locale("hi", "IN")
-                    }
-                    tts?.language = loc
-                    tts?.setSpeechRate(cfg.ttsSpeechRate)
-                    tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                        override fun onStart(utteranceId: String?) {}
-                        override fun onDone(utteranceId: String?) {
-                            mainHandler.post { if (!isClosing) startVoiceCommandListener() }
-                        }
-                        @Deprecated("Deprecated in Java")
-                        override fun onError(utteranceId: String?) {
-                            mainHandler.post { if (!isClosing) startVoiceCommandListener() }
-                        }
-                    })
-                    tts?.speak(message, TextToSpeech.QUEUE_FLUSH, null, "master_hourly_tts")
-                } else {
-                    mainHandler.post { if (!isClosing) startVoiceCommandListener() }
+        voiceEngine?.release()
+        voiceEngine = MasterReminderVoiceEngine(this).also { engine ->
+            engine.playAlertSequence(message, cfg) {
+                if (!isClosing) {
+                    startVoiceCommandListener()
                 }
             }
-        } else {
-            mainHandler.postDelayed({ if (!isClosing) startVoiceCommandListener() }, 800L)
         }
     }
 
@@ -405,7 +366,6 @@ class MasterHourlyReminderActivity : AppCompatActivity() {
                 if (isClosing) return
                 tvVoiceStatus?.text = "🎤 Tap to listen again"
                 tvVoiceStatus?.setTextColor(Color.parseColor("#FBBF24"))
-                // Retry once after brief pause on timeout/no-match
                 if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
                     mainHandler.postDelayed({ if (!isClosing) startVoiceCommandListener() }, 1200L)
                 }
@@ -485,9 +445,9 @@ class MasterHourlyReminderActivity : AppCompatActivity() {
     override fun onDestroy() {
         isClosing = true
         mainHandler.removeCallbacksAndMessages(null)
-        runCatching { ringtone?.stop() }
+        runCatching { voiceEngine?.release() }
+        voiceEngine = null
         runCatching { vibrator?.cancel() }
-        runCatching { tts?.stop(); tts?.shutdown() }
         runCatching { speechRecognizer?.stopListening(); speechRecognizer?.destroy() }
         super.onDestroy()
     }
