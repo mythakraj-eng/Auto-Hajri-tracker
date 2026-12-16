@@ -319,4 +319,104 @@ object MasterSheetUi {
         root.addView(btnRow)
         dlgRef = showAsBottomSheet(activity, root)
     }
+
+    fun showSwitchMyCompanySheet(
+        activity: Activity,
+        currentCompany: String,
+        detectedLat: Double,
+        detectedLng: Double,
+        nameHint: String = "",
+        onConfirm: (newCompanyName: String, lat: Double, lng: Double, radiusMeters: Float) -> Unit
+    ) {
+        if (activity.isFinishing || activity.isDestroyed) return
+        val (root, contentCol) = buildSheetContainer(
+            activity,
+            "Switch My Company",
+            "Current: $currentCompany • Purane saare Hajri records & companies 100% safe rahenge"
+        )
+
+        contentCol.addView(TextView(activity).apply {
+            text = "New Company / Factory Name"
+            setTextColor(Color.parseColor("#334155"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(activity, 2), dp(activity, 4), 0, dp(activity, 4))
+        })
+        val etCompany = EditText(activity).apply {
+            hint = "e.g. New Textile Mill / Unit 2"
+            setText(nameHint)
+            setTextColor(Color.parseColor("#0F172A"))
+            setHintTextColor(Color.parseColor("#94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f)
+            setPadding(dp(activity, 12), dp(activity, 11), dp(activity, 12), dp(activity, 11))
+            background = pill(activity, "#F8FAFC", 12, "#CBD5E1", 1)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        contentCol.addView(etCompany)
+
+        val hasGps = detectedLat != 0.0 && detectedLng != 0.0
+        contentCol.addView(TextView(activity).apply {
+            text = if (hasGps) {
+                "📍 GPS Pre-filled: ${String.format(java.util.Locale.US, "%.5f, %.5f", detectedLat, detectedLng)} (150m Geofence)"
+            } else {
+                "📍 Current factory GPS will be locked when you arrive on floor."
+            }
+            setTextColor(Color.parseColor("#047857"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(activity, 10), dp(activity, 8), dp(activity, 10), dp(activity, 8))
+            background = pill(activity, "#ECFDF5", 10, "#A7F3D0", 1)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(activity, 10), 0, 0) }
+        })
+
+        var dlgRef: AlertDialog? = null
+        val btnRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(activity, 16), 0, 0) }
+        }
+        btnRow.addView(TextView(activity).apply {
+            text = "Cancel"
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#475569"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(activity, 14), dp(activity, 13), dp(activity, 14), dp(activity, 13))
+            background = pill(activity, "#F1F5F9", 12)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.8f).apply {
+                setMargins(0, 0, dp(activity, 8), 0)
+            }
+            setOnClickListener { dlgRef?.dismiss() }
+        })
+        btnRow.addView(TextView(activity).apply {
+            text = "Switch & Keep History"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(activity, 14), dp(activity, 13), dp(activity, 14), dp(activity, 13))
+            background = pill(activity, "#4F46E5", 12)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.5f)
+            setOnClickListener {
+                val cname = etCompany.text.toString().trim()
+                if (cname.isBlank()) {
+                    Toast.makeText(activity, "Nayi company ka naam daalein", Toast.LENGTH_SHORT).show()
+                    etCompany.requestFocus()
+                    return@setOnClickListener
+                }
+                dlgRef?.dismiss()
+                onConfirm(cname, detectedLat, detectedLng, 150f)
+            }
+        })
+        root.addView(btnRow)
+        dlgRef = showAsBottomSheet(activity, root)
+    }
 }

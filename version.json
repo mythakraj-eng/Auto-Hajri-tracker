@@ -1,9 +1,9 @@
 {
-  "versionCode": 58,
-  "versionName": "11.17",
+  "versionCode": 56,
+  "versionName": "11.16",
   "workerApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Worker.apk",
   "masterApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Master.apk",
   "forceUpdate": false,
   "releaseNotes": "V11.8: 3-Step Visual + Kore Hindi Voice Permission Coach + Master AI Daily Attendance Audit Agent + Automated 08:15 AM/PM Cloud Audit + Play Protect Clean",
-  "changelog": "V11.17: Human-Like Master Reminder Voice Engine \u2014 Bundled Studio Kore Human Voice (.ogg) for Hindi & Indian English, Google Neural HD Voice auto-selection + live Voice Picker with audition & Pitch/Speed tuning, Custom Recorded Voice / MP3 file picker, and zero-overlap Chime -> Pause -> Speak audio focus handoff. Zero Worker APK changes."
+  "changelog": "V11.16: Automated Company Switching & Left-Company Archiving for Workers and Master Self, 2-Button Interactive Question Notifications, Auto-Reactivate on Return, and 100% Preservation of All Earlier Hajri Records."
 }

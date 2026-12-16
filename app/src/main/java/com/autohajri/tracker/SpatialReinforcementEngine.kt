@@ -601,6 +601,13 @@ object SpatialReinforcementEngine {
         return map
     }
 
+    fun clearLearnedTopology(context: Context) {
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .apply()
+    }
+
     private fun saveVoxelMap(prefs: android.content.SharedPreferences, map: Map<String, SpatialVoxel>) {
         val sorted = map.values
             .sortedWith(compareByDescending<SpatialVoxel> { it.visits }.thenByDescending { it.lastUpdatedMs })

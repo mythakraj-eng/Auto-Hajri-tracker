@@ -15,5 +15,7 @@ interface MasterDashboardHost {
         syncInMemoryWorkersAndRender()
     }
     fun handleBackPress(): Boolean = false
+    fun openSwitchMyCompanySheet(lat: Double = 0.0, lng: Double = 0.0, nameHint: String = "") {}
+    fun focusWorkerById(deviceId: String) {}
     fun onDestroy() {}
 }

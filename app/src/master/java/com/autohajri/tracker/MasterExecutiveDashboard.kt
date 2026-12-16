@@ -123,7 +123,6 @@ class MasterExecutiveDashboard(
 
         rootLayout.addView(viewportScroll)
         rootLayout.addView(bottomNavRow)
-        MasterHourlyReminderScheduler.syncSchedule(activity)
 
         val instantList = FirebaseSyncManager.get(activity).getCachedWorkersInstant()
         workersList = if (instantList.isNotEmpty()) instantList else listOf(buildSelfFallbackWorkerNode())
@@ -182,6 +181,7 @@ class MasterExecutiveDashboard(
                     Toast.LENGTH_SHORT
                 ).show()
             }
+            MasterQuestionNotifier.evaluateAndNotify(activity, allUnfiltered)
             renderCurrentTab()
         }
     }
@@ -211,6 +211,31 @@ class MasterExecutiveDashboard(
             return true
         }
         return false
+    }
+
+    override fun openSwitchMyCompanySheet(lat: Double, lng: Double, nameHint: String) {
+        val fb = FirebaseSyncManager.get(activity)
+        val curComp = fb.getLocalProfile().companyName.ifBlank { "Saboo Silk Mills" }
+        val dutyPrefs = activity.getSharedPreferences("auto_hajri_pro_prefs", Context.MODE_PRIVATE)
+        val useLat = if (lat != 0.0) lat else (dutyPrefs.getString("last_live_lat", null)?.toDoubleOrNull() ?: store.getConfig().lat)
+        val useLng = if (lng != 0.0) lng else (dutyPrefs.getString("last_live_lng", null)?.toDoubleOrNull() ?: store.getConfig().lng)
+        MasterSheetUi.showSwitchMyCompanySheet(activity, curComp, useLat, useLng, nameHint) { newComp, sLat, sLng, rad ->
+            fb.switchMasterSelfCompany(newComp, sLat, sLng, rad) {
+                Toast.makeText(activity, "🏭 Switched to $newComp! Purane saare records safe hain.", Toast.LENGTH_LONG).show()
+                refreshFirebaseData(showToast = false)
+                renderCurrentTab(preserveScroll = false)
+            }
+        }
+    }
+
+    override fun focusWorkerById(deviceId: String) {
+        val all = FirebaseSyncManager.get(activity).getCachedWorkersInstant(applyCompanyFilter = false, includeLeft = true)
+        val found = all.find { it.deviceId == deviceId } ?: return
+        if (activeTab != "PROFILE") previousTabBeforeProfile = activeTab
+        selectedWorker = found
+        isWorkerEditUnlocked = false
+        activeTab = "PROFILE"
+        renderCurrentTab(preserveScroll = false)
     }
 
     override fun onDestroy() {
@@ -947,6 +972,7 @@ class MasterExecutiveDashboard(
         val filterRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
         }
+        val archivedWorkers = FirebaseSyncManager.get(activity).getArchivedWorkersInstant()
         val filters = listOf(
             "ALL" to "All (${projections.size})",
             "ISSUES" to "🩺 Health Issues ($healthIssueCnt)",
@@ -954,7 +980,8 @@ class MasterExecutiveDashboard(
             "WORKING" to "⏳ Working Now ($workingCnt)",
             "ROOM" to "🟠 In Room ($roomCnt)",
             "OUTSIDE" to "🔴 Outside ($outsideCnt)",
-            "DOUBLE" to "⚡ Double PP ($doubleCnt)"
+            "DOUBLE" to "⚡ Double PP ($doubleCnt)",
+            "LEFT" to "📦 Left (${archivedWorkers.size})"
         )
         for ((key, lbl) in filters) {
             val active = workerFilter == key
@@ -1017,6 +1044,44 @@ class MasterExecutiveDashboard(
         }
         body.addView(searchWrap)
 
+        // V11.16 1-Tap Smart Company Change / Archive Banner
+        val switchCandidates = workersList.filter { it.switchSignalType == "OUTSIDE_JOB" && it.switchSignalDays >= 2 && it.employmentStatus != "LEFT_COMPANY" }
+        if (switchCandidates.isNotEmpty() && workerFilter != "LEFT") {
+            val cand = switchCandidates.first()
+            val swCard = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(12), dp(9), dp(12), dp(9))
+                background = roundedRect("#FEF3C7", dp(12), "#F59E0B", dp(1))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { setMargins(0, dp(6), 0, dp(2)) }
+            }
+            swCard.addView(TextView(activity).apply {
+                text = "⚠️ ${cand.name} (${cand.switchSignalDays}d at new job · ${String.format(Locale.US, "%.1f", cand.switchSignalDistKm)}km)"
+                setTextColor(Color.parseColor("#92400E"))
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+                setTypeface(null, Typeface.BOLD)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            swCard.addView(TextView(activity).apply {
+                text = "📦 Archive"
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+                setTypeface(null, Typeface.BOLD)
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                background = roundedRect("#D97706", dp(9))
+                setOnClickListener {
+                    FirebaseSyncManager.get(activity).archiveWorkerAsLeft(cand.deviceId, "OUTSIDE_JOB") {
+                        Toast.makeText(activity, "📦 ${cand.name} archived (records kept safe).", Toast.LENGTH_SHORT).show()
+                        renderCurrentTab(preserveScroll = true)
+                    }
+                }
+            })
+            body.addView(swCard)
+        }
+
         // V11.15 1-Tap Bulk Remind All Issues Banner
         if (healthIssueCnt > 0 && (workerFilter == "ISSUES" || workerFilter == "ALL")) {
             val issueWorkers = projections.filter { evaluateWorkerHealthBadge(it.worker).level != "HEALTHY" }.map { it.worker }
@@ -1068,6 +1133,71 @@ class MasterExecutiveDashboard(
         fun renderFilteredRows(queryText: String) {
             listContainer.removeAllViews()
             val q = queryText.trim().lowercase(Locale.US)
+            if (workerFilter == "LEFT") {
+                val leftFiltered = archivedWorkers.filter { w ->
+                    q.isEmpty() || w.name.lowercase(Locale.US).contains(q) || w.phone.contains(q)
+                }
+                if (leftFiltered.isEmpty()) {
+                    listContainer.addView(TextView(activity).apply {
+                        text = "No archived / left workers."
+                        setTextColor(Color.parseColor("#64748B"))
+                        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+                        setPadding(dp(8), dp(16), dp(8), dp(8))
+                    })
+                } else {
+                    for (aw in leftFiltered) {
+                        val row = LinearLayout(activity).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                            setPadding(dp(12), dp(10), dp(12), dp(10))
+                            background = roundedRect("#FFFFFF", dp(14), "#E2E8F0", dp(1))
+                            layoutParams = LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT
+                            ).apply { setMargins(0, dp(6), 0, 0) }
+                            setOnClickListener {
+                                previousTabBeforeProfile = activeTab
+                                selectedWorker = aw
+                                isWorkerEditUnlocked = false
+                                activeTab = "PROFILE"
+                                renderCurrentTab(preserveScroll = false)
+                            }
+                        }
+                        val col = LinearLayout(activity).apply {
+                            orientation = LinearLayout.VERTICAL
+                            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                        }
+                        col.addView(TextView(activity).apply {
+                            text = "📦 ${aw.name} · ${aw.totalUnits} Hajri"
+                            setTextColor(Color.parseColor("#0F172A"))
+                            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
+                            setTypeface(null, Typeface.BOLD)
+                        })
+                        col.addView(TextView(activity).apply {
+                            text = "Old Unit: ${aw.archivedCompany.ifBlank { aw.companyName }} • Last: ${aw.lastActiveDate.ifBlank { "—" }}"
+                            setTextColor(Color.parseColor("#64748B"))
+                            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+                        })
+                        row.addView(col)
+                        row.addView(TextView(activity).apply {
+                            text = "♻️ Restore"
+                            setTextColor(Color.WHITE)
+                            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+                            setTypeface(null, Typeface.BOLD)
+                            setPadding(dp(10), dp(6), dp(10), dp(6))
+                            background = roundedRect("#059669", dp(9))
+                            setOnClickListener {
+                                FirebaseSyncManager.get(activity).restoreArchivedWorker(aw.deviceId) {
+                                    Toast.makeText(activity, "♻️ ${aw.name} restored to Active!", Toast.LENGTH_SHORT).show()
+                                    renderCurrentTab(preserveScroll = true)
+                                }
+                            }
+                        })
+                        listContainer.addView(row)
+                    }
+                }
+                return
+            }
             val filtered = projections.filter { p ->
                 val matchesZone = when (workerFilter) {
                     "ISSUES" -> evaluateWorkerHealthBadge(p.worker).level != "HEALTHY"
@@ -1439,6 +1569,57 @@ class MasterExecutiveDashboard(
             sysBtnRow2.addView(btnDeleteGhost)
         }
         sysCard.addView(sysBtnRow2)
+        if (!isSelf) {
+            val isLeft = w.employmentStatus == "LEFT_COMPANY"
+            val btnArchive = TextView(activity).apply {
+                text = if (isLeft) "♻️ Restore Worker to Active (Keep All History)"
+                else if (isWorkerEditUnlocked) "📦 Mark as Left Company (Archive · Keep Records)"
+                else "🔒 Mark as Left Company (Archive)"
+                gravity = Gravity.CENTER
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+                setTypeface(null, Typeface.BOLD)
+                setPadding(dp(10), dp(9), dp(10), dp(9))
+                background = roundedRect(if (isLeft) "#059669" else if (isWorkerEditUnlocked) "#D97706" else "#94A3B8", dp(9))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { setMargins(0, dp(6), 0, 0) }
+                setOnClickListener {
+                    if (isLeft) {
+                        FirebaseSyncManager.get(activity).restoreArchivedWorker(w.deviceId) {
+                            Toast.makeText(activity, "♻️ ${w.name} restored to Active!", Toast.LENGTH_SHORT).show()
+                            refreshFirebaseData()
+                        }
+                    } else {
+                        requireUnlocked {
+                            FirebaseSyncManager.get(activity).archiveWorkerAsLeft(w.deviceId, "MASTER_ARCHIVED") {
+                                Toast.makeText(activity, "📦 ${w.name} archived! All earlier Hajri records kept safe.", Toast.LENGTH_LONG).show()
+                                activeTab = "WORKERS"
+                                refreshFirebaseData()
+                            }
+                        }
+                    }
+                }
+            }
+            sysCard.addView(btnArchive)
+        } else {
+            val btnSwitchSelf = TextView(activity).apply {
+                text = "🔄 Switch My Company (Keep All Earlier Records)"
+                gravity = Gravity.CENTER
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+                setTypeface(null, Typeface.BOLD)
+                setPadding(dp(10), dp(9), dp(10), dp(9))
+                background = roundedRect("#4F46E5", dp(9))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { setMargins(0, dp(6), 0, 0) }
+                setOnClickListener { openSwitchMyCompanySheet() }
+            }
+            sysCard.addView(btnSwitchSelf)
+        }
 
         pCard.addView(sysCard)
 
@@ -2523,6 +2704,21 @@ class MasterExecutiveDashboard(
             setOnClickListener { openMyOwnProfile() }
         }
         masterHero.addView(btnOpenMyProfileCard)
+        val btnSwitchMyCompanySettings = TextView(activity).apply {
+            text = "🔄 Switch My Company (Keep All Earlier Records)"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            background = roundedRect("#4338CA", dp(12), "#818CF8", dp(1))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(8), 0, 0) }
+            setOnClickListener { openSwitchMyCompanySheet() }
+        }
+        masterHero.addView(btnSwitchMyCompanySettings)
 
         val hideToggleBar = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -2561,10 +2757,6 @@ class MasterExecutiveDashboard(
         })
         masterHero.addView(hideToggleBar)
         body.addView(masterHero)
-        body.addView(MasterHourlyReminderUi.buildSettingsCard(activity, store) {
-            lastRenderedSnapshotKey = ""
-            renderCurrentTab()
-        })
 
         val compHubCard = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL

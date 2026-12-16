@@ -269,6 +269,29 @@ class MainActivity : AppCompatActivity() {
         refreshAll()
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleMasterNotificationIntent(intent)
+    }
+
+    private fun handleMasterNotificationIntent(intent: Intent?) {
+        if (intent == null || !BuildConfig.IS_MASTER_APP) return
+        if (intent.getBooleanExtra("open_switch_my_company", false)) {
+            val lat = intent.getDoubleExtra("switch_lat", 0.0)
+            val lng = intent.getDoubleExtra("switch_lng", 0.0)
+            val hint = intent.getStringExtra("switch_name_hint").orEmpty()
+            intent.removeExtra("open_switch_my_company")
+            masterDashboard?.openSwitchMyCompanySheet(lat, lng, hint)
+            return
+        }
+        val focusId = intent.getStringExtra("focus_worker_id").orEmpty()
+        if (focusId.isNotBlank()) {
+            intent.removeExtra("focus_worker_id")
+            masterDashboard?.focusWorkerById(focusId)
+        }
+    }
+
     override fun onDestroy() {
         masterDashboard?.onDestroy()
         super.onDestroy()
@@ -297,6 +320,7 @@ class MainActivity : AppCompatActivity() {
         }
         backdrop.addView(dashView)
         applyMasterModeLayout(backdrop, popupCard)
+        dashView.post { handleMasterNotificationIntent(intent) }
     }
 
     private fun applyMasterModeLayout(backdrop: android.widget.FrameLayout, popupCard: View?) {

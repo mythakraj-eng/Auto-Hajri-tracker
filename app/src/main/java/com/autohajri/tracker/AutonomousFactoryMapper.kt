@@ -592,6 +592,23 @@ object AutonomousFactoryMapper {
                 }
 
                 val ed = prefs.edit()
+                val cfgNow = store.getConfig()
+                if (cfgNow.isSet && cfgNow.lat > 1.0) {
+                    val distFromCfg = store.calculateDistanceMeters(lat, lng, cfgNow.lat, cfgNow.lng)
+                    if (distFromCfg > 500f && hasIndustrialProof) {
+                        val todayKey = java.text.SimpleDateFormat("yyyy-MM-dd", Locale.US).format(java.util.Date())
+                        val lastOutDate = prefs.getString("outside_work_last_date", "") ?: ""
+                        val prevDays = prefs.getInt("outside_work_days", 0)
+                        val newDays = if (lastOutDate == todayKey) prevDays.coerceAtLeast(1) else prevDays + 1
+                        ed.putString("outside_work_last_date", todayKey)
+                        ed.putInt("outside_work_days", newDays)
+                        ed.putString("outside_work_lat", lat.toString())
+                        ed.putString("outside_work_lng", lng.toString())
+                        ed.putFloat("outside_work_dist_km", distFromCfg / 1000f)
+                    } else if (distFromCfg <= maxOf(200f, cfgNow.radiusMeters)) {
+                        ed.putInt("outside_work_days", 0)
+                    }
+                }
                 if (discoveredName.isNotBlank()) {
                     ed.putString("auto_discovered_company", discoveredName)
                     val fb = FirebaseSyncManager.get(appCtx)

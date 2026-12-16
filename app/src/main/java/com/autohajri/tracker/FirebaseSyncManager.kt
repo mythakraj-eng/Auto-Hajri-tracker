@@ -97,7 +97,18 @@ data class FirebaseWorkerNode(
     val clockOk: Boolean = true,
     val notifAllowed: Boolean = true,
     val hasHealthTelemetry: Boolean = false,
-    val healthSummary: String = "Healthy"
+    val healthSummary: String = "Healthy",
+    val employmentStatus: String = "ACTIVE",
+    val leftAtMs: Long = 0L,
+    val leftReason: String = "",
+    val archivedCompany: String = "",
+    val switchSignalType: String = "",
+    val switchTargetCompany: String = "",
+    val switchSignalLat: Double = 0.0,
+    val switchSignalLng: Double = 0.0,
+    val switchSignalDistKm: Float = 0f,
+    val switchSignalDays: Int = 0,
+    val companyHistoryJson: String = ""
 )
 
 class FirebaseSyncManager private constructor(context: Context) {
@@ -249,13 +260,26 @@ class FirebaseSyncManager private constructor(context: Context) {
         notifyAllInterfacesChanged()
     }
 
-    fun getCachedWorkersInstant(applyCompanyFilter: Boolean = true): List<FirebaseWorkerNode> {
+    fun getArchivedWorkersInstant(applyCompanyFilter: Boolean = true): List<FirebaseWorkerNode> {
+        val activeSlug = getActiveCompanyFilterSlug()
+        return cachedWorkersMap.values
+            .filter { w ->
+                w.employmentStatus == "LEFT_COMPANY" &&
+                    (!applyCompanyFilter || activeSlug == "__ALL__" || normalizeCompanySlug(w.companyName) == activeSlug)
+            }
+            .sortedByDescending { it.leftAtMs }
+    }
+
+    fun getCachedWorkersInstant(applyCompanyFilter: Boolean = true, includeLeft: Boolean = false): List<FirebaseWorkerNode> {
         val hideGhost = isHideMasterAndGhostDevicesEnabled()
         val myDevId = deviceId()
         val activeSlug = getActiveCompanyFilterSlug()
 
         return cachedWorkersMap.values
             .filter { w ->
+                if (!includeLeft && w.employmentStatus == "LEFT_COMPANY") {
+                    return@filter false
+                }
                 if (hideGhost) {
                     if (BuildConfig.IS_MASTER_APP && w.deviceId == myDevId && cachedWorkersMap.size > 1) {
                         return@filter false
@@ -454,11 +478,179 @@ class FirebaseSyncManager private constructor(context: Context) {
                     put("companyName", cleanCompany)
                     put("pushedAtMs", System.currentTimeMillis())
                     put("mode", "COMPANY_TRANSFER_SEED")
+                    put("clearOldTopology", true)
                 }
                 httpWriteWithQueue("PUT", "$RTDB_BASE_URL/workers/$targetDeviceId/remote_ref.json", refObj.toString())
             }
             mainHandler.post { onComplete(code in 200..299) }
         }
+    }
+
+    fun appendLocalCompanyHistory(oldCompany: String, newCompany: String, note: String = "Switched") {
+        val oldClean = oldCompany.trim()
+        val newClean = newCompany.trim()
+        if (newClean.isBlank() || oldClean.equals(newClean, ignoreCase = true)) return
+        val existing = prefs.getString("company_history_json", "[]") ?: "[]"
+        val arr = runCatching { JSONArray(existing) }.getOrDefault(JSONArray())
+        val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        arr.put(JSONObject().apply {
+            put("from", oldClean)
+            put("to", newClean)
+            put("date", today)
+            put("note", note)
+            put("atMs", System.currentTimeMillis())
+        })
+        val trimmed = JSONArray()
+        val startIdx = (arr.length() - 15).coerceAtLeast(0)
+        for (i in startIdx until arr.length()) {
+            trimmed.put(arr.get(i))
+        }
+        prefs.edit().putString("company_history_json", trimmed.toString()).apply()
+    }
+
+    fun getLocalCompanyHistorySummary(): List<String> {
+        val raw = prefs.getString("company_history_json", "[]") ?: "[]"
+        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+        val out = mutableListOf<String>()
+        for (i in (arr.length() - 1) downTo 0) {
+            val o = arr.optJSONObject(i) ?: continue
+            val d = o.optString("date", "")
+            val from = o.optString("from", "")
+            val to = o.optString("to", "")
+            if (to.isNotBlank()) {
+                out.add(if (from.isNotBlank()) "$d: $from → $to" else "$d: Joined $to")
+            }
+        }
+        return out
+    }
+
+    fun archiveWorkerAsLeft(
+        targetDeviceId: String,
+        reason: String = "LEFT_COMPANY",
+        onComplete: (Boolean) -> Unit = {}
+    ) {
+        val now = System.currentTimeMillis()
+        val curComp = cachedWorkersMap[targetDeviceId]?.companyName.orEmpty()
+        cachedWorkersMap[targetDeviceId]?.let { cur ->
+            cachedWorkersMap[targetDeviceId] = cur.copy(
+                employmentStatus = "LEFT_COMPANY",
+                leftAtMs = now,
+                leftReason = reason,
+                archivedCompany = cur.companyName,
+                switchSignalType = ""
+            )
+        }
+        notifyAllInterfacesChanged()
+        fastExecutor.execute {
+            val patch = JSONObject().apply {
+                put("employmentStatus", "LEFT_COMPANY")
+                put("leftAtMs", now)
+                put("leftReason", reason)
+                put("archivedCompany", curComp)
+                put("switchSignalType", "")
+            }
+            val (code, _) = httpWriteWithQueue("PATCH", "$RTDB_BASE_URL/workers/$targetDeviceId/profile.json", patch.toString())
+            mainHandler.post { onComplete(code in 200..299) }
+        }
+    }
+
+    fun restoreArchivedWorker(
+        targetDeviceId: String,
+        onComplete: (Boolean) -> Unit = {}
+    ) {
+        cachedWorkersMap[targetDeviceId]?.let { cur ->
+            cachedWorkersMap[targetDeviceId] = cur.copy(
+                employmentStatus = "ACTIVE",
+                leftAtMs = 0L,
+                leftReason = "",
+                switchSignalType = ""
+            )
+        }
+        notifyAllInterfacesChanged()
+        fastExecutor.execute {
+            val patch = JSONObject().apply {
+                put("employmentStatus", "ACTIVE")
+                put("leftAtMs", 0L)
+                put("leftReason", "")
+                put("switchSignalType", "")
+            }
+            val (code, _) = httpWriteWithQueue("PATCH", "$RTDB_BASE_URL/workers/$targetDeviceId/profile.json", patch.toString())
+            mainHandler.post { onComplete(code in 200..299) }
+        }
+    }
+
+    fun dismissWorkerSwitchSignal(
+        targetDeviceId: String,
+        onComplete: (Boolean) -> Unit = {}
+    ) {
+        cachedWorkersMap[targetDeviceId]?.let { cur ->
+            cachedWorkersMap[targetDeviceId] = cur.copy(switchSignalType = "")
+        }
+        notifyAllInterfacesChanged()
+        fastExecutor.execute {
+            val patch = JSONObject().apply {
+                put("switchSignalType", "")
+                put("switchSignalDays", 0)
+            }
+            val (code, _) = httpWriteWithQueue("PATCH", "$RTDB_BASE_URL/workers/$targetDeviceId/profile.json", patch.toString())
+            mainHandler.post { onComplete(code in 200..299) }
+        }
+    }
+
+    fun switchMasterSelfCompany(
+        newCompanyName: String,
+        lat: Double,
+        lng: Double,
+        radiusMeters: Float = 150f,
+        onComplete: (Boolean) -> Unit = {}
+    ) {
+        val cleanComp = formatCompanyDisplayName(newCompanyName.ifBlank { "New Company" })
+        val curProf = getLocalProfile()
+        val oldComp = curProf.companyName
+        appendLocalCompanyHistory(oldComp, cleanComp, "Master Switched")
+
+        val store = AttendanceStore(appContext)
+        val cfg = store.getConfig()
+        val safeRad = radiusMeters.coerceIn(80f, 500f)
+
+        // 1. Register/activate new company in Hub (keeps all old companies & workers intact!)
+        saveOrUpdateCompanyInRegistry(
+            companyName = cleanComp,
+            branchUnit = "Main Unit",
+            lat = lat,
+            lng = lng,
+            radiusMeters = safeRad,
+            dwellMinutes = cfg.dwellMinutes,
+            weekOffDay = cfg.weekOffDay,
+            setAsActiveFilter = true
+        )
+
+        // 2. Update self GPS & clear ONLY old company's Spatial AI / Room pin (NEVER HajriRecords!)
+        if (lat != 0.0 && lng != 0.0) {
+            store.saveDutyLocation(lat, lng, safeRad)
+            CompanyRoomGuard.clearRoomExclusionSpot(appContext)
+            SpatialReinforcementEngine.clearLearnedTopology(appContext)
+            SpatialReinforcementEngine.registerSoftSeedReference(appContext, lat, lng, isManualLock = true)
+            AutonomousFactoryMapper.markCurrentWorkplaceAsVerified(appContext)
+            GeofenceHelper.registerDutyGeofence(appContext, lat, lng, safeRad, cfg.dwellMinutes) {}
+        }
+
+        // 3. Save local profile cleanly (does NOT overwrite old company's workers!)
+        prefs.edit()
+            .putString("company_name", cleanComp)
+            .apply()
+        val myId = deviceId()
+        cachedWorkersMap[myId]?.let { existing ->
+            cachedWorkersMap[myId] = existing.copy(
+                companyName = cleanComp,
+                dutyLat = if (lat != 0.0) lat else existing.dutyLat,
+                dutyLng = if (lng != 0.0) lng else existing.dutyLng,
+                dutyRadiusMeters = safeRad
+            )
+        }
+        notifyAllInterfacesChanged()
+        syncAllLocalRecords()
+        mainHandler.post { onComplete(true) }
     }
 
 
@@ -1131,6 +1323,10 @@ class FirebaseSyncManager private constructor(context: Context) {
                     prefs.edit().putString("company_name", transferredCompany).apply()
                 }
                 if (refEpoch > lastAppliedRefEpoch && rLat != 0.0 && rLng != 0.0) {
+                    if (refObj.optBoolean("clearOldTopology", false)) {
+                        CompanyRoomGuard.clearRoomExclusionSpot(appContext)
+                        SpatialReinforcementEngine.clearLearnedTopology(appContext)
+                    }
                     store.saveDutyLocation(rLat, rLng, rRad)
                     SpatialReinforcementEngine.registerSoftSeedReference(appContext, rLat, rLng, isManualLock = false)
                     dutyPrefs.edit().putLong("applied_remote_ref_epoch", refEpoch).apply()
@@ -1322,9 +1518,26 @@ class FirebaseSyncManager private constructor(context: Context) {
             put("doubleCount", doubleDays)
             put("shiftChangeCount", shiftChangeDays)
             put("absentCount", absentDays)
+            val mapperPrefs = appContext.getSharedPreferences("auto_hajri_autonomous_mapper_v111", Context.MODE_PRIVATE)
+            val sigDays = mapperPrefs.getInt("outside_work_days", 0)
+            val sigType = if (sigDays >= 2) "OUTSIDE_JOB" else ""
+            put("switchSignalType", sigType)
+            put("switchTargetCompany", mapperPrefs.getString("auto_discovered_company", "") ?: "")
+            put("switchSignalLat", mapperPrefs.getString("outside_work_lat", "0.0")?.toDoubleOrNull() ?: 0.0)
+            put("switchSignalLng", mapperPrefs.getString("outside_work_lng", "0.0")?.toDoubleOrNull() ?: 0.0)
+            put("switchSignalDistKm", mapperPrefs.getFloat("outside_work_dist_km", 0f).toDouble())
+            put("switchSignalDays", sigDays)
+            put("companyHistoryJson", prefs.getString("company_history_json", "[]") ?: "[]")
+            val activeReturnToFloor = insideZone && (todayRec?.status == "WORKING" || todayRec?.status == "PRESENT" || todayRec?.status == "DOUBLE" || shiftSteps >= 30)
+            if (activeReturnToFloor) {
+                put("employmentStatus", "ACTIVE")
+                put("leftAtMs", 0L)
+                put("leftReason", "")
+                mapperPrefs.edit().putInt("outside_work_days", 0).apply()
+            }
         }
 
-        httpWriteWithQueue("PUT", "$RTDB_BASE_URL/workers/$devId/profile.json", profileJson.toString())
+        httpWriteWithQueue("PATCH", "$RTDB_BASE_URL/workers/$devId/profile.json", profileJson.toString())
         if (cfg.isSet && rlTopo.totalReinforcedSamples >= 2) {
             runCatching {
                 val swarmPayload = SpatialReinforcementEngine.buildSwarmExportJson(appContext, store)
@@ -1629,7 +1842,18 @@ class FirebaseSyncManager private constructor(context: Context) {
                     clockOk = p.optBoolean("clockOk", true),
                     notifAllowed = p.optBoolean("notifAllowed", true),
                     hasHealthTelemetry = p.has("permFineLoc") || p.has("gpsOn") || p.has("batteryUnrestricted") || p.has("batterySaverOn"),
-                    healthSummary = p.optString("healthSummary", "Healthy")
+                    healthSummary = p.optString("healthSummary", "Healthy"),
+                    employmentStatus = p.optString("employmentStatus", "ACTIVE").ifBlank { "ACTIVE" },
+                    leftAtMs = p.optLong("leftAtMs", 0L),
+                    leftReason = p.optString("leftReason", ""),
+                    archivedCompany = p.optString("archivedCompany", ""),
+                    switchSignalType = p.optString("switchSignalType", ""),
+                    switchTargetCompany = p.optString("switchTargetCompany", ""),
+                    switchSignalLat = p.optDouble("switchSignalLat", 0.0),
+                    switchSignalLng = p.optDouble("switchSignalLng", 0.0),
+                    switchSignalDistKm = p.optDouble("switchSignalDistKm", 0.0).toFloat(),
+                    switchSignalDays = p.optInt("switchSignalDays", 0),
+                    companyHistoryJson = p.optString("companyHistoryJson", "")
                 )
             )
         }

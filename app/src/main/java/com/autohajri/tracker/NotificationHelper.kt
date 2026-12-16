@@ -114,6 +114,40 @@ object NotificationHelper {
         }
     }
 
+    fun showMasterQuestionNotification(
+        context: Context,
+        notifId: Int,
+        title: String,
+        message: String,
+        positiveLabel: String,
+        positivePi: PendingIntent,
+        negativeLabel: String,
+        negativePi: PendingIntent,
+        contentPi: PendingIntent
+    ) {
+        val appCtx = context.applicationContext
+        ensureChannels(appCtx)
+        if (!canPostNotifications(appCtx)) return
+        runCatching {
+            val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            val notif = NotificationCompat.Builder(appCtx, CHANNEL_REMINDERS_ID)
+                .setSmallIcon(R.drawable.ic_hajri_logo)
+                .setContentTitle(title)
+                .setContentText(message)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+                .setDefaults(NotificationCompat.DEFAULT_ALL)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_RECOMMENDATION)
+                .setAutoCancel(true)
+                .setOnlyAlertOnce(true)
+                .setContentIntent(contentPi)
+                .addAction(0, positiveLabel, positivePi)
+                .addAction(0, negativeLabel, negativePi)
+                .build()
+            nm.notify(notifId, notif)
+        }
+    }
+
     fun buildForegroundStatusNotification(context: Context, title: String, message: String): Notification {
         ensureChannels(context)
         val appCtx = context.applicationContext
