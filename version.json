@@ -1,9 +1,9 @@
 {
-  "versionCode": 57,
-  "versionName": "11.17",
+  "versionCode": 59,
+  "versionName": "11.19",
   "workerApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Worker.apk",
   "masterApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Master.apk",
   "forceUpdate": false,
   "releaseNotes": "V11.8: 3-Step Visual + Kore Hindi Voice Permission Coach + Master AI Daily Attendance Audit Agent + Automated 08:15 AM/PM Cloud Audit + Play Protect Clean",
-  "changelog": "V11.17: Fixes V11.16 compile bug (JSONArray import) + Surat Textile 7-Day No-Week-Off Default + Auto Day-to-Night & Night-to-Day Shift Change Detection with P\u21c4 Sign + Automated Company Switching & Interactive 2-Button Master Notifications."
+  "changelog": "V11.19: Master Delete Company Control (with safe worker reassignment & record preservation), 1-Tap Fix All Issues on Home, RoomPin 0-Step False-P Guard, High-Priority GPS OFF Heads-Up Alert, Zero False Red Flags for Verified P\u21c4 Rotations, and Auto Name/Company Deduplication."
 }

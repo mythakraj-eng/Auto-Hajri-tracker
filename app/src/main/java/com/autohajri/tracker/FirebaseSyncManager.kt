@@ -727,6 +727,50 @@ class FirebaseSyncManager private constructor(context: Context) {
         }
     }
 
+    fun deduplicateRepeatedName(raw: String): String {
+        val tokens = raw.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+        if (tokens.isEmpty()) return raw.trim()
+        val dedup = if (tokens.size >= 2 && tokens.size % 2 == 0) {
+            val half = tokens.size / 2
+            val firstHalf = tokens.subList(0, half).map { it.lowercase(Locale.US) }
+            val secondHalf = tokens.subList(half, tokens.size).map { it.lowercase(Locale.US) }
+            if (firstHalf == secondHalf) tokens.subList(0, half) else tokens
+        } else {
+            tokens
+        }
+        return dedup.joinToString(" ") { w ->
+            w.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.US) else it.toString() }
+        }
+    }
+
+    fun deleteCompanyFromRegistry(
+        companySlug: String,
+        reassignWorkersToCompany: String? = null,
+        onComplete: (Boolean) -> Unit = {}
+    ) {
+        val cleanSlug = companySlug.trim().lowercase(Locale.US)
+        if (cleanSlug.isBlank()) {
+            onComplete(false)
+            return
+        }
+        cachedCompaniesMap.remove(cleanSlug)
+        if (getActiveCompanyFilterSlug() == cleanSlug) {
+            setActiveCompanyFilterSlug("__ALL__")
+        }
+        val affectedWorkers = cachedWorkersMap.values.filter { normalizeCompanySlug(it.companyName) == cleanSlug }
+        if (!reassignWorkersToCompany.isNullOrBlank()) {
+            val targetName = formatCompanyDisplayName(reassignWorkersToCompany)
+            for (w in affectedWorkers) {
+                reassignWorkerCompany(w.deviceId, targetName, pushCompanyGpsSeed = true) {}
+            }
+        }
+        notifyAllInterfacesChanged()
+        fastExecutor.execute {
+            val (code, _) = httpWriteWithQueue("DELETE", "$RTDB_BASE_URL/companies/$cleanSlug.json", null)
+            mainHandler.post { onComplete(code in 200..299) }
+        }
+    }
+
     fun deleteWorkerNodeFromFirebase(targetDeviceId: String, onComplete: (Boolean) -> Unit) {
         cachedWorkersMap.remove(targetDeviceId)
         notifyAllInterfacesChanged()
@@ -1795,9 +1839,9 @@ class FirebaseSyncManager private constructor(context: Context) {
             resultList.add(
                 FirebaseWorkerNode(
                     deviceId = wKey,
-                    name = p.optString("name", "Worker $wKey").ifBlank { "Worker $wKey" },
+                    name = deduplicateRepeatedName(p.optString("name", "Worker $wKey").ifBlank { "Worker $wKey" }),
                     phone = p.optString("phone", "No Phone"),
-                    companyName = p.optString("companyName", "Saboo Silk Mills").ifBlank { "Saboo Silk Mills" },
+                    companyName = formatCompanyDisplayName(p.optString("companyName", "Saboo Silk Mills").ifBlank { "Saboo Silk Mills" }),
                     role = p.optString("role", "Worker • Auto Shift"),
                     deviceModel = p.optString("deviceModel", "Android Phone"),
                     appVersion = p.optString("appVersion", "10.8"),

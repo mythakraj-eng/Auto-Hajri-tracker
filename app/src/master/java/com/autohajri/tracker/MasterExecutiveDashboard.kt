@@ -698,6 +698,67 @@ class MasterExecutiveDashboard(
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { setMargins(0, dp(14), 0, 0) }
         }
+        // V11.19 1-Tap Fix All Issues Banner on Home
+        val homeIssueWorkers = list.filter { evaluateWorkerHealthBadge(it).level != "HEALTHY" }
+        if (homeIssueWorkers.isNotEmpty()) {
+            val fixBar = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(12), dp(9), dp(12), dp(9))
+                background = roundedRect("#FFF1F2", dp(13), "#FDA4AF", dp(1))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { setMargins(0, dp(10), 0, dp(2)) }
+            }
+            fixBar.addView(TextView(activity).apply {
+                text = "🩺 ${homeIssueWorkers.size} workers need setup / update fix"
+                setTextColor(Color.parseColor("#9F1239"))
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+                setTypeface(null, Typeface.BOLD)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            fixBar.addView(TextView(activity).apply {
+                text = "⚡ Fix All"
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+                setTypeface(null, Typeface.BOLD)
+                setPadding(dp(11), dp(6), dp(11), dp(6))
+                background = roundedRect("#E11D48", dp(9))
+                setOnClickListener {
+                    val fb = FirebaseSyncManager.get(activity)
+                    val oldApkNames = mutableListOf<String>()
+                    var nudgedCnt = 0
+                    for (iw in homeIssueWorkers) {
+                        val b = evaluateWorkerHealthBadge(iw)
+                        if (b.level == "OLD_APK") {
+                            oldApkNames.add(iw.name)
+                        } else {
+                            val nType = if (b.issues.any { it.contains("Phone", ignoreCase = true) }) "FIX_PHONE" else "FIX_HEALTH"
+                            fb.sendRemoteNudge(
+                                iw.deviceId,
+                                nType,
+                                if (nType == "FIX_PHONE") "📱 Apna 10-Digit Mobile Number Daalein" else "🩺 Auto Hajri Setting Fix Karein",
+                                "Kripya Auto Hajri kholkar 1 tap mein fix karein (${b.issues.joinToString(", ")})."
+                            )
+                            nudgedCnt++
+                        }
+                    }
+                    if (oldApkNames.isNotEmpty()) {
+                        val apkUrl = "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Worker.apk"
+                        val waMsg = "Namaste ${oldApkNames.joinToString(", ")}, Auto Hajri Pro ka naya update aa gaya hai. Is link par tap karke update kar lein: $apkUrl"
+                        Toast.makeText(activity, "🔔 Sent $nudgedCnt in-app alerts · Opening WhatsApp for ${oldApkNames.size} old APK", Toast.LENGTH_LONG).show()
+                        runCatching {
+                            activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/?text=${Uri.encode(waMsg)}")))
+                        }
+                    } else {
+                        Toast.makeText(activity, "🔔 Sent high-priority fix alerts to $nudgedCnt workers!", Toast.LENGTH_LONG).show()
+                    }
+                }
+            })
+            body.addView(fixBar)
+        }
+
         val feedHeader = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -3231,18 +3292,61 @@ class MasterExecutiveDashboard(
                 row.addView(col)
 
                 val btnEdit = TextView(activity).apply {
-                    text = "✏️ Edit"
+                    text = "✏️"
                     setTextColor(Color.parseColor("#4F46E5"))
-                    setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+                    setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
                     setTypeface(null, Typeface.BOLD)
                     setPadding(dp(8), dp(6), dp(8), dp(6))
                     background = roundedRect("#EEF2FF", dp(8))
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { setMargins(dp(4), 0, dp(4), 0) }
                     setOnClickListener {
                         dialogRef?.dismiss()
                         showCreateOrEditCompanyDialog(comp)
                     }
                 }
                 row.addView(btnEdit)
+
+                if (companies.size > 1) {
+                    val btnDel = TextView(activity).apply {
+                        text = "🗑️"
+                        setTextColor(Color.parseColor("#BE123C"))
+                        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+                        setTypeface(null, Typeface.BOLD)
+                        setPadding(dp(8), dp(6), dp(8), dp(6))
+                        background = roundedRect("#FFF1F2", dp(8))
+                        setOnClickListener {
+                            val fallbackComp = companies.firstOrNull { it.companySlug != comp.companySlug }?.companyName ?: "Saboo Silk Mills"
+                            val warnMsg = if (comp.workerCount > 0) {
+                                "${comp.companyName} mein ${comp.workerCount} workers hain. Delete karne par unhe '$fallbackComp' mein move kar diya jayega aur sabhi purane Hajri records safe rahenge."
+                            } else {
+                                "${comp.companyName} (0 workers) ko permanently delete karein? Purane records par koi asar nahi padega."
+                            }
+                            AlertDialog.Builder(activity)
+                                .setTitle("🗑️ Delete ${comp.companyName}?")
+                                .setMessage(warnMsg)
+                                .setPositiveButton("Delete Company") { _, _ ->
+                                    fb.deleteCompanyFromRegistry(
+                                        companySlug = comp.companySlug,
+                                        reassignWorkersToCompany = if (comp.workerCount > 0) fallbackComp else null
+                                    ) { ok ->
+                                        Toast.makeText(
+                                            activity,
+                                            if (ok) "🗑️ ${comp.companyName} deleted!" else "Firebase delete error",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                        dialogRef?.dismiss()
+                                        refreshFirebaseData()
+                                    }
+                                }
+                                .setNegativeButton("Cancel", null)
+                                .show()
+                        }
+                    }
+                    row.addView(btnDel)
+                }
                 listContainer.addView(row)
             }
         }

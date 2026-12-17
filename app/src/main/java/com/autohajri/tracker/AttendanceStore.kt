@@ -238,6 +238,13 @@ class AttendanceStore(context: Context) {
                 return@synchronized false to "Night Shift already locked (${existing.nightTime})"
             }
 
+            val roomCfgGuard = CompanyRoomGuard.getConfig(appContext)
+            if (roomCfgGuard.hasRoomPin) {
+                val curShiftSteps = OutOfBoxTruthEngine.getShiftSteps(appContext, dutyDate, shift)
+                if (curShiftSteps < 30 && sourceTag != "MANUAL_OVERRIDE") {
+                    return false to "Company Room Guard: 0/low steps ($curShiftSteps) — waiting for floor movement before locking P"
+                }
+            }
             WifiAnchorHelper.learnCurrentWifiAnchor(appContext)
             WorkEnvironmentClassifier.observeVerifiedWorkSample(appContext, this)
             AutonomousFactoryMapper.markCurrentWorkplaceAsVerified(appContext)

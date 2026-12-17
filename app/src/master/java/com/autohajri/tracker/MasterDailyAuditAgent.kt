@@ -87,15 +87,15 @@ object MasterDailyAuditAgent {
                 )
             }
 
-            // Rule 3: Shift Change (⇄) audit
-            if (st == "SHIFT_CHANGE") {
+            // Rule 3: Shift Change (P⇄) audit — only flag suspicious 0-step or outside-gate rotations
+            if (st == "SHIFT_CHANGE" && (w.shiftSteps < 40 || !w.insideZone)) {
                 redFlags.add(
                     AuditFlag(
                         workerName = w.name,
                         phone = w.phone,
-                        severity = "INFO",
-                        category = "Shift Change (⇄)",
-                        detail = "${w.name} recorded Shift Change (⇄) at ${w.inTime} (${w.distanceMeters.toInt()}m)."
+                        severity = "WARN",
+                        category = "Shift Change (P⇄)",
+                        detail = "${w.name} has Shift Change (P⇄) with low steps (${w.shiftSteps}, ${w.distanceMeters.toInt()}m) — verify floor work."
                     )
                 )
             }
