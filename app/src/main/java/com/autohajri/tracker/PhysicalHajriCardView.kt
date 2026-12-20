@@ -60,7 +60,8 @@ class PhysicalHajriCardView @JvmOverloads constructor(
         val dailyRate: Int = 0,
         val upadAmount: Int = 0,
         val expensesAmount: Int = 0,
-        val activeLoomDates: Set<String> = emptySet()
+        val activeLoomDates: Set<String> = emptySet(),
+        val pendingSelfieDates: Set<String> = emptySet()
     )
 
     private var currentData: CardPageData? = null
@@ -923,6 +924,19 @@ class PhysicalHajriCardView @JvmOverloads constructor(
         strokeCap = Paint.Cap.ROUND
         color = Color.argb(190, 185, 28, 28)
     }
+    private val pendingBadgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.parseColor("#FEF3C7")
+    }
+    private val pendingBadgeStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = Color.parseColor("#D97706")
+    }
+    private val pendingBadgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.parseColor("#B45309")
+        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+    }
     private val workingTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#0B3D91")
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
@@ -980,6 +994,19 @@ class PhysicalHajriCardView @JvmOverloads constructor(
             val textStartX = workCellL + ((workCellR - workCellL) - fullW) * 0.5f
             val textBaselineY = cellT + ch * 0.72f
             canvas.drawText(workingLabel, textStartX, textBaselineY, workingTextPaint)
+
+            // V11.34: Compact amber "!" dot badge when worker is working without Selfie 1
+            if (dStr in data.pendingSelfieDates) {
+                val badgeR = (ch * 0.16f).coerceAtLeast(2.2f)
+                val bx = workCellR - badgeR - 1.5f * u
+                val by = cellT + badgeR + 1.2f * u
+                pendingBadgeStrokePaint.strokeWidth = (0.55f * u).coerceAtLeast(0.75f)
+                canvas.drawCircle(bx, by, badgeR, pendingBadgeBgPaint)
+                canvas.drawCircle(bx, by, badgeR, pendingBadgeStrokePaint)
+                pendingBadgeTextPaint.textSize = (badgeR * 1.45f).coerceAtLeast(3.5f)
+                val exclW = pendingBadgeTextPaint.measureText("!")
+                canvas.drawText("!", bx - exclW * 0.5f, by + badgeR * 0.52f, pendingBadgeTextPaint)
+            }
 
             // -----------------------------------------------------------------
             // B. 'સહી' cell (0.81..1.0): Detailed Power Loom + Worker (same size)
