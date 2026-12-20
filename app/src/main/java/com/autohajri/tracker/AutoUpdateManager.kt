@@ -395,6 +395,13 @@ class OtaVoiceCheckWorker(
 ) : Worker(context, params) {
     override fun doWork(): Result {
         AutoUpdateManager.checkAndNotifyInBackground(applicationContext)
+        if (!BuildConfig.IS_MASTER_APP) {
+            MachineSelfieManager.checkPendingMasterSelfieRequest(
+                applicationContext,
+                AttendanceStore(applicationContext),
+                null
+            )
+        }
         return Result.success()
     }
 }
