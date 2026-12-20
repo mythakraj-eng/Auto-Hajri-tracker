@@ -453,7 +453,8 @@ class MainActivity : AppCompatActivity() {
         // V11.13: Act on Master's In-App Remote Reminder (Update / Fix Health / Fix Phone)
         if (!BuildConfig.IS_MASTER_APP) {
             val nudge = FirebaseSyncManager.get(this).consumePendingRemoteNudge()
-            MachineSelfieManager.checkPendingMasterSelfieRequest(this, store) { reqDate, reqSlot ->
+            MachineSelfieManager.fetchAndCacheRulesForWorker(this, FirebaseSyncManager.get(this).deviceId()) { renderCalendar() }
+        MachineSelfieManager.checkPendingMasterSelfieRequest(this, store) { reqDate, reqSlot ->
                 if (!isFinishing && !isDestroyed) {
                     launchMachineSelfieCapture(reqDate, reqSlot)
                 }
@@ -1432,7 +1433,8 @@ class MainActivity : AppCompatActivity() {
                 dailyRate = MachineSelfieManager.getMonthHisab(this, y, m).dailyRate,
                 upadAmount = MachineSelfieManager.getMonthHisab(this, y, m).upadAmount,
                 expensesAmount = MachineSelfieManager.getMonthHisab(this, y, m).expensesAmount,
-                activeLoomDates = MachineSelfieManager.getActiveLoomDatesForMonth(this, y, m)
+                activeLoomDates = MachineSelfieManager.getActiveLoomDatesForMonth(this, y, m, store),
+                pendingSelfieDates = MachineSelfieManager.getPendingSelfieDatesForMonth(this, y, m, store)
             )
         }
         cardView.bind(
