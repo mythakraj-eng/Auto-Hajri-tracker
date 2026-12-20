@@ -628,7 +628,7 @@ class PhysicalHajriCardView @JvmOverloads constructor(
                 canvas.drawText("12H", tLeft + tw * 0.51f, ryText, textPaint)
             }
 
-            val isLoomActive = dateStr in data.activeLoomDates
+            val isLoomActive = (dateStr == data.todayStr) && (dateStr in data.activeLoomDates)
             if (!isLoomActive && (rec?.status == "PRESENT" || rec?.status == "DOUBLE" || rec?.status == "DOUBLE_DUTY" || rec?.status == "SHIFT_CHANGE")) {
                 textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
                 textPaint.textSize = 8.0f * u
@@ -901,13 +901,32 @@ class PhysicalHajriCardView @JvmOverloads constructor(
         strokeJoin = Paint.Join.ROUND
         color = Color.parseColor("#0B3D91")
     }
+    private val loomThinPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        color = Color.argb(145, 11, 61, 145)
+    }
     private val loomFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
         color = Color.parseColor("#0B3D91")
     }
+    private val loomClothPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.argb(58, 11, 61, 145)
+    }
     private val loomAccentPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
         color = Color.parseColor("#B91C1C")
+    }
+    private val loomWeftPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        color = Color.argb(190, 185, 28, 28)
+    }
+    private val workingTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#0B3D91")
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textAlign = Paint.Align.LEFT
     }
 
     private fun drawActiveLoomAnimations(canvas: Canvas, data: CardPageData, spineX: Float, top: Float): Boolean {
@@ -919,13 +938,18 @@ class PhysicalHajriCardView @JvmOverloads constructor(
         val tableBot = pageH - padY
         val rH = (tableBot - colBot) / 17f
 
-        val t = (android.os.SystemClock.uptimeMillis() % 1100L) / 1100f
+        val nowMs = android.os.SystemClock.uptimeMillis()
+        val t = (nowMs % 1050L) / 1050f
         val phase = sin(t * Math.PI * 2.0).toFloat() // -1..+1 smooth shuttle oscillation
-        val armPhase = sin(t * Math.PI * 2.0 + 0.6).toFloat()
+        val armPhase = sin(t * Math.PI * 2.0 + 0.55).toFloat()
+        val bobY = sin(t * Math.PI * 4.0).toFloat() * 0.025f
+        val dotCount = ((nowMs / 360L) % 5L).toInt() // 0..4 sequential dots: "", ".", "..", "...", "...."
+        val workingLabel = "working" + ".".repeat(dotCount)
 
         var drewAny = false
         for (dStr in data.activeLoomDates) {
-            if (!dStr.startsWith(prefix)) continue
+            // Strictly Current Date (Today) while On Duty (Selfie 1 done, Selfie 2 pending)
+            if (dStr != data.todayStr || !dStr.startsWith(prefix)) continue
             val day = dStr.substring(prefix.length).toIntOrNull() ?: continue
             if (day !in 1..31) continue
 
@@ -936,52 +960,127 @@ class PhysicalHajriCardView @JvmOverloads constructor(
             val tRight = pageLeft + (if (!isRight) pageW else pageW - padOuter)
             val tw = tRight - tLeft
 
-            val cellL = tLeft + tw * 0.81f
-            val cellR = tRight
             val cellT = top + colBot + rIdx * rH
             val cellB = cellT + rH
-            val cw = cellR - cellL
             val ch = cellB - cellT
 
-            // Draw mini Power Loom (right side of cell) + Worker operating it (left side of cell)
-            val strokeW = (0.95f * u).coerceAtLeast(1.1f)
+            // -----------------------------------------------------------------
+            // A. Cell right after 'P' (ઓ.ટા. col 0.41..0.61): "working...."
+            // -----------------------------------------------------------------
+            val workCellL = tLeft + tw * 0.41f
+            val workCellR = tLeft + tw * 0.61f
+            val workMaxW = (workCellR - workCellL) - 3.2f * u
+            var wSize = 6.2f * u
+            workingTextPaint.textSize = wSize
+            while (wSize > 4.0f * u && workingTextPaint.measureText("working....") > workMaxW) {
+                wSize -= 0.25f * u
+                workingTextPaint.textSize = wSize
+            }
+            val fullW = workingTextPaint.measureText("working....")
+            val textStartX = workCellL + ((workCellR - workCellL) - fullW) * 0.5f
+            val textBaselineY = cellT + ch * 0.72f
+            canvas.drawText(workingLabel, textStartX, textBaselineY, workingTextPaint)
+
+            // -----------------------------------------------------------------
+            // B. 'સહી' cell (0.81..1.0): Detailed Power Loom + Worker (same size)
+            // -----------------------------------------------------------------
+            val cellL = tLeft + tw * 0.81f
+            val cellR = tRight
+            val cw = cellR - cellL
+
+            val strokeW = (0.85f * u).coerceAtLeast(1.0f)
+            val thinW = (0.48f * u).coerceAtLeast(0.65f)
             loomStrokePaint.strokeWidth = strokeW
+            loomThinPaint.strokeWidth = thinW
+            loomWeftPaint.strokeWidth = (0.65f * u).coerceAtLeast(0.8f)
 
-            // 1. Worker figure (left 36% of cell)
-            val wx = cellL + cw * 0.24f
-            val headY = cellT + ch * 0.26f
-            val headR = (ch * 0.14f).coerceAtLeast(1.4f)
+            // 1. Detailed Worker (left 36% of cell)
+            val wx = cellL + cw * 0.22f
+            val headR = (ch * 0.135f).coerceAtLeast(1.3f)
+            val headY = cellT + ch * (0.24f + bobY)
+            // Head
             canvas.drawCircle(wx, headY, headR, loomFillPaint)
-            // Torso
-            val shoulderY = headY + headR + ch * 0.04f
-            val hipY = cellT + ch * 0.68f
-            canvas.drawLine(wx, shoulderY, wx, hipY, loomStrokePaint)
-            // Legs
-            canvas.drawLine(wx, hipY, wx - cw * 0.07f, cellB - ch * 0.10f, loomStrokePaint)
-            canvas.drawLine(wx, hipY, wx + cw * 0.06f, cellB - ch * 0.10f, loomStrokePaint)
-            // Animated arm reaching to loom beater/handle
-            val loomL = cellL + cw * 0.44f
-            val loomR = cellR - cw * 0.08f
-            val loomT = cellT + ch * 0.18f
-            val loomB = cellB - ch * 0.12f
-            val handX = loomL + cw * 0.08f + armPhase * cw * 0.04f
-            val handY = cellT + ch * 0.48f - armPhase * ch * 0.06f
-            canvas.drawLine(wx, shoulderY + ch * 0.06f, handX, handY, loomStrokePaint)
+            // Subtle work cap visor facing loom
+            canvas.drawLine(wx + headR * 0.2f, headY - headR * 0.75f, wx + headR * 1.45f, headY - headR * 0.55f, loomStrokePaint)
 
-            // 2. Power Loom frame (right 52% of cell)
-            canvas.drawLine(loomL, loomT, loomL, loomB, loomStrokePaint) // left post
-            canvas.drawLine(loomR, loomT, loomR, loomB, loomStrokePaint) // right post
-            canvas.drawLine(loomL, loomT, loomR, loomT, loomStrokePaint) // top beam
-            canvas.drawLine(loomL, loomB - ch * 0.14f, loomR, loomB - ch * 0.14f, loomStrokePaint) // warp bed
+            // Shirt / Torso (clean filled miniature torso)
+            val neckY = headY + headR + ch * 0.02f
+            val hipY = cellT + ch * (0.65f + bobY * 0.5f)
+            val torsoHalf = (cw * 0.055f).coerceAtLeast(1.2f)
+            canvas.drawRoundRect(
+                wx - torsoHalf,
+                neckY,
+                wx + torsoHalf,
+                hipY,
+                torsoHalf * 0.6f,
+                torsoHalf * 0.6f,
+                loomFillPaint
+            )
 
-            // Animated heddle bar (pulsing up/down)
-            val heddleY = cellT + ch * 0.36f + phase * ch * 0.07f
-            canvas.drawLine(loomL + strokeW, heddleY, loomR - strokeW, heddleY, loomStrokePaint)
+            // Standing legs + feet in natural stance
+            val footY = cellB - ch * 0.09f
+            canvas.drawLine(wx - torsoHalf * 0.45f, hipY, wx - cw * 0.075f, footY, loomStrokePaint)
+            canvas.drawLine(wx + torsoHalf * 0.45f, hipY, wx + cw * 0.065f, footY, loomStrokePaint)
+            canvas.drawLine(wx - cw * 0.075f, footY, wx - cw * 0.045f, footY, loomStrokePaint)
+            canvas.drawLine(wx + cw * 0.065f, footY, wx + cw * 0.10f, footY, loomStrokePaint)
 
-            // Animated shuttle gliding left <-> right across the loom!
-            val shuttleX = (loomL + loomR) * 0.5f + phase * ((loomR - loomL) * 0.32f)
-            val shuttleY = cellT + ch * 0.56f
-            canvas.drawCircle(shuttleX, shuttleY, (ch * 0.10f).coerceAtLeast(1.3f), loomAccentPaint)
+            // Detailed Loom geometry (right 54% of cell)
+            val loomL = cellL + cw * 0.42f
+            val loomR = cellR - cw * 0.06f
+            val loomT = cellT + ch * 0.14f
+            val loomB = cellB - ch * 0.09f
+            val loomW = loomR - loomL
+
+            // Worker bent arm (shoulder -> elbow -> hand gripping loom beater lever)
+            val shoulderX = wx + torsoHalf * 0.8f
+            val shoulderY = neckY + ch * 0.08f
+            val handX = loomL + loomW * 0.12f + armPhase * loomW * 0.06f
+            val handY = cellT + ch * 0.46f - armPhase * ch * 0.05f
+            val elbowX = (shoulderX + handX) * 0.5f - cw * 0.02f
+            val elbowY = shoulderY + ch * 0.14f
+            canvas.drawLine(shoulderX, shoulderY, elbowX, elbowY, loomStrokePaint)
+            canvas.drawLine(elbowX, elbowY, handX, handY, loomStrokePaint)
+
+            // 2. Detailed Power Loom Frame
+            // Side uprights & base feet
+            canvas.drawLine(loomL, loomT, loomL, loomB, loomStrokePaint)
+            canvas.drawLine(loomR, loomT, loomR, loomB, loomStrokePaint)
+            // Double top crown beam (classic power loom arch)
+            canvas.drawLine(loomL - cw * 0.02f, loomT, loomR + cw * 0.02f, loomT, loomStrokePaint)
+            canvas.drawLine(loomL, loomT + ch * 0.09f, loomR, loomT + ch * 0.09f, loomThinPaint)
+
+            // Woven cloth band + bottom cloth roller
+            val rollerY = loomB - ch * 0.14f
+            canvas.drawRect(loomL + strokeW * 0.6f, rollerY - ch * 0.11f, loomR - strokeW * 0.6f, rollerY, loomClothPaint)
+            canvas.drawLine(loomL, rollerY, loomR, rollerY, loomStrokePaint)
+            // Tiny roller axle circles on sides
+            canvas.drawCircle(loomL, rollerY, (ch * 0.055f).coerceAtLeast(0.9f), loomFillPaint)
+            canvas.drawCircle(loomR, rollerY, (ch * 0.055f).coerceAtLeast(0.9f), loomFillPaint)
+
+            // Fine vertical warp threads (4 taut threads from top beam to cloth roller)
+            for (wi in 1..4) {
+                val tx = loomL + loomW * (wi / 5f)
+                canvas.drawLine(tx, loomT + ch * 0.09f, tx, rollerY - ch * 0.11f, loomThinPaint)
+            }
+
+            // Moving heddle/reed frame (pulsing vertically with loom beat)
+            val heddleY = cellT + ch * 0.36f + phase * ch * 0.065f
+            canvas.drawLine(loomL + strokeW * 0.5f, heddleY, loomR - strokeW * 0.5f, heddleY, loomStrokePaint)
+
+            // Gliding red shuttle (elongated capsule) + trailing weft thread
+            val shuttleCx = (loomL + loomR) * 0.5f + phase * (loomW * 0.31f)
+            val shuttleY = cellT + ch * 0.55f
+            val shuttleRx = (loomW * 0.11f).coerceAtLeast(1.8f)
+            val shuttleRy = (ch * 0.075f).coerceAtLeast(1.1f)
+            val trailFromX = if (phase >= 0f) loomL + strokeW else loomR - strokeW
+            canvas.drawLine(trailFromX, shuttleY, shuttleCx, shuttleY, loomWeftPaint)
+            canvas.drawOval(
+                shuttleCx - shuttleRx,
+                shuttleY - shuttleRy,
+                shuttleCx + shuttleRx,
+                shuttleY + shuttleRy,
+                loomAccentPaint
+            )
 
             drewAny = true
         }
