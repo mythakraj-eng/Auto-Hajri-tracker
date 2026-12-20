@@ -148,6 +148,17 @@ class MachineSelfieDwellReceiver : BroadcastReceiver() {
             runCatching { am.cancel(pi) }
         }
 
+        fun postMasterSelfieRequestNotification(context: Context, dateStr: String, slot: Int) {
+            postSelfiePromptNotification(
+                context = context,
+                dateStr = dateStr,
+                slot = slot,
+                title = "👑 Master ne Fresh Machine Selfie maangi hai",
+                body = "Tap karke Front Camera se machine ke saath Selfie $slot capture karein.",
+                timeoutMs = 30 * 60 * 1000L
+            )
+        }
+
         private fun postSelfiePromptNotification(
             context: Context,
             dateStr: String,
