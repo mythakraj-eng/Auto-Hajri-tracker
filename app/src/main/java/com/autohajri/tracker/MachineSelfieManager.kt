@@ -662,9 +662,22 @@ object MachineSelfieManager {
     }
 
     /**
-     * Master App Live Remote Worker Selfie Audit Window (fetches from Firebase RTDB).
+     * Master App Full Photo Control Window (V11.31):
+     * - View Selfie 1 & Selfie 2 with Timestamp + Mill GPS distance
+     * - Tap photo or Zoom button for Full-Screen Zoom inspection
+     * - 1-Tap Share to WhatsApp
+     * - 1-Tap Delete fake/wrong photo from Firebase RTDB
+     * - 1-Tap Request Fresh Selfie (triggers Front Camera prompt on Worker's phone)
+     * - 1-Tap Direct Attendance Control (Approve P / Double PP / Absent A / Clear)
      */
-    fun showRemoteWorkerSelfieWindow(context: Context, workerDeviceId: String, workerName: String, dateStr: String) {
+    fun showRemoteWorkerSelfieWindow(
+        context: Context,
+        workerDeviceId: String,
+        workerName: String,
+        dateStr: String,
+        onApplyAttendanceStatus: ((newStatus: String) -> Unit)? = null,
+        onPhotoMutated: (() -> Unit)? = null
+    ) {
         Toast.makeText(context, "Loading Machine Selfies for $workerName ($dateStr)...", Toast.LENGTH_SHORT).show()
         ioExec.execute {
             val json = runCatching {
@@ -682,6 +695,13 @@ object MachineSelfieManager {
             mainHandler.post {
                 val d = context.resources.displayMetrics.density
                 fun dp(v: Int) = (v * d).toInt()
+                fun pill(fill: String, radiusDp: Int = 10, stroke: String? = null): GradientDrawable {
+                    return GradientDrawable().apply {
+                        setColor(Color.parseColor(fill))
+                        cornerRadius = dp(radiusDp).toFloat()
+                        if (stroke != null) setStroke(dp(1), Color.parseColor(stroke))
+                    }
+                }
 
                 val dialog = Dialog(context)
                 dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
@@ -690,18 +710,90 @@ object MachineSelfieManager {
 
                 val root = LinearLayout(context).apply {
                     orientation = LinearLayout.VERTICAL
-                    setPadding(dp(16), dp(14), dp(16), dp(16))
+                    setPadding(dp(14), dp(14), dp(14), dp(14))
                     background = GradientDrawable().apply {
                         setColor(Color.parseColor("#FDF2FC"))
                         cornerRadius = dp(18).toFloat()
                         setStroke(dp(1), Color.parseColor("#B85BB4"))
                     }
                 }
-                root.addView(TextView(context).apply {
-                    text = "$workerName • $dateStr"
+
+                val headerRow = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                headerRow.addView(TextView(context).apply {
+                    text = "👑 $workerName • $dateStr"
                     setTextColor(Color.parseColor("#18111E"))
-                    setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f)
+                    setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14.5f)
                     setTypeface(null, Typeface.BOLD)
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                headerRow.addView(TextView(context).apply {
+                    text = "✕"
+                    setTextColor(Color.parseColor("#5B2A59"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16f)
+                    setTypeface(null, Typeface.BOLD)
+                    setPadding(dp(8), dp(2), dp(4), dp(2))
+                    setOnClickListener { dialog.dismiss() }
+                })
+                root.addView(headerRow)
+
+                if (onApplyAttendanceStatus != null) {
+                    val statusRow = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply { topMargin = dp(10) }
+                    }
+                    listOf(
+                        Triple("✅ P", "PRESENT_DAY", "#0B3D91"),
+                        Triple("⚡ PP", "DOUBLE", "#4C1D95"),
+                        Triple("❌ A", "ABSENT", "#991B1B"),
+                        Triple("🗑️ Clear", "CLEAR", "#475569")
+                    ).forEachIndexed { idx, (label, statusCode, bgHex) ->
+                        statusRow.addView(TextView(context).apply {
+                            text = label
+                            gravity = Gravity.CENTER
+                            setTextColor(Color.WHITE)
+                            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+                            setTypeface(null, Typeface.BOLD)
+                            setPadding(dp(4), dp(8), dp(4), dp(8))
+                            background = pill(bgHex, 9)
+                            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                                if (idx > 0) leftMargin = dp(5)
+                            }
+                            setOnClickListener {
+                                dialog.dismiss()
+                                onApplyAttendanceStatus(statusCode)
+                            }
+                        })
+                    }
+                    root.addView(statusRow)
+                }
+
+                val hasS1 = (json?.optJSONObject("s1")?.optString("imgB64", "") ?: "").isNotBlank()
+                val reqSlot = if (!hasS1) 1 else 2
+                root.addView(TextView(context).apply {
+                    text = "📷 Request Fresh Selfie $reqSlot (Worker Front Camera)"
+                    gravity = Gravity.CENTER
+                    setTextColor(Color.WHITE)
+                    setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+                    setTypeface(null, Typeface.BOLD)
+                    setPadding(dp(10), dp(8), dp(10), dp(8))
+                    background = pill("#7E22CE", 10)
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(8) }
+                    setOnClickListener {
+                        sendMasterSelfieRequest(context, workerDeviceId, dateStr, reqSlot) { ok ->
+                            Toast.makeText(
+                                context,
+                                if (ok) "📷 Fresh Selfie $reqSlot request sent to $workerName!" else "Network error sending request",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
                 })
 
                 val scroll = ScrollView(context).apply {
@@ -711,7 +803,7 @@ object MachineSelfieManager {
                 }
                 val list = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
 
-                listOf("s1" to "Selfie 1 • Shift IN (Machine)", "s2" to "Selfie 2 • Shift OUT (Machine)").forEach { (key, title) ->
+                listOf(Triple("s1", 1, "Selfie 1 • Shift IN (Machine)"), Triple("s2", 2, "Selfie 2 • Shift OUT (Machine)")).forEach { (key, slotNum, title) ->
                     val slotObj = json?.optJSONObject(key)
                     val card = LinearLayout(context).apply {
                         orientation = LinearLayout.VERTICAL
@@ -743,12 +835,15 @@ object MachineSelfieManager {
                                 layoutParams = LinearLayout.LayoutParams(
                                     ViewGroup.LayoutParams.MATCH_PARENT, dp(185)
                                 ).apply { topMargin = dp(8) }
+                                setOnClickListener {
+                                    showFullScreenSelfieZoom(context, bmp, "$workerName • $dateStr • $title")
+                                }
                             })
                         }
-                        val ts = slotObj?.optString("tsText", "") ?: ""
-                        val dist = slotObj?.optString("distText", "LIVE CAMERA") ?: "LIVE CAMERA"
+                        val tsText = slotObj?.optString("tsText", "") ?: ""
+                        val distText = slotObj?.optString("distText", "LIVE") ?: "LIVE"
                         card.addView(TextView(context).apply {
-                            text = "🕒 $ts  •  $dist"
+                            text = "🕒 $tsText  •  $distText"
                             setTextColor(Color.parseColor("#0B4F2C"))
                             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
                             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
@@ -756,9 +851,76 @@ object MachineSelfieManager {
                                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
                             ).apply { topMargin = dp(6) }
                         })
+
+                        val btnRow = LinearLayout(context).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            layoutParams = LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                            ).apply { topMargin = dp(8) }
+                        }
+                        if (bmp != null) {
+                            btnRow.addView(TextView(context).apply {
+                                text = "🔍 Zoom"
+                                gravity = Gravity.CENTER
+                                setTextColor(Color.parseColor("#1E1B4B"))
+                                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+                                setTypeface(null, Typeface.BOLD)
+                                setPadding(dp(6), dp(7), dp(6), dp(7))
+                                background = pill("#EEF2FF", 8, "#C7D2FE")
+                                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                                setOnClickListener {
+                                    showFullScreenSelfieZoom(context, bmp, "$workerName • $dateStr • $title")
+                                }
+                            })
+                            btnRow.addView(TextView(context).apply {
+                                text = "📤 Share"
+                                gravity = Gravity.CENTER
+                                setTextColor(Color.parseColor("#065F46"))
+                                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+                                setTypeface(null, Typeface.BOLD)
+                                setPadding(dp(6), dp(7), dp(6), dp(7))
+                                background = pill("#ECFDF5", 8, "#A7F3D0")
+                                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                                    leftMargin = dp(6)
+                                }
+                                setOnClickListener {
+                                    shareCardBitmapToWhatsApp(context, bmp, "$workerName $dateStr Selfie $slotNum")
+                                }
+                            })
+                        }
+                        btnRow.addView(TextView(context).apply {
+                            text = "🗑️ Delete"
+                            gravity = Gravity.CENTER
+                            setTextColor(Color.parseColor("#991B1B"))
+                            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+                            setTypeface(null, Typeface.BOLD)
+                            setPadding(dp(6), dp(7), dp(6), dp(7))
+                            background = pill("#FEF2F2", 8, "#FECACA")
+                            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                                if (bmp != null) leftMargin = dp(6)
+                            }
+                            setOnClickListener {
+                                deleteRemoteWorkerSelfie(workerDeviceId, dateStr, slotNum) { ok ->
+                                    Toast.makeText(
+                                        context,
+                                        if (ok) "🗑️ Selfie $slotNum deleted from Cloud!" else "Delete failed",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                    if (ok) {
+                                        dialog.dismiss()
+                                        onPhotoMutated?.invoke()
+                                        showRemoteWorkerSelfieWindow(
+                                            context, workerDeviceId, workerName, dateStr,
+                                            onApplyAttendanceStatus, onPhotoMutated
+                                        )
+                                    }
+                                }
+                            }
+                        })
+                        card.addView(btnRow)
                     } else {
                         card.addView(TextView(context).apply {
-                            text = "No selfie uploaded for this slot"
+                            text = "No selfie uploaded for $dateStr"
                             setTextColor(Color.parseColor("#6B7280"))
                             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
                             layoutParams = LinearLayout.LayoutParams(
@@ -772,8 +934,370 @@ object MachineSelfieManager {
                 scroll.addView(list)
                 root.addView(scroll)
                 dialog.setContentView(root)
-                dialog.window?.setLayout((context.resources.displayMetrics.widthPixels * 0.88f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+                dialog.window?.setLayout((context.resources.displayMetrics.widthPixels * 0.90f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
                 dialog.show()
+            }
+        }
+    }
+
+    fun showFullScreenSelfieZoom(context: Context, bmp: Bitmap, title: String) {
+        val d = context.resources.displayMetrics.density
+        fun dp(v: Int) = (v * d).toInt()
+        val dlg = Dialog(context, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        val root = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#F0090D16"))
+            setPadding(dp(12), dp(24), dp(12), dp(18))
+        }
+        val topRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        topRow.addView(TextView(context).apply {
+            text = title
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
+            setTypeface(null, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        topRow.addView(TextView(context).apply {
+            text = "📤 Share"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#059669"))
+                cornerRadius = dp(8).toFloat()
+            }
+            setOnClickListener { shareCardBitmapToWhatsApp(context, bmp, title) }
+        })
+        topRow.addView(TextView(context).apply {
+            text = "  ✕  "
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 18f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(6), dp(4), dp(4), dp(4))
+            setOnClickListener { dlg.dismiss() }
+        })
+        root.addView(topRow)
+
+        root.addView(ImageView(context).apply {
+            setImageBitmap(bmp)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            ).apply { topMargin = dp(10) }
+            setOnClickListener { dlg.dismiss() }
+        })
+        dlg.setContentView(root)
+        dlg.show()
+    }
+
+    fun deleteRemoteWorkerSelfie(
+        workerDeviceId: String,
+        dateStr: String,
+        slot: Int,
+        onComplete: (Boolean) -> Unit
+    ) {
+        ioExec.execute {
+            val ok = runCatching {
+                val url = URL("$RTDB_BASE/machine_selfies/$workerDeviceId/$dateStr/s$slot.json")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "DELETE"
+                    connectTimeout = 8000
+                    readTimeout = 8000
+                }
+                val code = conn.responseCode
+                conn.disconnect()
+                code in 200..299
+            }.getOrDefault(false)
+            mainHandler.post { onComplete(ok) }
+        }
+    }
+
+    fun sendMasterSelfieRequest(
+        context: Context,
+        workerDeviceId: String,
+        dateStr: String,
+        slot: Int,
+        onComplete: (Boolean) -> Unit
+    ) {
+        ioExec.execute {
+            val ok = runCatching {
+                val url = URL("$RTDB_BASE/machine_selfie_requests/$workerDeviceId.json")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "PUT"
+                    connectTimeout = 8000
+                    readTimeout = 8000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                }
+                val payload = JSONObject().apply {
+                    put("dateStr", dateStr)
+                    put("slot", slot)
+                    put("tsMs", System.currentTimeMillis())
+                    put("by", "Master")
+                }.toString()
+                conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+                val code = conn.responseCode
+                conn.disconnect()
+                code in 200..299
+            }.getOrDefault(false)
+            mainHandler.post { onComplete(ok) }
+        }
+    }
+
+    fun checkPendingMasterSelfieRequest(
+        context: Context,
+        store: AttendanceStore,
+        onOpenFrontCamera: ((dateStr: String, slot: Int) -> Unit)?
+    ) {
+        val appCtx = context.applicationContext
+        ioExec.execute {
+            runCatching {
+                val deviceId = FirebaseSyncManager.get(appCtx).getLocalProfile().deviceId
+                if (deviceId.isBlank()) return@runCatching
+                val url = URL("$RTDB_BASE/machine_selfie_requests/$deviceId.json")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 7000
+                    readTimeout = 7000
+                }
+                val txt = conn.inputStream.bufferedReader().use { it.readText() }
+                conn.disconnect()
+                if (txt == "null" || txt.isBlank()) return@runCatching
+                val obj = JSONObject(txt)
+                val tsMs = obj.optLong("tsMs", 0L)
+                val slot = obj.optInt("slot", 1).coerceIn(1, 2)
+                val todayStr = store.todayStr()
+                runCatching {
+                    val delConn = (url.openConnection() as HttpURLConnection).apply {
+                        requestMethod = "DELETE"
+                        connectTimeout = 6000
+                        readTimeout = 6000
+                    }
+                    delConn.responseCode
+                    delConn.disconnect()
+                }
+                if (System.currentTimeMillis() - tsMs > 12 * 60 * 60 * 1000L) return@runCatching
+
+                if (onOpenFrontCamera != null) {
+                    mainHandler.post {
+                        Toast.makeText(appCtx, "👑 Master ne Fresh Machine Selfie $slot maangi hai!", Toast.LENGTH_LONG).show()
+                        onOpenFrontCamera(todayStr, slot)
+                    }
+                } else {
+                    MachineSelfieDwellReceiver.postMasterSelfieRequestNotification(appCtx, todayStr, slot)
+                }
+            }
+        }
+    }
+
+    fun showAllWorkersTodaySelfiesWindow(
+        context: Context,
+        workers: List<Pair<String, String>>,
+        todayStr: String,
+        onOpenWorkerPhotoControl: (deviceId: String, workerName: String, dateStr: String) -> Unit
+    ) {
+        Toast.makeText(context, "Loading Today's Machine Selfies ($todayStr)...", Toast.LENGTH_SHORT).show()
+        ioExec.execute {
+            val allJson = runCatching {
+                val url = URL("$RTDB_BASE/machine_selfies.json")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 9000
+                    readTimeout = 9000
+                }
+                val txt = conn.inputStream.bufferedReader().use { it.readText() }
+                conn.disconnect()
+                if (txt == "null" || txt.isBlank()) null else JSONObject(txt)
+            }.getOrNull()
+
+            mainHandler.post {
+                val d = context.resources.displayMetrics.density
+                fun dp(v: Int) = (v * d).toInt()
+                fun pill(fill: String, radiusDp: Int = 10): GradientDrawable {
+                    return GradientDrawable().apply {
+                        setColor(Color.parseColor(fill))
+                        cornerRadius = dp(radiusDp).toFloat()
+                    }
+                }
+
+                val dlg = Dialog(context)
+                dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
+                dlg.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+                dlg.setCanceledOnTouchOutside(true)
+
+                val root = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(14), dp(14), dp(14), dp(14))
+                    background = GradientDrawable().apply {
+                        setColor(Color.parseColor("#F8FAFC"))
+                        cornerRadius = dp(18).toFloat()
+                        setStroke(dp(1), Color.parseColor("#CBD5E1"))
+                    }
+                }
+
+                val hRow = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                hRow.addView(TextView(context).apply {
+                    text = "📷 Today's Selfies • $todayStr"
+                    setTextColor(Color.parseColor("#0F172A"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f)
+                    setTypeface(null, Typeface.BOLD)
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                hRow.addView(TextView(context).apply {
+                    text = "✕"
+                    setTextColor(Color.parseColor("#475569"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_DIP, 17f)
+                    setTypeface(null, Typeface.BOLD)
+                    setPadding(dp(8), dp(2), dp(4), dp(2))
+                    setOnClickListener { dlg.dismiss() }
+                })
+                root.addView(hRow)
+
+                val scroll = ScrollView(context).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        (context.resources.displayMetrics.heightPixels * 0.68f).toInt()
+                    ).apply { topMargin = dp(10) }
+                }
+                val list = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+
+                if (workers.isEmpty()) {
+                    list.addView(TextView(context).apply {
+                        text = "No workers found in this unit."
+                        setTextColor(Color.parseColor("#64748B"))
+                        setPadding(dp(8), dp(16), dp(8), dp(16))
+                    })
+                } else {
+                    workers.forEach { (devId, wName) ->
+                        val dayObj = allJson?.optJSONObject(devId)?.optJSONObject(todayStr)
+                        val s1 = dayObj?.optJSONObject("s1")
+                        val s2 = dayObj?.optJSONObject("s2")
+                        val hasS1 = (s1?.optString("imgB64", "") ?: "").isNotBlank()
+                        val hasS2 = (s2?.optString("imgB64", "") ?: "").isNotBlank()
+
+                        val card = LinearLayout(context).apply {
+                            orientation = LinearLayout.VERTICAL
+                            setPadding(dp(10), dp(10), dp(10), dp(10))
+                            background = GradientDrawable().apply {
+                                setColor(Color.WHITE)
+                                cornerRadius = dp(12).toFloat()
+                                setStroke(dp(1), Color.parseColor(if (hasS1 || hasS2) "#93C5FD" else "#E2E8F0"))
+                            }
+                            layoutParams = LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                            ).apply { bottomMargin = dp(9) }
+                        }
+
+                        val top = LinearLayout(context).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                        }
+                        top.addView(TextView(context).apply {
+                            text = wName
+                            setTextColor(Color.parseColor("#0F172A"))
+                            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
+                            setTypeface(null, Typeface.BOLD)
+                            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                        })
+                        top.addView(TextView(context).apply {
+                            text = if (hasS1 || hasS2) "⚙️ Full Control" else "📷 Request"
+                            setTextColor(Color.WHITE)
+                            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+                            setTypeface(null, Typeface.BOLD)
+                            setPadding(dp(9), dp(5), dp(9), dp(5))
+                            background = pill(if (hasS1 || hasS2) "#0B3D91" else "#7E22CE", 8)
+                            setOnClickListener {
+                                if (hasS1 || hasS2) {
+                                    dlg.dismiss()
+                                    onOpenWorkerPhotoControl(devId, wName, todayStr)
+                                } else {
+                                    sendMasterSelfieRequest(context, devId, todayStr, 1) { ok ->
+                                        Toast.makeText(
+                                            context,
+                                            if (ok) "📷 Fresh Selfie request sent to $wName!" else "Network error",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                }
+                            }
+                        })
+                        card.addView(top)
+
+                        if (hasS1 || hasS2) {
+                            val thumbsRow = LinearLayout(context).apply {
+                                orientation = LinearLayout.HORIZONTAL
+                                layoutParams = LinearLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                                ).apply { topMargin = dp(8) }
+                            }
+                            listOf("S1" to s1, "S2" to s2).forEachIndexed { idx, (lbl, obj) ->
+                                val b64 = obj?.optString("imgB64", "") ?: ""
+                                val col = LinearLayout(context).apply {
+                                    orientation = LinearLayout.VERTICAL
+                                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                                        if (idx > 0) leftMargin = dp(6)
+                                    }
+                                }
+                                if (b64.isNotBlank()) {
+                                    val bytes = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull()
+                                    val bmp = if (bytes != null) BitmapFactory.decodeByteArray(bytes, 0, bytes.size) else null
+                                    if (bmp != null) {
+                                        col.addView(ImageView(context).apply {
+                                            setImageBitmap(bmp)
+                                            scaleType = ImageView.ScaleType.CENTER_CROP
+                                            layoutParams = LinearLayout.LayoutParams(
+                                                ViewGroup.LayoutParams.MATCH_PARENT, dp(110)
+                                            )
+                                            setOnClickListener {
+                                                showFullScreenSelfieZoom(context, bmp, "$wName • $todayStr • $lbl")
+                                            }
+                                        })
+                                    }
+                                    col.addView(TextView(context).apply {
+                                        text = "$lbl • ${obj?.optString("distText", "LIVE") ?: "LIVE"}"
+                                        setTextColor(Color.parseColor("#0B4F2C"))
+                                        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9.5f)
+                                        setTypeface(null, Typeface.BOLD)
+                                    })
+                                } else {
+                                    col.addView(TextView(context).apply {
+                                        text = "$lbl: Pending"
+                                        gravity = Gravity.CENTER
+                                        setTextColor(Color.parseColor("#94A3B8"))
+                                        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+                                        setPadding(dp(6), dp(42), dp(6), dp(42))
+                                        background = pill("#F1F5F9", 8)
+                                    })
+                                }
+                                thumbsRow.addView(col)
+                            }
+                            card.addView(thumbsRow)
+                        } else {
+                            card.addView(TextView(context).apply {
+                                text = "Aaj abhi tak koi selfie upload nahi hui"
+                                setTextColor(Color.parseColor("#64748B"))
+                                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+                                layoutParams = LinearLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                                ).apply { topMargin = dp(4) }
+                            })
+                        }
+                        list.addView(card)
+                    }
+                }
+
+                scroll.addView(list)
+                root.addView(scroll)
+                dlg.setContentView(root)
+                dlg.window?.setLayout((context.resources.displayMetrics.widthPixels * 0.92f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+                dlg.show()
             }
         }
     }
