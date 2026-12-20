@@ -1,9 +1,9 @@
 {
-  "versionCode": 67,
-  "versionName": "11.27",
+  "versionCode": 69,
+  "versionName": "11.29",
   "workerApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Worker.apk",
   "masterApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Master.apk",
   "forceUpdate": false,
   "releaseNotes": "V11.8: 3-Step Visual + Kore Hindi Voice Permission Coach + Master AI Daily Attendance Audit Agent + Automated 08:15 AM/PM Cloud Audit + Play Protect Clean",
-  "changelog": "V11.27 Frosted Dark Glass Focus: Strong 56px live blur + 72% dark frosted backdrop so bright home-screen icons never strain eyes + auto-fit full worker name on inside card header"
+  "changelog": "V11.29 Update Voice Notification Restored: Dedicated high-priority Kore Hindi voice notification channel + lightweight 6-hour background OTA check + robust AudioAttributes voice playback inside update sheet"
 }
