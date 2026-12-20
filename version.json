@@ -1,9 +1,9 @@
 {
-  "versionCode": 71,
-  "versionName": "11.31",
+  "versionCode": 72,
+  "versionName": "11.32",
   "workerApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Worker.apk",
   "masterApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Master.apk",
   "forceUpdate": false,
   "releaseNotes": "V11.8: 3-Step Visual + Kore Hindi Voice Permission Coach + Master AI Daily Attendance Audit Agent + Automated 08:15 AM/PM Cloud Audit + Play Protect Clean",
-  "changelog": "V11.31 Master Full Photo Control: 1-tap Approve P/PP/Absent/Clear inside Selfie Audit Window + Delete fake selfie from Firebase + Full-screen Zoom & WhatsApp Share + 1-tap Request Fresh Front-Camera Selfie + Today's All-Workers Selfie Audit Feed"
+  "changelog": "V11.32 New App Icon: Classic 3D Surat Pink Bi-Fold Hajri Card with Royal Blue 'P' & Emerald Checkmark adaptive launcher icon for Worker & Master APKs"
 }
