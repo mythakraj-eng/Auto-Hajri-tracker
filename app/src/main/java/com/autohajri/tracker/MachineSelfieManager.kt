@@ -349,13 +349,19 @@ object MachineSelfieManager {
                     )
                 )
 
-                // After Selfie 1, automatically schedule Shift-End Selfie 2 prompt!
+                // Cancel active notification/reminder for this slot immediately
+                MachineSelfieDwellReceiver.cancelSelfiePrompt(context, slot)
+
+                // After Selfie 1, automatically schedule Shift-End Selfie 2 prompt (45-30 min before end)!
                 if (slot == 1) {
                     MachineSelfieDwellReceiver.scheduleShiftEndSelfie2Prompt(context, dateStr)
                 }
 
                 // Upload lightweight proof to Firebase RTDB (best-effort)
                 uploadSelfieToFirebase(context, dateStr, slot, tsText, distText, nowMs, b64)
+
+                // Trigger lightweight 60-day auto-cleanup (throttled once per day)
+                cleanupExpiredSelfies(context, 60)
 
                 SelfieEntry(slot, dateStr, tsText, distText, nowMs, finalFile)
             }.getOrNull()
@@ -385,6 +391,89 @@ object MachineSelfieManager {
         textPaint.textSize = (barH * 0.26f).coerceIn(15f, 27f)
         c.drawText(tsText, w * 0.03f, h - barH * 0.18f, textPaint)
         return out
+    }
+
+    /**
+     * Returns dates in the given month where Selfie 1 is captured and Selfie 2 is still pending
+     * (worker is currently live on the loom -> plays animated Loom-Operator in that date row!).
+     */
+    fun getActiveLoomDatesForMonth(context: Context, year: Int, monthZeroBased: Int): Set<String> {
+        val prefix = String.format(Locale.US, "%04d-%02d-", year, monthZeroBased + 1)
+        val out = mutableSetOf<String>()
+        val cal = Calendar.getInstance().apply {
+            set(Calendar.YEAR, year)
+            set(Calendar.MONTH, monthZeroBased)
+            set(Calendar.DAY_OF_MONTH, 1)
+        }
+        val maxDay = cal.getActualMaximum(Calendar.DAY_OF_MONTH)
+        for (d in 1..maxDay) {
+            val dStr = prefix + String.format(Locale.US, "%02d", d)
+            val hasS1 = getSelfieEntry(context, dStr, 1) != null
+            val hasS2 = getSelfieEntry(context, dStr, 2) != null
+            if (hasS1 && !hasS2) {
+                out.add(dStr)
+            }
+        }
+        return out
+    }
+
+    /**
+     * Auto-deletes machine selfies older than [retentionDays] (default 60 days = 2 months)
+     * from BOTH local phone storage and Firebase RTDB. AttendanceStore P/A/Hisab stay untouched.
+     */
+    fun cleanupExpiredSelfies(context: Context, retentionDays: Int = 60, force: Boolean = false) {
+        val appCtx = context.applicationContext
+        val prefs = appCtx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val todayKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        if (!force && prefs.getString("last_cleanup_date", "") == todayKey) return
+
+        ioExec.execute {
+            runCatching {
+                val cutoffCal = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -retentionDays) }
+                val cutoffDateStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(cutoffCal.time)
+                val expiredDates = mutableSetOf<String>()
+                val dateRegex = Regex("^(\\d{4}-\\d{2}-\\d{2})_(slot|s)[12].*$")
+
+                // 1. Delete expired local JPEG files
+                selfieDir(appCtx).listFiles()?.forEach { file ->
+                    val m = dateRegex.matchEntire(file.name)
+                    val dStr = m?.groupValues?.getOrNull(1)
+                    if (dStr != null && dStr < cutoffDateStr) {
+                        expiredDates.add(dStr)
+                        runCatching { file.delete() }
+                    }
+                }
+
+                // 2. Remove expired metadata keys from SharedPreferences
+                val editor = prefs.edit()
+                prefs.all.keys.forEach { key ->
+                    val m = dateRegex.matchEntire(key)
+                    val dStr = m?.groupValues?.getOrNull(1)
+                    if (dStr != null && dStr < cutoffDateStr) {
+                        expiredDates.add(dStr)
+                        editor.remove(key)
+                    }
+                }
+                editor.putString("last_cleanup_date", todayKey).apply()
+
+                // 3. Delete expired dates from Firebase RTDB (best-effort)
+                val deviceId = FirebaseSyncManager.get(appCtx).getLocalProfile().deviceId
+                if (deviceId.isNotBlank() && expiredDates.isNotEmpty()) {
+                    expiredDates.forEach { oldDate ->
+                        runCatching {
+                            val url = URL("$RTDB_BASE/machine_selfies/$deviceId/$oldDate.json")
+                            val conn = (url.openConnection() as HttpURLConnection).apply {
+                                requestMethod = "DELETE"
+                                connectTimeout = 6000
+                                readTimeout = 6000
+                            }
+                            conn.responseCode
+                            conn.disconnect()
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private fun uploadSelfieToFirebase(
