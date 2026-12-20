@@ -55,18 +55,20 @@ class MainActivity : AppCompatActivity() {
     private var pendingSelfieSlot: Int = 1
     private var pendingSelfieFile: java.io.File? = null
     private val takeMachineSelfieLauncher = registerForActivityResult(
-        androidx.activity.result.contract.ActivityResultContracts.TakePicture()
-    ) { ok ->
+        androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()
+    ) { res ->
         val dStr = pendingSelfieDateStr
         val rawF = pendingSelfieFile
         val slot = pendingSelfieSlot
-        if (ok && dStr != null && rawF != null) {
+        val hasFile = rawF != null && rawF.exists() && rawF.length() > 0L
+        if ((res.resultCode == android.app.Activity.RESULT_OK || hasFile) && dStr != null && hasFile && rawF != null) {
             MachineSelfieManager.finalizeCapturedSelfie(this, store, dStr, slot, rawF) { entry ->
                 if (entry != null) {
                     Toast.makeText(this, "Selfie $slot saved • ${entry.timestampText}", Toast.LENGTH_SHORT).show()
                     renderCalendar()
-                    MachineSelfieManager.showSelfieProofWindow(this, dStr, allowCapture = true) { nextSlot ->
-                        launchMachineSelfieCapture(dStr, nextSlot)
+                    val isToday = (dStr == store.todayStr())
+                    MachineSelfieManager.showSelfieProofWindow(this, dStr, allowCapture = isToday) { nextSlot ->
+                        if (isToday) launchMachineSelfieCapture(dStr, nextSlot)
                     }
                 }
             }
@@ -74,12 +76,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun launchMachineSelfieCapture(dateStr: String, slot: Int) {
+        if (dateStr != store.todayStr()) return
         val (rawFile, uri) = MachineSelfieManager.prepareCaptureFile(this, dateStr, slot)
         pendingSelfieDateStr = dateStr
         pendingSelfieSlot = slot
         pendingSelfieFile = rawFile
         runCatching {
-            takeMachineSelfieLauncher.launch(uri)
+            val camIntent = Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE).apply {
+                putExtra(android.provider.MediaStore.EXTRA_OUTPUT, uri)
+                addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                putExtra("android.intent.extras.CAMERA_FACING", 1)
+                putExtra("android.intent.extras.LENS_FACING_FRONT", 1)
+                putExtra("android.intent.extra.USE_FRONT_CAMERA", true)
+                putExtra("camerafacing", "front")
+                putExtra("previous_mode", "front")
+            }
+            takeMachineSelfieLauncher.launch(camIntent)
         }.onFailure {
             Toast.makeText(this, "Camera unavailable on this device", Toast.LENGTH_SHORT).show()
         }
@@ -660,12 +672,18 @@ class MainActivity : AppCompatActivity() {
         val gridContainer = findViewById<View>(R.id.calendarGridContainer)
         val innerList = gridContainer?.parent as? android.view.ViewGroup
         if (popupCard != null && innerList != null && (!isMaster || !masterExecutiveModeActive)) {
+            val scrollView = popupCard.getChildAt(0)
             if (!show) {
                 backdrop.setBackgroundColor(android.graphics.Color.TRANSPARENT)
                 backdrop.setPadding(0, 0, 0, 0)
                 popupCard.setCardBackgroundColor(android.graphics.Color.TRANSPARENT)
                 popupCard.cardElevation = 0f
                 popupCard.strokeWidth = 0
+                popupCard.layoutParams = popupCard.layoutParams.apply { height = android.view.ViewGroup.LayoutParams.MATCH_PARENT }
+                scrollView?.layoutParams = scrollView?.layoutParams?.apply { height = android.view.ViewGroup.LayoutParams.MATCH_PARENT }
+                innerList.layoutParams = innerList.layoutParams.apply { height = android.view.ViewGroup.LayoutParams.MATCH_PARENT }
+                gridContainer?.layoutParams = gridContainer?.layoutParams?.apply { height = android.view.ViewGroup.LayoutParams.MATCH_PARENT }
+                physicalCardView?.layoutParams = physicalCardView?.layoutParams?.apply { height = android.view.ViewGroup.LayoutParams.MATCH_PARENT }
                 innerList.setPadding(0, 0, 0, 0)
                 for (i in 0 until innerList.childCount) {
                     val ch = innerList.getChildAt(i)
@@ -679,6 +697,11 @@ class MainActivity : AppCompatActivity() {
                 popupCard.setCardBackgroundColor(android.graphics.Color.WHITE)
                 popupCard.cardElevation = 12f * resources.displayMetrics.density
                 popupCard.strokeWidth = (1 * resources.displayMetrics.density).toInt()
+                popupCard.layoutParams = popupCard.layoutParams.apply { height = android.view.ViewGroup.LayoutParams.WRAP_CONTENT }
+                scrollView?.layoutParams = scrollView?.layoutParams?.apply { height = android.view.ViewGroup.LayoutParams.WRAP_CONTENT }
+                innerList.layoutParams = innerList.layoutParams.apply { height = android.view.ViewGroup.LayoutParams.WRAP_CONTENT }
+                gridContainer?.layoutParams = gridContainer?.layoutParams?.apply { height = android.view.ViewGroup.LayoutParams.WRAP_CONTENT }
+                physicalCardView?.layoutParams = physicalCardView?.layoutParams?.apply { height = android.view.ViewGroup.LayoutParams.WRAP_CONTENT }
                 innerList.setPadding(pad12, pad12, pad12, pad12)
                 for (i in 0 until innerList.childCount) {
                     val ch = innerList.getChildAt(i)
@@ -687,6 +710,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
+            popupCard.requestLayout()
         }
     }
 
@@ -1315,10 +1339,11 @@ class MainActivity : AppCompatActivity() {
 
         val grid = findViewById<LinearLayout>(R.id.calendarGridContainer)
         val localProf = FirebaseSyncManager.get(this).getLocalProfile()
+        val devDrawerOpen = findViewById<View>(R.id.devOptionsContainer).visibility == View.VISIBLE
         val cardView = physicalCardView ?: PhysicalHajriCardView(this).also {
             it.layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
+                if (devDrawerOpen) LinearLayout.LayoutParams.WRAP_CONTENT else LinearLayout.LayoutParams.MATCH_PARENT
             )
             it.onSecretTitleFiveTap = { toggleDeveloperDrawer() }
             it.onOutsideCardTapped = {
@@ -1330,12 +1355,16 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             it.onSelectedDateSecondTap = { dateStr ->
-                MachineSelfieManager.showSelfieProofWindow(
-                    this,
-                    dateStr,
-                    allowCapture = true
-                ) { slot ->
-                    launchMachineSelfieCapture(dateStr, slot)
+                val curToday = store.todayStr()
+                if (dateStr <= curToday) {
+                    val isToday = (dateStr == curToday)
+                    MachineSelfieManager.showSelfieProofWindow(
+                        this,
+                        dateStr,
+                        allowCapture = isToday
+                    ) { slot ->
+                        if (isToday) launchMachineSelfieCapture(dateStr, slot)
+                    }
                 }
             }
             it.onMonthHeaderTap = { showCardMonthPickerDialog() }
