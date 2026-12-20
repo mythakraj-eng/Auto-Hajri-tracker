@@ -1,9 +1,9 @@
 {
-  "versionCode": 65,
-  "versionName": "11.25",
+  "versionCode": 66,
+  "versionName": "11.26",
   "workerApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Worker.apk",
   "masterApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Master.apk",
   "forceUpdate": false,
   "releaseNotes": "V11.8: 3-Step Visual + Kore Hindi Voice Permission Coach + Master AI Daily Attendance Audit Agent + Automated 08:15 AM/PM Cloud Audit + Play Protect Clean",
-  "changelog": "V11.25 Complete Suite: Fixed MachineSelfieManager compile bug + 1-Hour OS Dwell Selfie 1 Prompt + Shift-End Selfie 2 Prompt + Anti-Fake Mill GPS Stamp + Back-Cover Hisab Editor + Month Picker + 1-Tap WhatsApp Pink Card Export + Master Live Selfie Audit"
+  "changelog": "V11.26 Full-Screen Adaptive Card: Full-screen proportional scaling for all Android devices (exact 1:1.58 cover ratio) + Standout Royal Blue 'P' (#0B3D91) + Front Camera Machine Selfie + Strict Date Rules (Upcoming blocked, Today capture, Past view-only)"
 }
