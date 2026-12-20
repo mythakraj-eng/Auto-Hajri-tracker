@@ -1,9 +1,9 @@
 {
-  "versionCode": 66,
-  "versionName": "11.26",
+  "versionCode": 67,
+  "versionName": "11.27",
   "workerApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Worker.apk",
   "masterApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Master.apk",
   "forceUpdate": false,
   "releaseNotes": "V11.8: 3-Step Visual + Kore Hindi Voice Permission Coach + Master AI Daily Attendance Audit Agent + Automated 08:15 AM/PM Cloud Audit + Play Protect Clean",
-  "changelog": "V11.26 Full-Screen Adaptive Card: Full-screen proportional scaling for all Android devices (exact 1:1.58 cover ratio) + Standout Royal Blue 'P' (#0B3D91) + Front Camera Machine Selfie + Strict Date Rules (Upcoming blocked, Today capture, Past view-only)"
+  "changelog": "V11.27 Frosted Dark Glass Focus: Strong 56px live blur + 72% dark frosted backdrop so bright home-screen icons never strain eyes + auto-fit full worker name on inside card header"
 }
