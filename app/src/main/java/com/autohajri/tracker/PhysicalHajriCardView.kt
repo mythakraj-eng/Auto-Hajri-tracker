@@ -66,6 +66,18 @@ class PhysicalHajriCardView @JvmOverloads constructor(
     var onSecretTitleFiveTap: (() -> Unit)? = null
     var onOutsideCardTapped: (() -> Unit)? = null
     var onSelectedDateSecondTap: ((dateStr: String) -> Unit)? = null
+    var onMonthHeaderTap: (() -> Unit)? = null
+    var onBackCoverDoubleTap: (() -> Unit)? = null
+    var onBackCoverLongPress: (() -> Unit)? = null
+    private val longPressHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var longPressTriggered = false
+    private val backCoverLongPressRunnable = Runnable {
+        if (bookProgress > 1.75f && !isDraggingFlip && !isPanning && !isScaling) {
+            longPressTriggered = true
+            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            onBackCoverLongPress?.invoke()
+        }
+    }
 
     private val density = resources.displayMetrics.density
     private fun dp(v: Float): Float = v * density
@@ -213,8 +225,38 @@ class PhysicalHajriCardView @JvmOverloads constructor(
         onMonthFlipped?.invoke(deltaMonths)
     }
 
+    fun renderExportSheetBitmap(): Bitmap? {
+        val data = currentData ?: return null
+        val pw = (dp(220f)).toInt().coerceAtLeast(420)
+        val ph = (pw * 1.58f).toInt()
+        val pad = 28
+        val totalW = pw * 2 + pad * 2
+        val totalH = ph * 2 + pad * 3
+        val sheet = Bitmap.createBitmap(totalW, totalH, Bitmap.Config.ARGB_8888)
+        val c = Canvas(sheet)
+        c.drawColor(Color.parseColor("#FAF0F9"))
+
+        val leftBmp = Bitmap.createBitmap(pw, ph, Bitmap.Config.ARGB_8888).also {
+            renderInsideHalfPage(Canvas(it), data, pw.toFloat(), ph.toFloat(), isRightHalf = false)
+        }
+        val rightBmp = Bitmap.createBitmap(pw, ph, Bitmap.Config.ARGB_8888).also {
+            renderInsideHalfPage(Canvas(it), data, pw.toFloat(), ph.toFloat(), isRightHalf = true)
+        }
+        val backBmp = Bitmap.createBitmap(pw, ph, Bitmap.Config.ARGB_8888).also {
+            renderBackCoverPage(Canvas(it), data, pw.toFloat(), ph.toFloat())
+        }
+        c.drawBitmap(leftBmp, pad.toFloat(), pad.toFloat(), null)
+        c.drawBitmap(rightBmp, (pad + pw).toFloat(), pad.toFloat(), null)
+        c.drawBitmap(backBmp, ((totalW - pw) / 2f), (pad * 2 + ph).toFloat(), null)
+        leftBmp.recycle()
+        rightBmp.recycle()
+        backBmp.recycle()
+        return sheet
+    }
+
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
+        longPressHandler.removeCallbacks(backCoverLongPressRunnable)
         flipAnimator?.cancel()
         zoomAnimator?.cancel()
         recyclePages()
@@ -890,6 +932,9 @@ class PhysicalHajriCardView @JvmOverloads constructor(
                 velocityTracker?.addMovement(event)
                 val dx = event.x - downX
                 val dy = event.y - downY
+                if (abs(dx) > touchSlop || abs(dy) > touchSlop) {
+                    longPressHandler.removeCallbacks(backCoverLongPressRunnable)
+                }
 
                 // When zoomed in, 1-finger drag pans smoothly instead of flipping
                 if (zoomScale > 1.04f) {
@@ -946,6 +991,11 @@ class PhysicalHajriCardView @JvmOverloads constructor(
                 }
                 if (isPanning) {
                     isPanning = false
+                    return true
+                }
+                longPressHandler.removeCallbacks(backCoverLongPressRunnable)
+                if (longPressTriggered) {
+                    longPressTriggered = false
                     return true
                 }
                 if (event.actionMasked == MotionEvent.ACTION_UP) {
@@ -1012,11 +1062,23 @@ class PhysicalHajriCardView @JvmOverloads constructor(
             }
         }
 
-        // 4. Double-tap on cover/non-row area toggles smooth zoom (1.0x <-> 1.9x). Single tap NEVER flips!
+        // 3b. Tap top-right Month Header ("માસ ...") on Inside Spread -> Open Month Picker!
+        if (bookProgress in 0.85f..1.15f && lx > width / 2f && ly >= pageTop && ly <= pageTop + dp(28f)) {
+            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            onMonthHeaderTap?.invoke()
+            return
+        }
+
+        // 4. Double-tap on Back Cover -> Edit Hisab (Rate/Upad/Expenses); on Front Cover -> Zoom toggle. Single tap NEVER flips!
         val now = System.currentTimeMillis()
-        if (now - lastTapUpMs < 290L && abs(sx - lastTapUpX) < dp(32f) && abs(sy - lastTapUpY) < dp(32f)) {
+        if (now - lastTapUpMs < 300L && abs(sx - lastTapUpX) < dp(34f) && abs(sy - lastTapUpY) < dp(34f)) {
             lastTapUpMs = 0L
-            animateZoomTo(if (zoomScale > 1.25f) 1f else 1.9f)
+            if (bookProgress > 1.75f && onBackCoverDoubleTap != null) {
+                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                onBackCoverDoubleTap?.invoke()
+            } else {
+                animateZoomTo(if (zoomScale > 1.25f) 1f else 1.9f)
+            }
             return
         }
         lastTapUpMs = now

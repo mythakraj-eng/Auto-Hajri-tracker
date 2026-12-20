@@ -1,27 +1,36 @@
 package com.autohajri.tracker
 
+import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Dialog
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.location.LocationManager
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.text.InputType
 import android.util.Base64
 import android.util.TypedValue
 import android.view.Gravity
-import android.view.View
 import android.view.ViewGroup
 import android.view.Window
+import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -30,31 +39,39 @@ import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 
 /**
- * V11.24 Two-Times Machine Selfie Proof Manager:
- * - Captures 2 timestamped selfies with machine per shift:
- *     Slot 1: Shift IN (With Machine)
- *     Slot 2: Shift OUT (With Machine)
- * - Burns a clean printed timestamp strip onto each JPEG, stores locally in filesDir/machine_selfies,
- *   and syncs lightweight thumbnail + timestamp to Firebase RTDB (100% on-demand, zero background service).
- * - Displays the floating Selfie Proof Window when a selected date row is tapped a second time.
+ * V11.25 Two-Times Machine Selfie Proof, Anti-Fake GPS Stamp, Back-Cover Hisab, WhatsApp Export & Master Remote Audit:
+ * - Slot 1: Shift IN (With Machine) -> schedules Shift-End Selfie 2 prompt automatically.
+ * - Slot 2: Shift OUT (With Machine) -> locks Verified Present (P) in AttendanceStore.
+ * - Burns crisp anti-fake stamp: Mill GPS Distance + LIVE CAMERA + exact timestamp.
+ * - Syncs lightweight JPEG thumbnail + metadata to Firebase RTDB for Master live audit.
  */
 object MachineSelfieManager {
 
     private const val PREF_NAME = "machine_selfie_proofs_v1"
+    private const val PREF_HISAB = "hajri_card_hisab_v1"
     private const val RTDB_BASE = "https://auto-hajri-default-rtdb.firebaseio.com"
     private val ioExec = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     data class SelfieEntry(
         val slot: Int,
         val dateStr: String,
         val timestampText: String,
+        val distanceText: String,
         val capturedAtMs: Long,
         val localFile: File?
+    )
+
+    data class MonthHisab(
+        val dailyRate: Int,
+        val upadAmount: Int,
+        val expensesAmount: Int
     )
 
     private fun selfieDir(context: Context): File {
@@ -79,6 +96,7 @@ object MachineSelfieManager {
                 slot = slot,
                 dateStr = dateStr,
                 timestampText = j.optString("tsText", ""),
+                distanceText = j.optString("distText", "LIVE CAMERA"),
                 capturedAtMs = j.optLong("tsMs", 0L),
                 localFile = if (file.exists()) file else null
             )
@@ -92,9 +110,168 @@ object MachineSelfieManager {
         return c
     }
 
+    // ================= BACK COVER HISAB (Daily Rate / Upad / Expenses) =================
+    fun getMonthHisab(context: Context, year: Int, monthZeroBased: Int): MonthHisab {
+        val p = context.getSharedPreferences(PREF_HISAB, Context.MODE_PRIVATE)
+        val key = String.format(Locale.US, "%04d_%02d", year, monthZeroBased + 1)
+        val defaultRate = p.getInt("default_daily_rate", 0)
+        return MonthHisab(
+            dailyRate = p.getInt("${key}_rate", defaultRate),
+            upadAmount = p.getInt("${key}_upad", 0),
+            expensesAmount = p.getInt("${key}_exp", 0)
+        )
+    }
+
+    fun saveMonthHisab(context: Context, year: Int, monthZeroBased: Int, rate: Int, upad: Int, exp: Int) {
+        val p = context.getSharedPreferences(PREF_HISAB, Context.MODE_PRIVATE)
+        val key = String.format(Locale.US, "%04d_%02d", year, monthZeroBased + 1)
+        p.edit()
+            .putInt("default_daily_rate", rate)
+            .putInt("${key}_rate", rate)
+            .putInt("${key}_upad", upad)
+            .putInt("${key}_exp", exp)
+            .apply()
+    }
+
+    fun showEditHisabDialog(
+        context: Context,
+        year: Int,
+        monthZeroBased: Int,
+        onSaved: () -> Unit
+    ) {
+        val cur = getMonthHisab(context, year, monthZeroBased)
+        val d = context.resources.displayMetrics.density
+        fun dp(v: Int) = (v * d).toInt()
+
+        val dialog = Dialog(context)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+
+        val root = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#FDF2FC"))
+                cornerRadius = dp(18).toFloat()
+                setStroke(dp(1), Color.parseColor("#B85BB4"))
+            }
+        }
+        root.addView(TextView(context).apply {
+            text = "હિસાબ / Hisab Edit"
+            setTextColor(Color.parseColor("#18111E"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15.5f)
+            setTypeface(null, Typeface.BOLD)
+        })
+
+        fun makeField(label: String, initial: Int): EditText {
+            root.addView(TextView(context).apply {
+                text = label
+                setTextColor(Color.parseColor("#3A2942"))
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+                setTypeface(null, Typeface.BOLD)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(10) }
+            })
+            return EditText(context).apply {
+                inputType = InputType.TYPE_CLASS_NUMBER
+                setText(if (initial > 0) initial.toString() else "")
+                hint = "₹ 0"
+                setTextColor(Color.parseColor("#18111E"))
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                background = GradientDrawable().apply {
+                    setColor(Color.WHITE)
+                    cornerRadius = dp(10).toFloat()
+                    setStroke(dp(1), Color.parseColor("#D8A2D5"))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(4) }
+                root.addView(this)
+            }
+        }
+
+        val etRate = makeField("રોજનો દર / Daily Rate (₹)", cur.dailyRate)
+        val etUpad = makeField("ઉપાડ / Advance (₹)", cur.upadAmount)
+        val etExp = makeField("ખર્ચી / Expenses (₹)", cur.expensesAmount)
+
+        val saveBtn = TextView(context).apply {
+            text = "Save Hisab"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(12), dp(11), dp(12), dp(11))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#A838A2"))
+                cornerRadius = dp(12).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(14) }
+            setOnClickListener {
+                val r = etRate.text.toString().trim().toIntOrNull() ?: 0
+                val u = etUpad.text.toString().trim().toIntOrNull() ?: 0
+                val e = etExp.text.toString().trim().toIntOrNull() ?: 0
+                saveMonthHisab(context, year, monthZeroBased, r, u, e)
+                dialog.dismiss()
+                onSaved()
+            }
+        }
+        root.addView(saveBtn)
+        dialog.setContentView(root)
+        dialog.window?.setLayout((context.resources.displayMetrics.widthPixels * 0.84f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+        dialog.show()
+    }
+
+    // ================= 1-TAP WHATSAPP PINK CARD EXPORT =================
+    fun shareCardBitmapToWhatsApp(context: Context, bmp: Bitmap, monthLabel: String) {
+        runCatching {
+            val outFile = File(selfieDir(context), "hajri_card_share.png")
+            FileOutputStream(outFile).use { fos ->
+                bmp.compress(Bitmap.CompressFormat.PNG, 95, fos)
+            }
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "image/png"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_TEXT, "Auto Hajri Card — $monthLabel")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(Intent.createChooser(shareIntent, "Share Hajri Card to WhatsApp"))
+        }.onFailure {
+            Toast.makeText(context, "Could not share card image", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun quickMillDistanceLabel(context: Context, store: AttendanceStore): String {
+        val cfg = store.getConfig()
+        if (!cfg.isSet) return "LIVE CAMERA"
+        val hasLoc = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (!hasLoc) return "LIVE CAMERA"
+
+        return runCatching {
+            val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return@runCatching "LIVE CAMERA"
+            val providers = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)
+            var bestLoc: android.location.Location? = null
+            for (p in providers) {
+                val loc = runCatching { lm.getLastKnownLocation(p) }.getOrNull() ?: continue
+                if (bestLoc == null || loc.time > bestLoc.time) bestLoc = loc
+            }
+            if (bestLoc != null) {
+                val dist = store.calculateDistanceMeters(bestLoc.latitude, bestLoc.longitude, cfg.lat, cfg.lng).toInt()
+                "${dist}m from Mill • LIVE"
+            } else {
+                "LIVE CAMERA"
+            }
+        }.getOrDefault("LIVE CAMERA")
+    }
+
     /**
-     * Processes raw camera photo, burns crisp printed timestamp strip, saves compressed JPEG,
-     * updates AttendanceStore (marks P when both selfies exist), and uploads lightweight proof to Firebase.
+     * Processes raw camera photo, burns anti-fake Mill GPS + Timestamp strip, saves JPEG,
+     * updates AttendanceStore via applyMasterRecordOverride, schedules Selfie 2 prompt, and syncs to Firebase.
      */
     fun finalizeCapturedSelfie(
         context: Context,
@@ -118,7 +295,8 @@ object MachineSelfieManager {
 
                 val nowMs = System.currentTimeMillis()
                 val tsText = SimpleDateFormat("dd MMM yyyy • hh:mm:ss a", Locale.US).format(Date(nowMs))
-                val slotLabel = if (slot == 1) "SELFIE 1 (IN • MACHINE)" else "SELFIE 2 (OUT • MACHINE)"
+                val distText = quickMillDistanceLabel(context, store)
+                val slotLabel = if (slot == 1) "SELFIE 1 (IN • MACHINE) • $distText" else "SELFIE 2 (OUT • MACHINE) • $distText"
 
                 val stamped = burnTimestampStrip(decoded, slotLabel, tsText)
                 if (stamped !== decoded) decoded.recycle()
@@ -145,40 +323,44 @@ object MachineSelfieManager {
 
                 val meta = JSONObject().apply {
                     put("tsText", tsText)
+                    put("distText", distText)
                     put("tsMs", nowMs)
                     put("slot", slot)
                 }
                 context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
                     .edit().putString("${dateStr}_s$slot", meta.toString()).apply()
 
-                // Auto-mark Hajri in AttendanceStore when both machine selfies are captured
+                // Auto-mark Hajri in AttendanceStore using public applyMasterRecordOverride
                 val totalForDay = countSelfiesForDate(context, dateStr)
                 val timeShort = SimpleDateFormat("hh:mm a", Locale.US).format(Date(nowMs))
                 val existing = store.getRecord(dateStr)
-                val inTime = if (slot == 1) timeShort else (existing?.inTime?.ifBlank { timeShort } ?: timeShort)
-                val outTime = if (slot == 2) timeShort else (existing?.outTime ?: "")
-                val newStatus = if (totalForDay >= 2) "PRESENT" else (existing?.status?.takeIf { it == "PRESENT" || it == "DOUBLE" } ?: "PRESENT")
-                store.saveRecord(
+                val curHour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+                val isDayShift = curHour in 8..19
+                val newStatus = existing?.status?.takeIf { it == "DOUBLE" } ?: "PRESENT"
+                store.applyMasterRecordOverride(
                     HajriRecord(
                         date = dateStr,
+                        dayMarked = if (isDayShift) true else (existing?.dayMarked ?: false),
+                        dayTime = if (isDayShift) timeShort else (existing?.dayTime ?: ""),
+                        nightMarked = if (!isDayShift) true else (existing?.nightMarked ?: false),
+                        nightTime = if (!isDayShift) timeShort else (existing?.nightTime ?: ""),
                         status = newStatus,
-                        shiftType = existing?.shiftType?.ifBlank { "DAY" } ?: "DAY",
-                        inTime = inTime,
-                        outTime = outTime,
-                        totalMinutes = if (totalForDay >= 2) 720 else (existing?.totalMinutes ?: 0),
-                        note = if (totalForDay >= 2) "2x Machine Selfie Verified" else "Selfie 1/2 Captured"
+                        note = if (totalForDay >= 2) "2x Machine Selfie Verified ($distText)" else "Selfie 1/2 Captured ($distText)"
                     )
                 )
 
-                // Upload lightweight proof to Firebase RTDB (best-effort)
-                uploadSelfieToFirebase(context, dateStr, slot, tsText, nowMs, b64)
+                // After Selfie 1, automatically schedule Shift-End Selfie 2 prompt!
+                if (slot == 1) {
+                    MachineSelfieDwellReceiver.scheduleShiftEndSelfie2Prompt(context, dateStr)
+                }
 
-                SelfieEntry(slot, dateStr, tsText, nowMs, finalFile)
+                // Upload lightweight proof to Firebase RTDB (best-effort)
+                uploadSelfieToFirebase(context, dateStr, slot, tsText, distText, nowMs, b64)
+
+                SelfieEntry(slot, dateStr, tsText, distText, nowMs, finalFile)
             }.getOrNull()
 
-            android.os.Handler(android.os.Looper.getMainLooper()).post {
-                onComplete(result)
-            }
+            mainHandler.post { onComplete(result) }
         }
     }
 
@@ -187,28 +369,37 @@ object MachineSelfieManager {
         val c = Canvas(out)
         val w = out.width.toFloat()
         val h = out.height.toFloat()
-        val barH = (h * 0.11f).coerceIn(54f, 110f)
+        val barH = (h * 0.12f).coerceIn(58f, 118f)
 
-        val bgPaint = Paint().apply { color = Color.argb(190, 18, 12, 22) }
+        val bgPaint = Paint().apply { color = Color.argb(195, 18, 12, 22) }
         c.drawRect(0f, h - barH, w, h, bgPaint)
 
         val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            textSize = (barH * 0.30f).coerceIn(18f, 32f)
+            textSize = (barH * 0.27f).coerceIn(16f, 29f)
         }
         c.drawText(label, w * 0.03f, h - barH * 0.56f, textPaint)
 
         textPaint.color = Color.parseColor("#F5C2F2")
-        textPaint.textSize = (barH * 0.28f).coerceIn(16f, 28f)
+        textPaint.textSize = (barH * 0.26f).coerceIn(15f, 27f)
         c.drawText(tsText, w * 0.03f, h - barH * 0.18f, textPaint)
         return out
     }
 
-    private fun uploadSelfieToFirebase(context: Context, dateStr: String, slot: Int, tsText: String, tsMs: Long, b64: String) {
+    private fun uploadSelfieToFirebase(
+        context: Context,
+        dateStr: String,
+        slot: Int,
+        tsText: String,
+        distText: String,
+        tsMs: Long,
+        b64: String
+    ) {
         runCatching {
-            val workerId = FirebaseSyncManager.get(context).getLocalProfile().workerId.ifBlank { return }
-            val url = URL("$RTDB_BASE/machine_selfies/$workerId/$dateStr/s$slot.json")
+            val deviceId = FirebaseSyncManager.get(context).getLocalProfile().deviceId
+            if (deviceId.isBlank()) return@runCatching
+            val url = URL("$RTDB_BASE/machine_selfies/$deviceId/$dateStr/s$slot.json")
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "PUT"
                 connectTimeout = 8000
@@ -219,6 +410,7 @@ object MachineSelfieManager {
             val payload = JSONObject().apply {
                 put("slot", slot)
                 put("tsText", tsText)
+                put("distText", distText)
                 put("tsMs", tsMs)
                 put("imgB64", b64)
             }.toString()
@@ -229,7 +421,7 @@ object MachineSelfieManager {
     }
 
     /**
-     * Opens the clean floating Selfie Proof Window when a selected date row is tapped a 2nd time.
+     * Local Worker Selfie Proof Window (opens on 2nd tap of a selected date row).
      */
     fun showSelfieProofWindow(
         context: Context,
@@ -259,29 +451,26 @@ object MachineSelfieManager {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val titleTv = TextView(context).apply {
+        headerRow.addView(TextView(context).apply {
             text = "Machine Selfies • $dateStr"
             setTextColor(Color.parseColor("#18111E"))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f)
             setTypeface(null, Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val closeTv = TextView(context).apply {
+        })
+        headerRow.addView(TextView(context).apply {
             text = "✕"
             setTextColor(Color.parseColor("#5B2A59"))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16f)
             setTypeface(null, Typeface.BOLD)
             setPadding(dp(8), dp(2), dp(4), dp(2))
             setOnClickListener { dialog.dismiss() }
-        }
-        headerRow.addView(titleTv)
-        headerRow.addView(closeTv)
+        })
         root.addView(headerRow)
 
         val scroll = ScrollView(context).apply {
             layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(10) }
         }
         val list = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
@@ -297,8 +486,7 @@ object MachineSelfieManager {
                     setStroke(dp(1), Color.parseColor("#E5B8E3"))
                 }
                 layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { bottomMargin = dp(10) }
             }
 
@@ -316,19 +504,17 @@ object MachineSelfieManager {
                         setImageBitmap(bmp)
                         scaleType = ImageView.ScaleType.CENTER_CROP
                         layoutParams = LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            dp(185)
+                            ViewGroup.LayoutParams.MATCH_PARENT, dp(185)
                         ).apply { topMargin = dp(8) }
                     })
                 }
                 card.addView(TextView(context).apply {
-                    text = "🕒 ${entry.timestampText}"
+                    text = "🕒 ${entry.timestampText}  •  ${entry.distanceText}"
                     setTextColor(Color.parseColor("#0B4F2C"))
-                    setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+                    setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
                     setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
                     layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
                     ).apply { topMargin = dp(6) }
                 })
                 if (allowCapture) {
@@ -351,8 +537,7 @@ object MachineSelfieManager {
                     setTextColor(Color.parseColor("#6B7280"))
                     setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
                     layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
                     ).apply { topMargin = dp(4) }
                 })
                 if (allowCapture) {
@@ -368,8 +553,7 @@ object MachineSelfieManager {
                             cornerRadius = dp(10).toFloat()
                         }
                         layoutParams = LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.WRAP_CONTENT
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
                         ).apply { topMargin = dp(8) }
                         setOnClickListener {
                             dialog.dismiss()
@@ -384,10 +568,124 @@ object MachineSelfieManager {
         scroll.addView(list)
         root.addView(scroll)
         dialog.setContentView(root)
-        dialog.window?.setLayout(
-            (context.resources.displayMetrics.widthPixels * 0.88f).toInt(),
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        )
+        dialog.window?.setLayout((context.resources.displayMetrics.widthPixels * 0.88f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
         dialog.show()
+    }
+
+    /**
+     * Master App Live Remote Worker Selfie Audit Window (fetches from Firebase RTDB).
+     */
+    fun showRemoteWorkerSelfieWindow(context: Context, workerDeviceId: String, workerName: String, dateStr: String) {
+        Toast.makeText(context, "Loading Machine Selfies for $workerName ($dateStr)...", Toast.LENGTH_SHORT).show()
+        ioExec.execute {
+            val json = runCatching {
+                val url = URL("$RTDB_BASE/machine_selfies/$workerDeviceId/$dateStr.json")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 8000
+                    readTimeout = 8000
+                }
+                val txt = conn.inputStream.bufferedReader().use { it.readText() }
+                conn.disconnect()
+                if (txt == "null" || txt.isBlank()) null else JSONObject(txt)
+            }.getOrNull()
+
+            mainHandler.post {
+                val d = context.resources.displayMetrics.density
+                fun dp(v: Int) = (v * d).toInt()
+
+                val dialog = Dialog(context)
+                dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+                dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+                dialog.setCanceledOnTouchOutside(true)
+
+                val root = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(16), dp(14), dp(16), dp(16))
+                    background = GradientDrawable().apply {
+                        setColor(Color.parseColor("#FDF2FC"))
+                        cornerRadius = dp(18).toFloat()
+                        setStroke(dp(1), Color.parseColor("#B85BB4"))
+                    }
+                }
+                root.addView(TextView(context).apply {
+                    text = "$workerName • $dateStr"
+                    setTextColor(Color.parseColor("#18111E"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f)
+                    setTypeface(null, Typeface.BOLD)
+                })
+
+                val scroll = ScrollView(context).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(10) }
+                }
+                val list = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+
+                listOf("s1" to "Selfie 1 • Shift IN (Machine)", "s2" to "Selfie 2 • Shift OUT (Machine)").forEach { (key, title) ->
+                    val slotObj = json?.optJSONObject(key)
+                    val card = LinearLayout(context).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(dp(10), dp(10), dp(10), dp(10))
+                        background = GradientDrawable().apply {
+                            setColor(Color.WHITE)
+                            cornerRadius = dp(12).toFloat()
+                            setStroke(dp(1), Color.parseColor("#E5B8E3"))
+                        }
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply { bottomMargin = dp(10) }
+                    }
+                    card.addView(TextView(context).apply {
+                        text = title
+                        setTextColor(Color.parseColor("#18111E"))
+                        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
+                        setTypeface(null, Typeface.BOLD)
+                    })
+
+                    val b64 = slotObj?.optString("imgB64", "") ?: ""
+                    if (b64.isNotBlank()) {
+                        val bytes = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull()
+                        val bmp = if (bytes != null) BitmapFactory.decodeByteArray(bytes, 0, bytes.size) else null
+                        if (bmp != null) {
+                            card.addView(ImageView(context).apply {
+                                setImageBitmap(bmp)
+                                scaleType = ImageView.ScaleType.CENTER_CROP
+                                layoutParams = LinearLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT, dp(185)
+                                ).apply { topMargin = dp(8) }
+                            })
+                        }
+                        val ts = slotObj?.optString("tsText", "") ?: ""
+                        val dist = slotObj?.optString("distText", "LIVE CAMERA") ?: "LIVE CAMERA"
+                        card.addView(TextView(context).apply {
+                            text = "🕒 $ts  •  $dist"
+                            setTextColor(Color.parseColor("#0B4F2C"))
+                            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+                            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+                            layoutParams = LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                            ).apply { topMargin = dp(6) }
+                        })
+                    } else {
+                        card.addView(TextView(context).apply {
+                            text = "No selfie uploaded for this slot"
+                            setTextColor(Color.parseColor("#6B7280"))
+                            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+                            layoutParams = LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                            ).apply { topMargin = dp(4) }
+                        })
+                    }
+                    list.addView(card)
+                }
+
+                scroll.addView(list)
+                root.addView(scroll)
+                dialog.setContentView(root)
+                dialog.window?.setLayout((context.resources.displayMetrics.widthPixels * 0.88f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+                dialog.show()
+            }
+        }
     }
 }

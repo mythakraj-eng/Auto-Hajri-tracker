@@ -1748,6 +1748,9 @@ class MasterExecutiveDashboard(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { setMargins(0, dp(10), 0, 0) }
+            onSelectedDateSecondTap = { dStr ->
+                MachineSelfieManager.showRemoteWorkerSelfieWindow(activity, w.deviceId, w.name, dStr)
+            }
         }
         physicalMasterCard.bind(
             data = buildWorkerCardPage(profileViewYear, profileViewMonth),

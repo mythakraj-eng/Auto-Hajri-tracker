@@ -3,12 +3,17 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
 
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.camera.front" android:required="false" />
 
     <queries>
         <package android:name="com.google.android.apps.maps" />
+        <package android:name="com.whatsapp" />
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="https" />
@@ -49,7 +54,10 @@
                 android:resource="@xml/file_paths" />
         </provider>
 
-        <!-- V11.24: ZERO background services, ZERO background receivers, ZERO boot/alarm/geofence processes -->
+        <!-- V11.25: ONLY lightweight OS-triggered 1-Hour Company Dwell & Shift-End Selfie Prompt Receiver (ZERO background services!) -->
+        <receiver
+            android:name=".MachineSelfieDwellReceiver"
+            android:exported="false" />
     </application>
 
 </manifest>

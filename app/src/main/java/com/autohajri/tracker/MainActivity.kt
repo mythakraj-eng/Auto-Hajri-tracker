@@ -84,6 +84,44 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Camera unavailable on this device", Toast.LENGTH_SHORT).show()
         }
     }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleSelfiePromptIntent(intent)
+    }
+
+    private fun handleSelfiePromptIntent(inIntent: Intent?) {
+        val slot = inIntent?.getIntExtra(MachineSelfieDwellReceiver.EXTRA_OPEN_SELFIE_SLOT, 0) ?: 0
+        if (slot == 1 || slot == 2) {
+            val dStr = inIntent?.getStringExtra(MachineSelfieDwellReceiver.EXTRA_OPEN_SELFIE_DATE)
+                ?.ifBlank { store.todayStr() } ?: store.todayStr()
+            inIntent?.removeExtra(MachineSelfieDwellReceiver.EXTRA_OPEN_SELFIE_SLOT)
+            launchMachineSelfieCapture(dStr, slot)
+        }
+    }
+
+    private fun showCardMonthPickerDialog() {
+        val labels = mutableListOf<String>()
+        val pairs = mutableListOf<Pair<Int, Int>>()
+        val cal = Calendar.getInstance()
+        val fmt = SimpleDateFormat("MMMM yyyy", Locale.US)
+        for (i in 0 until 12) {
+            labels.add(fmt.format(cal.time))
+            pairs.add(cal.get(Calendar.YEAR) to cal.get(Calendar.MONTH))
+            cal.add(Calendar.MONTH, -1)
+        }
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("Select Month")
+            .setItems(labels.toTypedArray()) { _, which ->
+                val (y, m) = pairs[which]
+                viewYear = y
+                viewMonth = m
+                selectedDateStr = ""
+                renderCalendar()
+            }
+            .show()
+    }
     private var hasPromptedOtaThisSession: Boolean = false
     private var hasTriggeredWorkerAutoSetup: Boolean = false
     private var pendingOtaInfo: OtaVersionInfo? = null
@@ -237,6 +275,9 @@ class MainActivity : AppCompatActivity() {
         }
         // V11.24: ZERO background activity/processes — cancel any previously scheduled background work
         runCatching { androidx.work.WorkManager.getInstance(applicationContext).cancelAllWork() }
+        // V11.25: Register lightweight OS 1-Hour Company Dwell trigger (0% background service)
+        MachineSelfieDwellReceiver.registerOneHourCompanyDwell(this, store)
+        window.decorView.post { handleSelfiePromptIntent(intent) }
         // Android 12+ subtle behind-screen blur so floating pink Hajri Card stands out cleanly
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             runCatching {
@@ -1302,6 +1343,20 @@ class MainActivity : AppCompatActivity() {
                     launchMachineSelfieCapture(dateStr, slot)
                 }
             }
+            it.onMonthHeaderTap = { showCardMonthPickerDialog() }
+            it.onBackCoverDoubleTap = {
+                MachineSelfieManager.showEditHisabDialog(this, viewYear, viewMonth) {
+                    renderCalendar()
+                }
+            }
+            it.onBackCoverLongPress = {
+                val bmp = it.renderExportSheetBitmap()
+                if (bmp != null) {
+                    val mCal = Calendar.getInstance().apply { set(viewYear, viewMonth, 1) }
+                    val mLabel = SimpleDateFormat("MMMM yyyy", Locale.US).format(mCal.time)
+                    MachineSelfieManager.shareCardBitmapToWhatsApp(this, bmp, mLabel)
+                }
+            }
             physicalCardView = it
         }
         if (cardView.parent != grid) {
@@ -1328,7 +1383,10 @@ class MainActivity : AppCompatActivity() {
                 selectedDateStr = selectedDateStr,
                 weekOffDay = cfg.weekOffDay,
                 hideDatesMode = flipHideDatesMode,
-                revealedDateStr = revealedFlipDateStr
+                revealedDateStr = revealedFlipDateStr,
+                dailyRate = MachineSelfieManager.getMonthHisab(this, y, m).dailyRate,
+                upadAmount = MachineSelfieManager.getMonthHisab(this, y, m).upadAmount,
+                expensesAmount = MachineSelfieManager.getMonthHisab(this, y, m).expensesAmount
             )
         }
         cardView.bind(
