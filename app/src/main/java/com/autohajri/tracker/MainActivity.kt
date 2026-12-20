@@ -85,12 +85,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        handleSelfiePromptIntent(intent)
-    }
-
     private fun handleSelfiePromptIntent(inIntent: Intent?) {
         val slot = inIntent?.getIntExtra(MachineSelfieDwellReceiver.EXTRA_OPEN_SELFIE_SLOT, 0) ?: 0
         if (slot == 1 || slot == 2) {
@@ -355,6 +349,7 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        handleSelfiePromptIntent(intent)
         handleMasterNotificationIntent(intent)
     }
 

@@ -77,22 +77,18 @@ class MachineSelfieDwellReceiver : BroadcastReceiver() {
             val am = appCtx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
             val now = Calendar.getInstance()
             val hour = now.get(Calendar.HOUR_OF_DAY)
-            val target = Calendar.getInstance().apply {
-                if (hour in 8..19) {
-                    // Day shift: prompt at 7:00 PM (19:00)
-                    set(Calendar.HOUR_OF_DAY, 19)
-                    set(Calendar.MINUTE, 0)
-                    set(Calendar.SECOND, 0)
-                    if (timeInMillis <= System.currentTimeMillis() + 60_000L) return
-                } else {
-                    // Night shift: prompt at 7:00 AM (07:00)
-                    if (hour >= 20) add(Calendar.DAY_OF_YEAR, 1)
-                    set(Calendar.HOUR_OF_DAY, 7)
-                    set(Calendar.MINUTE, 0)
-                    set(Calendar.SECOND, 0)
-                    if (timeInMillis <= System.currentTimeMillis() + 60_000L) return
-                }
+            val target = Calendar.getInstance()
+            if (hour in 8..19) {
+                target.set(Calendar.HOUR_OF_DAY, 19)
+                target.set(Calendar.MINUTE, 0)
+                target.set(Calendar.SECOND, 0)
+            } else {
+                if (hour >= 20) target.add(Calendar.DAY_OF_YEAR, 1)
+                target.set(Calendar.HOUR_OF_DAY, 7)
+                target.set(Calendar.MINUTE, 0)
+                target.set(Calendar.SECOND, 0)
             }
+            if (target.timeInMillis <= System.currentTimeMillis() + 60_000L) return
 
             val intent = Intent(appCtx, MachineSelfieDwellReceiver::class.java).apply {
                 action = ACTION_SHIFT_END_SELFIE2
