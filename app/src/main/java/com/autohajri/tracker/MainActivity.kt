@@ -284,12 +284,16 @@ class MainActivity : AppCompatActivity() {
         // V11.25: Register lightweight OS 1-Hour Company Dwell trigger (0% background service)
         MachineSelfieDwellReceiver.registerOneHourCompanyDwell(this, store)
         window.decorView.post { handleSelfiePromptIntent(intent) }
-        // Android 12+ subtle behind-screen blur so floating pink Hajri Card stands out cleanly
+        // V11.27 Frosted Dark Glass: strong live blur + gentle dim so home-screen icons never strain eyes
+        runCatching {
+            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            window.attributes = window.attributes.apply { dimAmount = 0.55f }
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             runCatching {
                 window.addFlags(android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
-                window.attributes = window.attributes.apply { blurBehindRadius = 18 }
-                window.setBackgroundBlurRadius(18)
+                window.attributes = window.attributes.apply { blurBehindRadius = 56 }
+                window.setBackgroundBlurRadius(56)
             }
         }
 
@@ -674,7 +678,7 @@ class MainActivity : AppCompatActivity() {
         if (popupCard != null && innerList != null && (!isMaster || !masterExecutiveModeActive)) {
             val scrollView = popupCard.getChildAt(0)
             if (!show) {
-                backdrop.setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                backdrop.setBackgroundColor(android.graphics.Color.parseColor("#B80B0E14"))
                 backdrop.setPadding(0, 0, 0, 0)
                 popupCard.setCardBackgroundColor(android.graphics.Color.TRANSPARENT)
                 popupCard.cardElevation = 0f
@@ -1348,6 +1352,7 @@ class MainActivity : AppCompatActivity() {
             it.onSecretTitleFiveTap = { toggleDeveloperDrawer() }
             it.onOutsideCardTapped = {
                 if (!BuildConfig.IS_MASTER_APP || !masterExecutiveModeActive) {
+                    findViewById<View>(R.id.backdropOverlay).animate().alpha(0f).setDuration(170L).start()
                     it.animate().alpha(0f).scaleX(0.95f).scaleY(0.95f).setDuration(170L).withEndAction {
                         finish()
                         overridePendingTransition(0, 0)
