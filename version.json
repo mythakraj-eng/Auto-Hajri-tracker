@@ -1,9 +1,9 @@
 {
-  "versionCode": 59,
-  "versionName": "11.19",
+  "versionCode": 60,
+  "versionName": "11.20",
   "workerApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Worker.apk",
   "masterApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Master.apk",
   "forceUpdate": false,
   "releaseNotes": "V11.8: 3-Step Visual + Kore Hindi Voice Permission Coach + Master AI Daily Attendance Audit Agent + Automated 08:15 AM/PM Cloud Audit + Play Protect Clean",
-  "changelog": "V11.19: Master Delete Company Control (with safe worker reassignment & record preservation), 1-Tap Fix All Issues on Home, RoomPin 0-Step False-P Guard, High-Priority GPS OFF Heads-Up Alert, Zero False Red Flags for Verified P\u21c4 Rotations, and Auto Name/Company Deduplication."
+  "changelog": "V11.20: Real-World Physical Hajri Card UI (Laminated Cream Mill Cardstock, Printed Ledger Grid, Hardware Tilt Specular Light Reflection & 3D Shadow, Finger-Driven 3D Page-Flip Physics Between Months on both Worker & Master Apps)."
 }

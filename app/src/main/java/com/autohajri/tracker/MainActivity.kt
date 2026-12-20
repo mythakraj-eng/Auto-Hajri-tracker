@@ -50,6 +50,7 @@ class MainActivity : AppCompatActivity() {
     private var manualDeveloperToggle: Boolean? = null
     private var flipHideDatesMode: Boolean = true
     private var revealedFlipDateStr: String? = null
+    private var physicalCardView: PhysicalHajriCardView? = null
     private var hasPromptedOtaThisSession: Boolean = false
     private var hasTriggeredWorkerAutoSetup: Boolean = false
     private var pendingOtaInfo: OtaVersionInfo? = null
@@ -231,21 +232,29 @@ class MainActivity : AppCompatActivity() {
         }
 
         findViewById<MaterialButton>(R.id.btnPrevMonth).setOnClickListener {
-            viewMonth--
-            if (viewMonth < 0) {
-                viewMonth = 11
-                viewYear--
+            if (physicalCardView != null) {
+                physicalCardView?.triggerAnimatedFlip(-1)
+            } else {
+                viewMonth--
+                if (viewMonth < 0) {
+                    viewMonth = 11
+                    viewYear--
+                }
+                renderCalendar()
             }
-            renderCalendar()
         }
 
         findViewById<MaterialButton>(R.id.btnNextMonth).setOnClickListener {
-            viewMonth++
-            if (viewMonth > 11) {
-                viewMonth = 0
-                viewYear++
+            if (physicalCardView != null) {
+                physicalCardView?.triggerAnimatedFlip(1)
+            } else {
+                viewMonth++
+                if (viewMonth > 11) {
+                    viewMonth = 0
+                    viewYear++
+                }
+                renderCalendar()
             }
-            renderCalendar()
         }
 
         if (BuildConfig.IS_MASTER_APP) {
@@ -1249,151 +1258,67 @@ class MainActivity : AppCompatActivity() {
         findViewById<TextView>(R.id.tvAbsentCount).text = absentDays.toString()
 
         val grid = findViewById<LinearLayout>(R.id.calendarGridContainer)
-        grid.removeAllViews()
-
-        val maxDays = cal.getActualMaximum(Calendar.DAY_OF_MONTH)
-        val todayStr = store.todayStr()
-
-        var dayNum = 1
-        val cols = 11
-        val rows = (maxDays + cols - 1) / cols
-
-        for (r in 0 until rows) {
-            val rowLayout = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                weightSum = cols.toFloat()
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { setMargins(0, dp(2), 0, dp(2)) }
-            }
-
-            for (c in 0 until cols) {
-                val cellContainer = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    gravity = Gravity.CENTER
-                    minimumHeight = dp(38)
-                    setPadding(dp(1), dp(3), dp(1), dp(3))
-                    layoutParams = LinearLayout.LayoutParams(
-                        0,
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                        1f
-                    ).apply {
-                        setMargins(dp(1), dp(1), dp(1), dp(1))
-                    }
-                }
-
-                if (dayNum > maxDays) {
-                    cellContainer.background = null
-                } else {
-                    val d = dayNum++
-                    val dateStr = String.format(Locale.US, "%04d-%02d-%02d", viewYear, viewMonth + 1, d)
-                    val rec = monthMap[dateStr]
-
-                    val cellCal = Calendar.getInstance().apply {
-                        set(viewYear, viewMonth, d)
-                    }
-                    val isWeekOff = cfg.weekOffDay > 0 && cellCal.get(Calendar.DAY_OF_WEEK) == cfg.weekOffDay
-
-                    val (bgColor, txtColor, mark) = when (rec?.status) {
-                        "PRESENT" -> Triple("#ECFDF5", "#047857", "P")
-                        "DOUBLE" -> Triple("#EEF2FF", "#3730A3", "PP")
-                        "WORKING" -> Triple("#E0F2FE", "#0369A1", "⏳")
-                        "WORKING_DOUBLE" -> Triple("#FEF3C7", "#B45309", "P⏳")
-                        "SHIFT_CHANGE" -> Triple("#FEF3C7", "#92400E", "P⇄")
-                        "ABSENT" -> Triple("#FFE4E6", "#9F1239", "A")
-                        else -> if (isWeekOff) {
-                            Triple("#F1F5F9", "#94A3B8", "-")
-                        } else {
-                            Triple("#F8FAFC", "#475569", "·")
-                        }
-                    }
-
-                    val drawable = GradientDrawable().apply {
-                        cornerRadius = dp(8).toFloat()
-                        setColor(Color.parseColor(bgColor))
-                        if (dateStr == selectedDateStr) {
-                            setStroke(dp(2), Color.parseColor("#0F172A"))
-                        } else if (dateStr == todayStr) {
-                            setStroke(dp(2), Color.parseColor("#4F46E5"))
-                        }
-                    }
-
-                    cellContainer.background = drawable
-                    if (flipHideDatesMode) {
-                        val isRevealed = (dateStr == revealedFlipDateStr)
-                        val tvFlip = TextView(this).apply {
-                            layoutParams = LinearLayout.LayoutParams(
-                                LinearLayout.LayoutParams.MATCH_PARENT,
-                                LinearLayout.LayoutParams.WRAP_CONTENT
-                            )
-                            gravity = Gravity.CENTER
-                            includeFontPadding = false
-                            isSingleLine = true
-                            maxLines = 1
-                            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
-                            setTypeface(null, Typeface.BOLD)
-                            setTextColor(Color.parseColor(if (isRevealed) "#0F172A" else txtColor))
-                            text = if (isRevealed) d.toString() else mark
-                        }
-                        cellContainer.addView(tvFlip)
-                    } else {
-                        val tvDayNum = TextView(this).apply {
-                            layoutParams = LinearLayout.LayoutParams(
-                                LinearLayout.LayoutParams.MATCH_PARENT,
-                                LinearLayout.LayoutParams.WRAP_CONTENT
-                            )
-                            gravity = Gravity.CENTER
-                            includeFontPadding = false
-                            isSingleLine = true
-                            maxLines = 1
-                            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
-                            setTypeface(null, Typeface.BOLD)
-                            setTextColor(Color.parseColor("#0F172A"))
-                            text = d.toString()
-                        }
-
-                        val tvMark = TextView(this).apply {
-                            layoutParams = LinearLayout.LayoutParams(
-                                LinearLayout.LayoutParams.MATCH_PARENT,
-                                LinearLayout.LayoutParams.WRAP_CONTENT
-                            )
-                            gravity = Gravity.CENTER
-                            includeFontPadding = false
-                            isSingleLine = true
-                            maxLines = 1
-                            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9.5f)
-                            setTypeface(null, Typeface.BOLD)
-                            setTextColor(Color.parseColor(txtColor))
-                            text = mark
-                        }
-
-                        cellContainer.addView(tvDayNum)
-                        cellContainer.addView(tvMark)
-                    }
-                    cellContainer.setOnClickListener {
-                        if (flipHideDatesMode) {
-                            revealedFlipDateStr = if (revealedFlipDateStr == dateStr) null else dateStr
-                        }
-                        selectedDateStr = dateStr
-                        renderCalendar()
-                        updateSelectedDateLog(dateStr, rec, isWeekOff)
-                    }
-                }
-                rowLayout.addView(cellContainer)
-            }
-            grid.addView(rowLayout)
+        val localProf = FirebaseSyncManager.get(this).getLocalProfile()
+        val cardView = physicalCardView ?: PhysicalHajriCardView(this).also {
+            it.layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            physicalCardView = it
         }
-
-        val selParts = selectedDateStr.split("-")
-        val selIsWeekOff = if (selParts.size == 3) {
-            val sc = Calendar.getInstance().apply {
-                clear()
-                set(selParts[0].toInt(), selParts[1].toInt() - 1, selParts[2].toInt())
+        if (cardView.parent != grid) {
+            (cardView.parent as? android.view.ViewGroup)?.removeView(cardView)
+            grid.removeAllViews()
+            grid.addView(cardView)
+        }
+        val todayStr = store.todayStr()
+        fun buildPageData(y: Int, m: Int): PhysicalHajriCardView.CardPageData {
+            return PhysicalHajriCardView.CardPageData(
+                companyName = localProf.companyName.ifBlank { "Auto Hajri Mill" },
+                workerName = localProf.name.ifBlank { "Worker" },
+                workerSubtitle = localProf.role.ifBlank { "12H Auto Shift" },
+                year = y,
+                monthZeroBased = m,
+                recordsMap = store.getMonthRecords(y, m),
+                todayStr = todayStr,
+                selectedDateStr = selectedDateStr,
+                weekOffDay = cfg.weekOffDay,
+                hideDatesMode = flipHideDatesMode,
+                revealedDateStr = revealedFlipDateStr
+            )
+        }
+        cardView.bind(
+            data = buildPageData(viewYear, viewMonth),
+            pageProvider = { py, pm -> buildPageData(py, pm) },
+            onDateClick = { dateStr ->
+                if (flipHideDatesMode) {
+                    revealedFlipDateStr = if (revealedFlipDateStr == dateStr) null else dateStr
+                }
+                selectedDateStr = dateStr
+                val rec = store.getRecord(dateStr)
+                val parts = dateStr.split("-").mapNotNull { it.toIntOrNull() }
+                val isWo = if (parts.size == 3 && cfg.weekOffDay > 0) {
+                    Calendar.getInstance().apply { set(parts[0], parts[1] - 1, parts[2]) }.get(Calendar.DAY_OF_WEEK) == cfg.weekOffDay
+                } else false
+                updateSelectedDateLog(dateStr, rec, isWo)
+                renderCalendar()
+            },
+            onMonthFlip = { delta ->
+                val c = Calendar.getInstance().apply {
+                    clear()
+                    set(viewYear, viewMonth, 1)
+                    add(Calendar.MONTH, delta)
+                }
+                viewYear = c.get(Calendar.YEAR)
+                viewMonth = c.get(Calendar.MONTH)
+                renderCalendar()
             }
-            (cfg.weekOffDay > 0 && sc.get(Calendar.DAY_OF_WEEK) == cfg.weekOffDay)
+        )
+        val selParts = selectedDateStr.split("-").mapNotNull { it.toIntOrNull() }
+        val selWo = if (selParts.size == 3 && cfg.weekOffDay > 0) {
+            Calendar.getInstance().apply { set(selParts[0], selParts[1] - 1, selParts[2]) }.get(Calendar.DAY_OF_WEEK) == cfg.weekOffDay
         } else false
-        updateSelectedDateLog(selectedDateStr, monthMap[selectedDateStr], selIsWeekOff)
+        updateSelectedDateLog(selectedDateStr, store.getRecord(selectedDateStr), selWo)
     }
 
     private fun updateSelectedDateLog(dateStr: String, rec: HajriRecord?, isWeekOff: Boolean) {

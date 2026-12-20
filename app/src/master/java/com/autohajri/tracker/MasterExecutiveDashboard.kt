@@ -54,6 +54,8 @@ class MasterExecutiveDashboard(
     private var mapZoneFilter: String = "ALL" // "ALL", "FLOOR", "WORKING", "ROOM", "OUTSIDE"
     private var previousTabBeforeProfile: String = "WORKERS"
     private var workerSearchQuery: String = ""
+    private var profileViewYear: Int = Calendar.getInstance().get(Calendar.YEAR)
+    private var profileViewMonth: Int = Calendar.getInstance().get(Calendar.MONTH)
     private var cachedSatMap: LiveSatelliteMapView? = null
     private var cachedSatMapCenterKey: String = ""
     private var isWorkerEditUnlocked: Boolean = false
@@ -1725,92 +1727,55 @@ class MasterExecutiveDashboard(
         pCard.addView(kpiGrid)
         body.addView(pCard)
 
-        val calCard = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(14), dp(14), dp(14))
-            background = roundedRect("#FFFFFF", dp(18), "#E2E8F0", dp(1))
+        val todayStrMaster = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        fun buildWorkerCardPage(y: Int, m: Int): PhysicalHajriCardView.CardPageData {
+            val prefix = String.format(Locale.US, "%04d-%02d-", y, m + 1)
+            val monthFiltered = w.recordsMap.filterKeys { it.startsWith(prefix) }
+            return PhysicalHajriCardView.CardPageData(
+                companyName = w.companyName,
+                workerName = w.name,
+                workerSubtitle = w.role.ifBlank { "12H Auto Shift" },
+                year = y,
+                monthZeroBased = m,
+                recordsMap = monthFiltered,
+                todayStr = todayStrMaster,
+                selectedDateStr = null,
+                weekOffDay = w.weekOffDay
+            )
+        }
+        val physicalMasterCard = PhysicalHajriCardView(activity).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(0, dp(12), 0, 0) }
+            ).apply { setMargins(0, dp(10), 0, 0) }
         }
-        calCard.addView(TextView(activity).apply {
-            text = "📅 Monthly 3×11 Hajri Calendar (${w.totalUnits}P • ${w.doubleCount}PP • ${w.shiftChangeCount}P⇄ • ${w.absentCount}A)"
-            setTextColor(Color.parseColor("#0F172A"))
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
-            setTypeface(null, Typeface.BOLD)
-            setPadding(0, 0, 0, dp(8))
-        })
-
-        val nowCal = Calendar.getInstance()
-        val year = nowCal.get(Calendar.YEAR)
-        val month = nowCal.get(Calendar.MONTH)
-        val maxDays = nowCal.getActualMaximum(Calendar.DAY_OF_MONTH)
-        var dNum = 1
-        for (r in 0 until 3) {
-            val row = LinearLayout(activity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                weightSum = 11f
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { setMargins(0, dp(2), 0, dp(2)) }
-            }
-            for (c in 0 until 11) {
-                val cell = LinearLayout(activity).apply {
-                    orientation = LinearLayout.VERTICAL
-                    gravity = Gravity.CENTER
-                    minimumHeight = dp(36)
-                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                        setMargins(dp(1), dp(1), dp(1), dp(1))
-                    }
+        physicalMasterCard.bind(
+            data = buildWorkerCardPage(profileViewYear, profileViewMonth),
+            pageProvider = { py, pm -> buildWorkerCardPage(py, pm) },
+            onDateClick = { dStr ->
+                val rec = w.recordsMap[dStr]
+                if (!isWorkerEditUnlocked) {
+                    Toast.makeText(
+                        activity,
+                        "🔒 Scroll-Safe Lock ON: Date $dStr edit karne ke liye upar '🔒 Locked (Tap to Edit)' dabayein",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                } else {
+                    showMasterOverrideDateDialog(w, dStr, rec)
                 }
-                if (dNum <= maxDays) {
-                    val d = dNum++
-                    val dStr = String.format(Locale.US, "%04d-%02d-%02d", year, month + 1, d)
-                    val rec = w.recordsMap[dStr]
-                    val (bg, fg, mk) = when (rec?.status) {
-                        "PRESENT" -> Triple("#ECFDF5", "#047857", "P")
-                        "DOUBLE" -> Triple("#EEF2FF", "#3730A3", "PP")
-                        "WORKING" -> Triple("#E0F2FE", "#0369A1", "⏳")
-                        "WORKING_DOUBLE" -> Triple("#FEF3C7", "#B45309", "P⏳")
-                        "SHIFT_CHANGE" -> Triple("#FEF3C7", "#92400E", "P⇄")
-                        "ABSENT" -> Triple("#FFE4E6", "#9F1239", "A")
-                        else -> Triple("#F8FAFC", "#64748B", "·")
-                    }
-                    cell.background = roundedRect(bg, dp(7))
-                    cell.addView(TextView(activity).apply {
-                        text = d.toString()
-                        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9f)
-                        setTextColor(Color.parseColor("#475569"))
-                        gravity = Gravity.CENTER
-                        includeFontPadding = false
-                    })
-                    cell.addView(TextView(activity).apply {
-                        text = mk
-                        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9.5f)
-                        setTypeface(null, Typeface.BOLD)
-                        setTextColor(Color.parseColor(fg))
-                        gravity = Gravity.CENTER
-                        includeFontPadding = false
-                    })
-                    cell.setOnClickListener {
-                        if (!isWorkerEditUnlocked) {
-                            Toast.makeText(
-                                activity,
-                                "🔒 Scroll-Safe Lock ON: Date $dStr ($mk) edit karne ke liye upar '🔒 Locked (Tap to Edit)' dabayein",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        } else {
-                            showMasterOverrideDateDialog(w, dStr, rec)
-                        }
-                    }
+            },
+            onMonthFlip = { delta ->
+                val c = Calendar.getInstance().apply {
+                    clear()
+                    set(profileViewYear, profileViewMonth, 1)
+                    add(Calendar.MONTH, delta)
                 }
-                row.addView(cell)
+                profileViewYear = c.get(Calendar.YEAR)
+                profileViewMonth = c.get(Calendar.MONTH)
+                renderCurrentTab(preserveScroll = true)
             }
-            calCard.addView(row)
-        }
-        body.addView(calCard)
+        )
+        body.addView(physicalMasterCard)
 
         val topo = SpatialReinforcementEngine.getTopologySummary(activity, store)
         val (cLat, cLng) = computeReferenceCenterLatLng(workersList, topo)
