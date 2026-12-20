@@ -7,7 +7,16 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioAttributes
 import android.media.MediaPlayer
+import androidx.work.Constraints
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.Worker
+import androidx.work.WorkerParameters
+import java.util.concurrent.TimeUnit
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -71,13 +80,45 @@ object AutoUpdateManager {
         if (voiceMuted) return
         stopVoice()
         runCatching {
-            val mp = MediaPlayer.create(context.applicationContext, rawResId) ?: return
-            activePlayer = mp
+            val appCtx = context.applicationContext
+            val mp = MediaPlayer()
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            mp.setAudioAttributes(attrs)
+            val afd = appCtx.resources.openRawResourceFd(rawResId) ?: return@runCatching
+            mp.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
+            afd.close()
+            mp.setVolume(1.0f, 1.0f)
             mp.setOnCompletionListener {
                 runCatching { it.release() }
                 if (activePlayer === it) activePlayer = null
             }
+            mp.setOnErrorListener { player, _, _ ->
+                runCatching { player.release() }
+                if (activePlayer === player) activePlayer = null
+                true
+            }
+            mp.prepare()
+            activePlayer = mp
             mp.start()
+        }
+    }
+
+    fun schedulePeriodicOtaCheck(context: Context) {
+        runCatching {
+            val constraints = Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .build()
+            val req = PeriodicWorkRequestBuilder<OtaVoiceCheckWorker>(6, TimeUnit.HOURS)
+                .setConstraints(constraints)
+                .build()
+            WorkManager.getInstance(context.applicationContext).enqueueUniquePeriodicWork(
+                "autohajri_ota_voice_check",
+                ExistingPeriodicWorkPolicy.KEEP,
+                req
+            )
         }
     }
 
@@ -90,10 +131,16 @@ object AutoUpdateManager {
         executor.execute {
             val info = fetchRemoteVersionInfo()
             if (info != null && info.versionCode > BuildConfig.VERSION_CODE) {
-                appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                val lastNotified = prefs.getInt("last_notified_version_code", 0)
+                prefs.edit()
                     .putInt("latest_remote_code", info.versionCode)
                     .putString("latest_remote_name", info.versionName)
                     .apply()
+                if (lastNotified < info.versionCode) {
+                    prefs.edit().putInt("last_notified_version_code", info.versionCode).apply()
+                    NotificationHelper.showUpdateReadyNotification(appCtx, info.versionName)
+                }
                 mainHandler.post { onUpdateAvailable(info) }
             } else {
                 mainHandler.post { onNoUpdate?.invoke() }
@@ -338,5 +385,16 @@ object AutoUpdateManager {
         }.onFailure { e ->
             Toast.makeText(activity, "Could not open browser: ${e.message}", Toast.LENGTH_LONG).show()
         }
+    }
+}
+
+
+class OtaVoiceCheckWorker(
+    context: Context,
+    params: WorkerParameters
+) : Worker(context, params) {
+    override fun doWork(): Result {
+        AutoUpdateManager.checkAndNotifyInBackground(applicationContext)
+        return Result.success()
     }
 }
