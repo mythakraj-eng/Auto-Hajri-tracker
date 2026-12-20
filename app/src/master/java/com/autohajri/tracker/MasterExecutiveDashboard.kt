@@ -444,6 +444,31 @@ class MasterExecutiveDashboard(
             background = roundedRect("#059669", dp(9))
             setOnClickListener { showCreateOrEditCompanyDialog(null) }
         }
+        val btnSelfies = TextView(activity).apply {
+            text = "📷 Selfies"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(9), dp(6), dp(9), dp(6))
+            background = roundedRect("#7E22CE", dp(9))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 0, dp(4), 0) }
+            setOnClickListener {
+                val todayStr = AttendanceStore(activity).todayStr()
+                val workerPairs = workersList.map { it.deviceId to it.name }
+                MachineSelfieManager.showAllWorkersTodaySelfiesWindow(
+                    activity,
+                    workerPairs,
+                    todayStr
+                ) { devId, wName, dStr ->
+                    val targetW = workersList.firstOrNull { it.deviceId == devId }
+                    openMasterFullPhotoControl(devId, wName, dStr, targetW?.recordsMap?.get(dStr), targetW?.inTime ?: "")
+                }
+            }
+        }
+        bar.addView(btnSelfies)
         bar.addView(btnSwitch)
         bar.addView(btnAdd)
         return bar
@@ -1749,7 +1774,7 @@ class MasterExecutiveDashboard(
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { setMargins(0, dp(10), 0, 0) }
             onSelectedDateSecondTap = { dStr ->
-                MachineSelfieManager.showRemoteWorkerSelfieWindow(activity, w.deviceId, w.name, dStr)
+                openMasterFullPhotoControl(w.deviceId, w.name, dStr, w.recordsMap[dStr], w.inTime)
             }
         }
         physicalMasterCard.bind(
@@ -3524,6 +3549,37 @@ class MasterExecutiveDashboard(
         }
     }
 
+    private fun openMasterFullPhotoControl(
+        deviceId: String,
+        workerName: String,
+        dateStr: String,
+        currentRec: HajriRecord?,
+        fallbackInTime: String
+    ) {
+        MachineSelfieManager.showRemoteWorkerSelfieWindow(
+            context = activity,
+            workerDeviceId = deviceId,
+            workerName = workerName,
+            dateStr = dateStr,
+            onApplyAttendanceStatus = { chosen ->
+                FirebaseSyncManager.get(activity).overrideRemoteWorkerDateRecord(
+                    targetDeviceId = deviceId,
+                    dateStr = dateStr,
+                    newStatus = chosen,
+                    existingInTime = currentRec?.dayTime?.ifBlank { fallbackInTime } ?: fallbackInTime
+                ) { ok ->
+                    Toast.makeText(
+                        activity,
+                        if (ok) "Updated $dateStr to $chosen for $workerName!" else "Firebase sync error",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    refreshFirebaseData()
+                }
+            },
+            onPhotoMutated = { refreshFirebaseData() }
+        )
+    }
+
     private fun showMasterOverrideDateDialog(w: FirebaseWorkerNode, dateStr: String, currentRec: HajriRecord?) {
         val curLabel = currentRec?.status ?: "EMPTY"
 
@@ -3547,6 +3603,9 @@ class MasterExecutiveDashboard(
             title = "Edit Hajri · ${w.name}",
             subtitle = "$dateStr  •  Current status: $curLabel",
             options = listOf(
+                MasterSheetUi.SheetOption("📷", "Photo Control (Zoom / Delete / Request)", "View selfies, approve/reject, or request fresh selfie", "#FAF5FF", "#7E22CE") {
+                    openMasterFullPhotoControl(w.deviceId, w.name, dateStr, currentRec, w.inTime)
+                },
                 MasterSheetUi.SheetOption("P", "Single P — Day Shift", "1 Hajri (08:00 AM – 08:00 PM)", "#ECFDF5", "#047857") { applyStatus("PRESENT_DAY") },
                 MasterSheetUi.SheetOption("🌙", "Single P — Night Shift", "1 Hajri (08:00 PM – 08:00 AM)", "#EEF2FF", "#3730A3") { applyStatus("PRESENT_NIGHT") },
                 MasterSheetUi.SheetOption("PP", "Double Duty — Day + Night", "2 Hajri Units (24H Shift)", "#E0F2FE", "#0369A1") { applyStatus("DOUBLE") },
