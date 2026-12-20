@@ -59,7 +59,8 @@ class PhysicalHajriCardView @JvmOverloads constructor(
         val revealedDateStr: String? = null,
         val dailyRate: Int = 0,
         val upadAmount: Int = 0,
-        val expensesAmount: Int = 0
+        val expensesAmount: Int = 0,
+        val activeLoomDates: Set<String> = emptySet()
     )
 
     private var currentData: CardPageData? = null
@@ -627,7 +628,8 @@ class PhysicalHajriCardView @JvmOverloads constructor(
                 canvas.drawText("12H", tLeft + tw * 0.51f, ryText, textPaint)
             }
 
-            if (rec?.status == "PRESENT" || rec?.status == "DOUBLE" || rec?.status == "DOUBLE_DUTY" || rec?.status == "SHIFT_CHANGE") {
+            val isLoomActive = dateStr in data.activeLoomDates
+            if (!isLoomActive && (rec?.status == "PRESENT" || rec?.status == "DOUBLE" || rec?.status == "DOUBLE_DUTY" || rec?.status == "SHIFT_CHANGE")) {
                 textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
                 textPaint.textSize = 8.0f * u
                 textPaint.color = inkBlueP
@@ -883,7 +885,107 @@ class PhysicalHajriCardView @JvmOverloads constructor(
             canvas.restore()
         }
 
+        // V11.28 Live Loom-Operator Animation in active Selfie-1 row when inside spread is open
+        if (abs(bookProgress - 1f) < 0.08f && data.activeLoomDates.isNotEmpty()) {
+            if (drawActiveLoomAnimations(canvas, data, spineX, top)) {
+                postInvalidateOnAnimation()
+            }
+        }
+
         canvas.restore()
+    }
+
+    private val loomStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        color = Color.parseColor("#0B3D91")
+    }
+    private val loomFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.parseColor("#0B3D91")
+    }
+    private val loomAccentPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.parseColor("#B91C1C")
+    }
+
+    private fun drawActiveLoomAnimations(canvas: Canvas, data: CardPageData, spineX: Float, top: Float): Boolean {
+        val prefix = String.format(Locale.US, "%04d-%02d-", data.year, data.monthZeroBased + 1)
+        val u = pageW / 185f
+        val padY = 8f * u
+        val padOuter = 7f * u
+        val colBot = padY + 17f * u + 14f * u
+        val tableBot = pageH - padY
+        val rH = (tableBot - colBot) / 17f
+
+        val t = (android.os.SystemClock.uptimeMillis() % 1100L) / 1100f
+        val phase = sin(t * Math.PI * 2.0).toFloat() // -1..+1 smooth shuttle oscillation
+        val armPhase = sin(t * Math.PI * 2.0 + 0.6).toFloat()
+
+        var drewAny = false
+        for (dStr in data.activeLoomDates) {
+            if (!dStr.startsWith(prefix)) continue
+            val day = dStr.substring(prefix.length).toIntOrNull() ?: continue
+            if (day !in 1..31) continue
+
+            val isRight = day >= 16
+            val rIdx = if (!isRight) day - 1 else day - 16
+            val pageLeft = if (!isRight) spineX - pageW else spineX
+            val tLeft = pageLeft + (if (!isRight) padOuter else 0f)
+            val tRight = pageLeft + (if (!isRight) pageW else pageW - padOuter)
+            val tw = tRight - tLeft
+
+            val cellL = tLeft + tw * 0.81f
+            val cellR = tRight
+            val cellT = top + colBot + rIdx * rH
+            val cellB = cellT + rH
+            val cw = cellR - cellL
+            val ch = cellB - cellT
+
+            // Draw mini Power Loom (right side of cell) + Worker operating it (left side of cell)
+            val strokeW = (0.95f * u).coerceAtLeast(1.1f)
+            loomStrokePaint.strokeWidth = strokeW
+
+            // 1. Worker figure (left 36% of cell)
+            val wx = cellL + cw * 0.24f
+            val headY = cellT + ch * 0.26f
+            val headR = (ch * 0.14f).coerceAtLeast(1.4f)
+            canvas.drawCircle(wx, headY, headR, loomFillPaint)
+            // Torso
+            val shoulderY = headY + headR + ch * 0.04f
+            val hipY = cellT + ch * 0.68f
+            canvas.drawLine(wx, shoulderY, wx, hipY, loomStrokePaint)
+            // Legs
+            canvas.drawLine(wx, hipY, wx - cw * 0.07f, cellB - ch * 0.10f, loomStrokePaint)
+            canvas.drawLine(wx, hipY, wx + cw * 0.06f, cellB - ch * 0.10f, loomStrokePaint)
+            // Animated arm reaching to loom beater/handle
+            val loomL = cellL + cw * 0.44f
+            val loomR = cellR - cw * 0.08f
+            val loomT = cellT + ch * 0.18f
+            val loomB = cellB - ch * 0.12f
+            val handX = loomL + cw * 0.08f + armPhase * cw * 0.04f
+            val handY = cellT + ch * 0.48f - armPhase * ch * 0.06f
+            canvas.drawLine(wx, shoulderY + ch * 0.06f, handX, handY, loomStrokePaint)
+
+            // 2. Power Loom frame (right 52% of cell)
+            canvas.drawLine(loomL, loomT, loomL, loomB, loomStrokePaint) // left post
+            canvas.drawLine(loomR, loomT, loomR, loomB, loomStrokePaint) // right post
+            canvas.drawLine(loomL, loomT, loomR, loomT, loomStrokePaint) // top beam
+            canvas.drawLine(loomL, loomB - ch * 0.14f, loomR, loomB - ch * 0.14f, loomStrokePaint) // warp bed
+
+            // Animated heddle bar (pulsing up/down)
+            val heddleY = cellT + ch * 0.36f + phase * ch * 0.07f
+            canvas.drawLine(loomL + strokeW, heddleY, loomR - strokeW, heddleY, loomStrokePaint)
+
+            // Animated shuttle gliding left <-> right across the loom!
+            val shuttleX = (loomL + loomR) * 0.5f + phase * ((loomR - loomL) * 0.32f)
+            val shuttleY = cellT + ch * 0.56f
+            canvas.drawCircle(shuttleX, shuttleY, (ch * 0.10f).coerceAtLeast(1.3f), loomAccentPaint)
+
+            drewAny = true
+        }
+        return drewAny
     }
 
     private fun animateBookTo(target: Float) {
