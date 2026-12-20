@@ -502,7 +502,16 @@ class PhysicalHajriCardView @JvmOverloads constructor(
         val maxDay = cal.getActualMaximum(Calendar.DAY_OF_MONTH)
         if (!isRightHalf) {
             textPaint.textAlign = Paint.Align.LEFT
-            canvas.drawText("કારીગરનું નામ: ${data.workerName.take(12)}", tLeft + 5f * u, padY + 12f * u, textPaint)
+            val fullHeader = "કારીગરનું નામ: ${data.workerName.take(28)}"
+            val maxHeaderW = (tRight - tLeft) - 10f * u
+            val origSize = textPaint.textSize
+            var fitSize = origSize
+            while (fitSize > 5.4f * u && textPaint.measureText(fullHeader) > maxHeaderW) {
+                fitSize -= 0.35f * u
+                textPaint.textSize = fitSize
+            }
+            canvas.drawText(fullHeader, tLeft + 5f * u, padY + 12f * u, textPaint)
+            textPaint.textSize = origSize
         } else {
             val shortM = SimpleDateFormat("MMM", Locale.US).format(cal.time)
             val yy = (data.year % 100).toString().padStart(2, '0')
