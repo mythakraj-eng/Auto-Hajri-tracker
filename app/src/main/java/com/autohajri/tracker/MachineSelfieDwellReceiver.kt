@@ -212,6 +212,10 @@ class MachineSelfieDwellReceiver : BroadcastReceiver() {
         val store = AttendanceStore(context)
         val (_, dutyDate) = store.resolveShiftAndDutyDate()
 
+        val localDevId = runCatching { FirebaseSyncManager.get(context).deviceId() }.getOrDefault("")
+        if (localDevId.isNotBlank() && MachineSelfieManager.isWorkerSelfieExempt(context, localDevId)) {
+            return
+        }
         when (action) {
             ACTION_COMPANY_DWELL_1H -> {
                 val event = GeofencingEvent.fromIntent(intent)
