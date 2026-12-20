@@ -8,6 +8,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -29,6 +30,7 @@ object NotificationHelper {
     const val CHANNEL_STATUS_ID = "autohajri_silent_status_v104"
     const val CHANNEL_ALERTS_ID = "autohajri_smart_alerts_v104"
     const val CHANNEL_REMINDERS_ID = "autohajri_master_reminders_v1114"
+    const val CHANNEL_OTA_VOICE_ID = "autohajri_ota_voice_v1129"
 
     const val NOTIF_ID_FOREGROUND_STATUS = 1001
     const val NOTIF_ID_GPS_WARNING = 1003
@@ -69,6 +71,23 @@ object NotificationHelper {
             nm.createNotificationChannel(statusChannel)
             nm.createNotificationChannel(alertChannel)
             nm.createNotificationChannel(reminderChannel)
+            val otaVoiceUri = Uri.parse("android.resource://${context.packageName}/${R.raw.v1113_update_intro}")
+            val otaAudioAttrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            val otaVoiceChannel = NotificationChannel(
+                CHANNEL_OTA_VOICE_ID,
+                "Auto Hajri Update Voice Alerts",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Plays Kore Hindi voice alert when a new Auto Hajri update is ready"
+                setSound(otaVoiceUri, otaAudioAttrs)
+                enableVibration(true)
+                enableLights(true)
+                setShowBadge(true)
+            }
+            nm.createNotificationChannel(otaVoiceChannel)
         }
     }
 
@@ -91,7 +110,8 @@ object NotificationHelper {
         runCatching {
             val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
             val openIntent = Intent(appCtx, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra("extra_open_ota_dialog", true)
             }
             val piFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
@@ -268,11 +288,12 @@ object NotificationHelper {
                 openIntent,
                 piFlags
             )
-            val notif = NotificationCompat.Builder(appCtx, CHANNEL_REMINDERS_ID)
+            val otaVoiceUri = Uri.parse("android.resource://${appCtx.packageName}/${R.raw.v1113_update_intro}")
+            val notif = NotificationCompat.Builder(appCtx, CHANNEL_OTA_VOICE_ID)
                 .setSmallIcon(R.drawable.ic_hajri_logo)
                 .setContentTitle("⬇️ Auto Hajri v$versionName Update Ready")
                 .setContentText("Naya update aa gaya hai — 1 tap mein update karne ke liye yahan dabayein.")
-                .setDefaults(NotificationCompat.DEFAULT_ALL)
+                .setSound(otaVoiceUri)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setCategory(NotificationCompat.CATEGORY_REMINDER)
                 .setAutoCancel(true)
