@@ -623,7 +623,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun applyDeveloperVisibility(show: Boolean) {
         val isMaster = BuildConfig.IS_MASTER_APP
-        // Worker App NEVER opens full screen automatically; ONLY opens when "Auto Hajri" is tapped 5 times
+        // Worker App NEVER opens full screen automatically; ONLY opens when card title is tapped 5 times
         val vis = if (show) View.VISIBLE else View.GONE
         val masterVis = if (show && isMaster) View.VISIBLE else View.GONE
         findViewById<View>(R.id.devOptionsContainer).visibility = vis
@@ -631,6 +631,42 @@ class MainActivity : AppCompatActivity() {
         findViewById<View>(R.id.tvGuardianHealth).visibility = vis
         findViewById<View>(R.id.cardMasterAnalytics).visibility = masterVis
         findViewById<View>(R.id.btnProtectionSettings).visibility = masterVis
+
+        // V11.22 Pure Transparent Floating Card Mode:
+        // When hidden (normal Worker launch), hide ALL extra chrome so ONLY the real pink Hajri Card floats on screen!
+        val backdrop = findViewById<android.widget.FrameLayout>(R.id.backdropOverlay)
+        val popupCard = backdrop.getChildAt(0) as? com.google.android.material.card.MaterialCardView
+        val gridContainer = findViewById<View>(R.id.calendarGridContainer)
+        val innerList = gridContainer?.parent as? android.view.ViewGroup
+        if (popupCard != null && innerList != null && (!isMaster || !masterExecutiveModeActive)) {
+            if (!show) {
+                backdrop.setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                backdrop.setPadding(0, 0, 0, 0)
+                popupCard.setCardBackgroundColor(android.graphics.Color.TRANSPARENT)
+                popupCard.cardElevation = 0f
+                popupCard.strokeWidth = 0
+                innerList.setPadding(0, 0, 0, 0)
+                for (i in 0 until innerList.childCount) {
+                    val ch = innerList.getChildAt(i)
+                    ch.visibility = if (ch.id == R.id.calendarGridContainer) View.VISIBLE else View.GONE
+                }
+            } else {
+                val pad14 = (14 * resources.displayMetrics.density).toInt()
+                val pad12 = (12 * resources.displayMetrics.density).toInt()
+                backdrop.setBackgroundColor(android.graphics.Color.parseColor("#66090D16"))
+                backdrop.setPadding(pad14, pad14, pad14, pad14)
+                popupCard.setCardBackgroundColor(android.graphics.Color.WHITE)
+                popupCard.cardElevation = 12f * resources.displayMetrics.density
+                popupCard.strokeWidth = (1 * resources.displayMetrics.density).toInt()
+                innerList.setPadding(pad12, pad12, pad12, pad12)
+                for (i in 0 until innerList.childCount) {
+                    val ch = innerList.getChildAt(i)
+                    if (ch.id != R.id.cardMasterAnalytics && ch.id != R.id.btnProtectionSettings) {
+                        ch.visibility = View.VISIBLE
+                    }
+                }
+            }
+        }
     }
 
     private fun bindMasterInstallStats(stats: MasterInstallStats) {
@@ -1264,6 +1300,15 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
+            it.onSecretTitleFiveTap = { toggleDeveloperDrawer() }
+            it.onOutsideCardTapped = {
+                if (!BuildConfig.IS_MASTER_APP || !masterExecutiveModeActive) {
+                    it.animate().alpha(0f).scaleX(0.95f).scaleY(0.95f).setDuration(170L).withEndAction {
+                        finish()
+                        overridePendingTransition(0, 0)
+                    }.start()
+                }
+            }
             physicalCardView = it
         }
         if (cardView.parent != grid) {

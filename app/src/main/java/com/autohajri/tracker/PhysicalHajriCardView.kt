@@ -9,17 +9,14 @@ import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Matrix
 import android.graphics.Paint
-import android.graphics.RadialGradient
+import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
-import android.hardware.Sensor
-import android.hardware.SensorEvent
-import android.hardware.SensorEventListener
-import android.hardware.SensorManager
 import android.util.AttributeSet
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
@@ -28,22 +25,22 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
 import kotlin.math.abs
-import kotlin.math.cos
 import kotlin.math.sin
 
 /**
- * V11.20 Real-World Physical Hajri Card View:
- * - Authentic laminated cream factory attendance card (100% crisp printed ledger style, zero handwriting).
- * - Hardware tilt sensor (Gravity/Accelerometer) drives real 3D card perspective, opposite cast shadow,
- *   metallic brass eyelet glint, and gliding laminated specular light reflection (0% background drain).
- * - Real finger-driven 3D page-flip physics between months (Camera + Matrix hinge rotation, dynamic
- *   crease shadow, lifting-page shadow on next sheet, spring momentum, and tactile paper-flip haptic).
+ * V11.23 Pure Physical Surat Pink Bi-Fold Hajri Card:
+ * - 100% transparent background — ONLY the real matte pink cardstock booklet floats on screen.
+ * - Zero mid-page shadow, zero fake glossy lighting, exact cover dimensions across all 4 pages.
+ * - Slow, weighty cardstock 3D bi-fold physics (0.0 Front Cover -> 1.0 Inside 1-15|16-31 -> 2.0 Back Cover).
+ * - Never flips on single touch/tap — ONLY deliberate horizontal drag/swipe opens or closes the card.
+ * - Full Pinch-to-Zoom (1.0x..2.6x), Double-Tap zoom toggle (1.0x <-> 1.9x), and smooth pan when zoomed.
+ * - Tap anywhere outside the visible card footprint -> smooth vanish callback to close cleanly.
  */
 class PhysicalHajriCardView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null,
     defStyleAttr: Int = 0
-) : View(context, attrs, defStyleAttr), SensorEventListener {
+) : View(context, attrs, defStyleAttr) {
 
     data class CardPageData(
         val companyName: String,
@@ -56,84 +53,145 @@ class PhysicalHajriCardView @JvmOverloads constructor(
         val selectedDateStr: String?,
         val weekOffDay: Int,
         val hideDatesMode: Boolean = false,
-        val revealedDateStr: String? = null
+        val revealedDateStr: String? = null,
+        val dailyRate: Int = 0,
+        val upadAmount: Int = 0,
+        val expensesAmount: Int = 0
     )
 
     private var currentData: CardPageData? = null
     private var previewDataProvider: ((year: Int, monthZeroBased: Int) -> CardPageData)? = null
     private var onDateTapped: ((dateStr: String) -> Unit)? = null
     private var onMonthFlipped: ((deltaMonths: Int) -> Unit)? = null
+    var onSecretTitleFiveTap: (() -> Unit)? = null
+    var onOutsideCardTapped: (() -> Unit)? = null
 
     private val density = resources.displayMetrics.density
     private fun dp(v: Float): Float = v * density
 
-    // Physics: Hardware tilt light reflection (-1..1)
-    private var sensorManager: SensorManager? = null
-    private var tiltSensor: Sensor? = null
-    private var targetTiltX = 0.18f
-    private var targetTiltY = -0.15f
-    private var smoothTiltX = 0.18f
-    private var smoothTiltY = -0.15f
-    private var lastSensorRenderMs = 0L
+    // Continuous physical booklet state: 0f = Front Cover, 1f = Open Inside Spread, 2f = Back Cover
+    private var bookProgress = 0f
+    private var flipAnimator: ValueAnimator? = null
 
-    // Physics: 3D Page Flip state
+    // Pinch-to-Zoom & Pan state
+    private var zoomScale = 1f
+    private var panX = 0f
+    private var panY = 0f
+    private var zoomAnimator: ValueAnimator? = null
+    private var isScaling = false
+    private var isPanning = false
+    private var lastTouchX = 0f
+    private var lastTouchY = 0f
+    private var lastTapUpMs = 0L
+    private var lastTapUpX = 0f
+    private var lastTapUpY = 0f
+
+    private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+            isScaling = true
+            isDraggingFlip = false
+            zoomAnimator?.cancel()
+            parent?.requestDisallowInterceptTouchEvent(true)
+            return true
+        }
+
+        override fun onScale(detector: ScaleGestureDetector): Boolean {
+            val prev = zoomScale
+            zoomScale = (zoomScale * detector.scaleFactor).coerceIn(1f, 2.6f)
+            if (zoomScale <= 1.02f) {
+                panX = 0f
+                panY = 0f
+            } else if (prev != zoomScale) {
+                clampPan()
+            }
+            invalidate()
+            return true
+        }
+
+        override fun onScaleEnd(detector: ScaleGestureDetector) {
+            isScaling = false
+            if (zoomScale < 1.04f) {
+                animateZoomTo(1f)
+            }
+        }
+    })
+
+    // Drag-to-flip state
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     private var downX = 0f
     private var downY = 0f
+    private var startProgress = 0f
     private var isDraggingFlip = false
-    private var flipDirection = 0 // +1 = next month (drag left), -1 = prev month (drag right)
-    private var flipProgress = 0f // 0f..1f
     private var velocityTracker: VelocityTracker? = null
-    private var flipAnimator: ValueAnimator? = null
 
-    private var currentBitmap: Bitmap? = null
-    private var targetBitmap: Bitmap? = null
+    // Secret 5-tap counter on card header
+    private var secretTapCount = 0
+    private var lastSecretTapMs = 0L
+
+    // Exact cover dimensions for ALL 4 pages
+    private var pageW = 0f
+    private var pageH = 0f
+    private var pageTop = 0f
+    private var leftTableRect = RectF()
+    private var rightTableRect = RectF()
+    private var visibleCardBounds = RectF()
+    private var rowHeight = 0f
+
+    // Cached offscreen bitmaps for crisp 3D hinge folding
+    private var bmpFront: Bitmap? = null
+    private var bmpInsideLeft: Bitmap? = null
+    private var bmpInsideRight: Bitmap? = null
+    private var bmpBack: Bitmap? = null
+    private var bitmapsDirty = true
+    private var cachedPageW = 0
+    private var cachedPageH = 0
+
     private val camera3d = Camera()
     private val matrix3d = Matrix()
 
-    // Grid hit-test geometry
-    private var gridRect = RectF()
-    private var cellW = 0f
-    private var cellH = 0f
-    private var cardRect = RectF()
+    // Pure Matte Surat Pink Cardstock Palette (Zero fake lighting, zero mid-page shadow)
+    private val pinkMatte = Color.parseColor("#DA85D5")
+    private val pinkEdge = Color.parseColor("#D57ED0")
+    private val inkBlack = Color.parseColor("#18111E")
+    private val inkSoft = Color.parseColor("#3A2942")
+    private val inkGreen = Color.parseColor("#0B4F2C")
+    private val inkBlue = Color.parseColor("#1D3FA6")
+    private val inkAmber = Color.parseColor("#7C2D12")
+    private val inkRed = Color.parseColor("#991B1B")
 
-    // Reusable Paints (zero allocation in onDraw)
     private val paperPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val framePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        color = Color.parseColor("#CBBFA6")
-        strokeWidth = dp(1.2f)
+        color = inkBlack
+        strokeWidth = dp(1.5f)
     }
     private val rulePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        color = Color.parseColor("#334155")
-        strokeWidth = dp(0.9f)
+        color = inkBlack
+        strokeWidth = dp(0.85f)
     }
-    private val doubleRulePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        color = Color.parseColor("#991B1B")
-        strokeWidth = dp(1.1f)
+    private val hairlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(46, 24, 17, 30)
+        strokeWidth = dp(0.6f)
     }
-    private val grainPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(14, 120, 98, 68)
+    private val grainDarkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(11, 68, 22, 66)
+    }
+    private val grainLightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(11, 255, 240, 255)
     }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val eyeletPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val pathBuf = Path()
 
-    // Precomputed deterministic cotton paper speckles
     private val grainPoints = FloatArray(180) { idx ->
         val seed = (idx * 7919 + 104729) % 10000
         seed / 10000f
     }
 
     init {
+        setBackgroundColor(Color.TRANSPARENT)
         setLayerType(LAYER_TYPE_HARDWARE, null)
-        cameraDistance = 14000f * density
-        sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
-        tiltSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_GRAVITY)
-            ?: sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
     }
 
     fun bind(
@@ -146,434 +204,619 @@ class PhysicalHajriCardView @JvmOverloads constructor(
         previewDataProvider = pageProvider
         onDateTapped = onDateClick
         onMonthFlipped = onMonthFlip
+        bitmapsDirty = true
         invalidate()
     }
 
     fun triggerAnimatedFlip(deltaMonths: Int) {
-        if (deltaMonths == 0 || width <= 0 || height <= 0) {
-            onMonthFlipped?.invoke(deltaMonths)
-            return
-        }
-        flipAnimator?.cancel()
-        flipDirection = if (deltaMonths > 0) 1 else -1
-        prepareFlipBitmaps(flipDirection)
-        flipProgress = 0f
-        animateFlipTo(1f, commitOnEnd = true)
-    }
-
-    override fun onAttachedToWindow() {
-        super.onAttachedToWindow()
-        tiltSensor?.let {
-            runCatching {
-                sensorManager?.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
-            }
-        }
+        onMonthFlipped?.invoke(deltaMonths)
     }
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
-        runCatching { sensorManager?.unregisterListener(this) }
         flipAnimator?.cancel()
-        recycleBitmaps()
+        zoomAnimator?.cancel()
+        recyclePages()
     }
-
-    override fun onVisibilityChanged(changedView: View, visibility: Int) {
-        super.onVisibilityChanged(changedView, visibility)
-        if (visibility == VISIBLE && isAttachedToWindow) {
-            tiltSensor?.let {
-                runCatching { sensorManager?.registerListener(this, it, SensorManager.SENSOR_DELAY_UI) }
-            }
-        } else {
-            runCatching { sensorManager?.unregisterListener(this) }
-        }
-    }
-
-    override fun onSensorChanged(event: SensorEvent?) {
-        if (event == null || event.values.size < 2) return
-        val gx = (event.values[0] / 9.81f).coerceIn(-1f, 1f)
-        val gy = ((event.values[1] - 4.5f) / 9.81f).coerceIn(-1f, 1f)
-        targetTiltX = -gx
-        targetTiltY = gy
-
-        smoothTiltX += (targetTiltX - smoothTiltX) * 0.18f
-        smoothTiltY += (targetTiltY - smoothTiltY) * 0.18f
-
-        val now = System.currentTimeMillis()
-        if (now - lastSensorRenderMs >= 28L) {
-            lastSensorRenderMs = now
-            rotationY = smoothTiltX * 4.5f
-            rotationX = -smoothTiltY * 3.8f
-            invalidate()
-        }
-    }
-
-    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val w = MeasureSpec.getSize(widthMeasureSpec)
-        val desiredH = dp(276f).toInt()
-        setMeasuredDimension(w, resolveSize(desiredH, heightMeasureSpec))
+        val w = MeasureSpec.getSize(widthMeasureSpec).coerceAtLeast(dp(280f).toInt())
+        val hMode = MeasureSpec.getMode(heightMeasureSpec)
+        val hSize = MeasureSpec.getSize(heightMeasureSpec)
+        val pw = (w - dp(16f)) / 2f
+        val ph = (pw * 1.58f).coerceAtMost(dp(360f))
+        val desiredH = (ph + dp(36f)).toInt()
+        val finalH = if (hMode == MeasureSpec.EXACTLY) hSize else desiredH
+        setMeasuredDimension(w, finalH)
     }
 
-    private fun computeLayoutRects(w: Float, h: Float) {
-        val padX = dp(8f)
-        val padTop = dp(8f)
-        val padBot = dp(10f)
-        cardRect.set(padX, padTop, w - padX, h - padBot)
-        val gridTop = cardRect.top + dp(72f)
-        val gridBot = cardRect.bottom - dp(44f)
-        gridRect.set(cardRect.left + dp(10f), gridTop, cardRect.right - dp(10f), gridBot)
-        cellW = gridRect.width() / 11f
-        cellH = gridRect.height() / 3f
+    private fun computePageMetrics(w: Float, h: Float) {
+        pageW = (w - dp(16f)) / 2f
+        pageH = (pageW * 1.58f).coerceAtMost(h - dp(24f))
+        pageTop = (h - pageH) / 2f
     }
 
-    private fun drawCardPage(canvas: Canvas, data: CardPageData, w: Float, h: Float) {
-        computeLayoutRects(w, h)
-        val r = dp(14f)
+    private fun clampPan() {
+        val maxPanX = (width * (zoomScale - 1f)) * 0.55f
+        val maxPanY = (height * (zoomScale - 1f)) * 0.55f
+        panX = panX.coerceIn(-maxPanX, maxPanX)
+        panY = panY.coerceIn(-maxPanY, maxPanY)
+    }
 
-        // 1. Cast drop shadow opposite to light direction
-        shadowPaint.shader = null
-        shadowPaint.color = Color.argb(46, 15, 23, 42)
-        shadowPaint.setShadowLayer(dp(8f), -smoothTiltX * dp(6f), dp(4f) + smoothTiltY * dp(4f), Color.argb(65, 15, 23, 42))
-        canvas.drawRoundRect(cardRect, r, r, shadowPaint)
-        shadowPaint.clearShadowLayer()
+    private fun recyclePages() {
+        bmpFront?.recycle(); bmpFront = null
+        bmpInsideLeft?.recycle(); bmpInsideLeft = null
+        bmpInsideRight?.recycle(); bmpInsideRight = null
+        bmpBack?.recycle(); bmpBack = null
+    }
 
-        // 2. Cream laminated cardstock gradient
-        paperPaint.shader = LinearGradient(
-            cardRect.left, cardRect.top, cardRect.right, cardRect.bottom,
-            intArrayOf(
-                Color.parseColor("#FCF9F2"),
-                Color.parseColor("#F7F1E3"),
-                Color.parseColor("#EFE6D2")
-            ),
-            floatArrayOf(0f, 0.55f, 1f),
-            Shader.TileMode.CLAMP
-        )
-        canvas.drawRoundRect(cardRect, r, r, paperPaint)
+    private fun ensurePageBitmaps() {
+        val data = currentData ?: return
+        val pw = pageW.toInt().coerceAtLeast(1)
+        val ph = pageH.toInt().coerceAtLeast(1)
+        if (!bitmapsDirty && cachedPageW == pw && cachedPageH == ph && bmpFront != null) return
 
-        // 3. Subtle cotton paper fibers
-        var gi = 0
-        while (gi + 1 < grainPoints.size) {
-            val px = cardRect.left + dp(8f) + grainPoints[gi] * (cardRect.width() - dp(16f))
-            val py = cardRect.top + dp(8f) + grainPoints[gi + 1] * (cardRect.height() - dp(16f))
-            canvas.drawCircle(px, py, dp(0.75f), grainPaint)
-            gi += 2
+        recyclePages()
+        cachedPageW = pw
+        cachedPageH = ph
+
+        bmpFront = Bitmap.createBitmap(pw, ph, Bitmap.Config.ARGB_8888).also {
+            renderFrontCoverPage(Canvas(it), data, pw.toFloat(), ph.toFloat())
         }
-
-        // 4. Outer cardstock bevel border + inner printed mill frame
-        canvas.drawRoundRect(cardRect, r, r, borderPaint)
-        val innerFrame = RectF(cardRect.left + dp(5f), cardRect.top + dp(5f), cardRect.right - dp(5f), cardRect.bottom - dp(5f))
-        rulePaint.color = Color.argb(65, 30, 41, 59)
-        rulePaint.strokeWidth = dp(0.8f)
-        canvas.drawRoundRect(innerFrame, dp(10f), dp(10f), rulePaint)
-
-        // 5. Realistic punched brass eyelet at top-center
-        val eyeX = cardRect.centerX()
-        val eyeY = cardRect.top + dp(13f)
-        val eyeOuterR = dp(6.2f)
-        val eyeInnerR = dp(3.6f)
-        eyeletPaint.shader = RadialGradient(
-            eyeX + smoothTiltX * dp(3f), eyeY + smoothTiltY * dp(3f), eyeOuterR * 1.4f,
-            intArrayOf(Color.parseColor("#FEF08A"), Color.parseColor("#CA8A04"), Color.parseColor("#713F12")),
-            floatArrayOf(0f, 0.55f, 1f),
-            Shader.TileMode.CLAMP
-        )
-        canvas.drawCircle(eyeX, eyeY, eyeOuterR, eyeletPaint)
-        eyeletPaint.shader = null
-        eyeletPaint.color = Color.parseColor("#334155")
-        canvas.drawCircle(eyeX, eyeY, eyeInnerR, eyeletPaint)
-
-        // 6. Printed Factory Header (crisp sans/monospace — zero handwriting)
-        val monthCal = Calendar.getInstance().apply {
-            clear()
-            set(data.year, data.monthZeroBased, 1)
+        bmpInsideLeft = Bitmap.createBitmap(pw, ph, Bitmap.Config.ARGB_8888).also {
+            renderInsideHalfPage(Canvas(it), data, pw.toFloat(), ph.toFloat(), isRightHalf = false)
         }
-        val monthLabel = SimpleDateFormat("MMM yyyy", Locale.US).format(monthCal.time).uppercase(Locale.US)
+        bmpInsideRight = Bitmap.createBitmap(pw, ph, Bitmap.Config.ARGB_8888).also {
+            renderInsideHalfPage(Canvas(it), data, pw.toFloat(), ph.toFloat(), isRightHalf = true)
+        }
+        bmpBack = Bitmap.createBitmap(pw, ph, Bitmap.Config.ARGB_8888).also {
+            renderBackCoverPage(Canvas(it), data, pw.toFloat(), ph.toFloat())
+        }
+        bitmapsDirty = false
+    }
 
-        textPaint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-        textPaint.color = Color.parseColor("#1E293B")
-        textPaint.textAlign = Paint.Align.LEFT
-        textPaint.textSize = dp(11.5f)
-        val compTitle = data.companyName.ifBlank { "AUTO HAJRI MILL" }.uppercase(Locale.US)
-        canvas.drawText(compTitle.take(24), cardRect.left + dp(12f), cardRect.top + dp(34f), textPaint)
+    private fun drawMattePinkPaper(canvas: Canvas, w: Float, h: Float) {
+        paperPaint.shader = LinearGradient(0f, 0f, w, h, pinkMatte, pinkEdge, Shader.TileMode.CLAMP)
+        canvas.drawRect(0f, 0f, w, h, paperPaint)
+        paperPaint.shader = null
 
-        // Printed Month Stamp Box (top right)
-        val pillRect = RectF(cardRect.right - dp(86f), cardRect.top + dp(20f), cardRect.right - dp(11f), cardRect.top + dp(39f))
-        shadowPaint.color = Color.parseColor("#1E1B4B")
-        canvas.drawRoundRect(pillRect, dp(5f), dp(5f), shadowPaint)
-        textPaint.color = Color.parseColor("#FDE047")
+        for (i in 0 until grainPoints.size step 2) {
+            val gx = grainPoints[i] * w
+            val gy = grainPoints[i + 1] * h
+            canvas.drawCircle(gx, gy, dp(0.55f), if (i % 4 == 0) grainLightPaint else grainDarkPaint)
+        }
+    }
+
+    private fun renderFrontCoverPage(canvas: Canvas, data: CardPageData, w: Float, h: Float) {
+        drawMattePinkPaper(canvas, w, h)
+
+        val insetTop = dp(12f)
+        val insetBot = dp(12f)
+        val insetRight = dp(9f)
+        val r = dp(12f)
+
+        pathBuf.reset()
+        pathBuf.moveTo(0f, insetTop)
+        pathBuf.lineTo(w - insetRight - r, insetTop)
+        pathBuf.quadTo(w - insetRight, insetTop, w - insetRight, insetTop + r)
+        pathBuf.lineTo(w - insetRight, h - insetBot - r)
+        pathBuf.quadTo(w - insetRight, h - insetBot, w - insetRight - r, h - insetBot)
+        pathBuf.lineTo(0f, h - insetBot)
+        framePaint.strokeWidth = dp(1.5f)
+        canvas.drawPath(pathBuf, framePaint)
+
+        val contentL = dp(9f)
+        val contentR = w - insetRight - dp(8f)
+        val cx = (contentL + contentR) / 2f
+
+        textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textPaint.textSize = dp(16.5f)
         textPaint.textAlign = Paint.Align.CENTER
-        textPaint.textSize = dp(10f)
-        canvas.drawText(monthLabel, pillRect.centerX(), pillRect.centerY() + dp(3.5f), textPaint)
+        textPaint.color = inkBlack
+        val titleY = insetTop + dp(24f)
+        canvas.drawText("હાજરી કાર્ડ", cx, titleY, textPaint)
 
-        // Worker Name + Subtitle
-        textPaint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-        textPaint.color = Color.parseColor("#0F172A")
+        val cal = Calendar.getInstance().apply {
+            set(Calendar.YEAR, data.year)
+            set(Calendar.MONTH, data.monthZeroBased)
+            set(Calendar.DAY_OF_MONTH, 1)
+        }
+        val monthLabel = SimpleDateFormat("MMM yyyy", Locale.US).format(cal.time)
+
+        val y1 = titleY + dp(24f)
+        val y2 = y1 + dp(24f)
+        val y3 = y2 + dp(24f)
+        val y4 = y3 + dp(24f)
+
+        rulePaint.strokeWidth = dp(1.0f)
         textPaint.textAlign = Paint.Align.LEFT
-        textPaint.textSize = dp(12.5f)
-        canvas.drawText(data.workerName.take(26), cardRect.left + dp(12f), cardRect.top + dp(52f), textPaint)
+        textPaint.textSize = dp(9.5f)
+        textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
 
-        textPaint.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.NORMAL)
-        textPaint.color = Color.parseColor("#475569")
-        textPaint.textAlign = Paint.Align.RIGHT
-        textPaint.textSize = dp(9f)
-        canvas.drawText(data.workerSubtitle.take(24), cardRect.right - dp(12f), cardRect.top + dp(52f), textPaint)
+        val lbl1 = "કારીગરનું નામ"
+        canvas.drawText(lbl1, contentL, y1, textPaint)
+        canvas.drawLine(contentL + textPaint.measureText(lbl1) + dp(4f), y1 + dp(2f), contentR, y1 + dp(2f), rulePaint)
 
-        // Double printed crimson ledger line under header
-        canvas.drawLine(cardRect.left + dp(10f), cardRect.top + dp(60f), cardRect.right - dp(10f), cardRect.top + dp(60f), doubleRulePaint)
-        doubleRulePaint.strokeWidth = dp(0.6f)
-        canvas.drawLine(cardRect.left + dp(10f), cardRect.top + dp(63f), cardRect.right - dp(10f), cardRect.top + dp(63f), doubleRulePaint)
-        doubleRulePaint.strokeWidth = dp(1.1f)
+        textPaint.textSize = dp(11.5f)
+        canvas.drawText(data.workerName.take(20), contentL + dp(4f), y2 - dp(3f), textPaint)
+        canvas.drawLine(contentL, y2 + dp(2f), contentR, y2 + dp(2f), rulePaint)
 
-        // 7. Printed 3x11 Attendance Grid (Days 1..31)
-        val maxDays = monthCal.getActualMaximum(Calendar.DAY_OF_MONTH)
-        rulePaint.color = Color.argb(95, 51, 65, 85)
-        rulePaint.strokeWidth = dp(0.85f)
-        canvas.drawRect(gridRect, rulePaint)
+        textPaint.textSize = dp(9.5f)
+        val lbl2 = "ઠેકાણું"
+        canvas.drawText(lbl2, contentL, y3, textPaint)
+        val l2End = contentL + textPaint.measureText(lbl2) + dp(4f)
+        textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
+        canvas.drawText(data.workerSubtitle.take(18), l2End + dp(3f), y3 - dp(1f), textPaint)
+        canvas.drawLine(l2End, y3 + dp(2f), contentR, y3 + dp(2f), rulePaint)
 
-        for (rIdx in 1 until 3) {
-            val y = gridRect.top + rIdx * cellH
-            canvas.drawLine(gridRect.left, y, gridRect.right, y, rulePaint)
+        textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        val lbl3 = "માસ"
+        canvas.drawText(lbl3, contentL, y4, textPaint)
+        val l3End = contentL + textPaint.measureText(lbl3) + dp(4f)
+        canvas.drawText(monthLabel, l3End + dp(4f), y4 - dp(1f), textPaint)
+        canvas.drawLine(l3End, y4 + dp(2f), contentR, y4 + dp(2f), rulePaint)
+
+        val boxTop = y4 + dp(11f)
+        val boxBot = h - insetBot - dp(8f)
+        val boxRect = RectF(contentL, boxTop, contentR, boxBot)
+        framePaint.strokeWidth = dp(1.1f)
+        canvas.drawRoundRect(boxRect, dp(11f), dp(11f), framePaint)
+
+        textPaint.textSize = dp(9.2f)
+        textPaint.textAlign = Paint.Align.LEFT
+        canvas.drawText("સંસ્થાનું નામ :-", boxRect.left + dp(7f), boxRect.top + dp(15f), textPaint)
+
+        textPaint.textAlign = Paint.Align.CENTER
+        textPaint.textSize = dp(11.5f)
+        canvas.drawText(data.companyName.take(18), boxRect.centerX() - dp(4f), boxRect.centerY() + dp(9f), textPaint)
+
+        canvas.save()
+        canvas.rotate(-90f, boxRect.right - dp(6.5f), boxRect.centerY() + dp(6f))
+        textPaint.textSize = dp(6.6f)
+        textPaint.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        textPaint.color = inkSoft
+        canvas.drawText("AUTO HAJRI • SURAT.", boxRect.right - dp(6.5f), boxRect.centerY() + dp(6f), textPaint)
+        canvas.restore()
+    }
+
+    private fun renderInsideHalfPage(canvas: Canvas, data: CardPageData, w: Float, h: Float, isRightHalf: Boolean) {
+        drawMattePinkPaper(canvas, w, h)
+
+        val padY = dp(8f)
+        val padOuter = dp(7f)
+        val r = dp(10f)
+
+        pathBuf.reset()
+        if (!isRightHalf) {
+            pathBuf.moveTo(w, padY)
+            pathBuf.lineTo(padOuter + r, padY)
+            pathBuf.quadTo(padOuter, padY, padOuter, padY + r)
+            pathBuf.lineTo(padOuter, h - padY - r)
+            pathBuf.quadTo(padOuter, h - padY, padOuter + r, h - padY)
+            pathBuf.lineTo(w, h - padY)
+        } else {
+            pathBuf.moveTo(0f, padY)
+            pathBuf.lineTo(w - padOuter - r, padY)
+            pathBuf.quadTo(w - padOuter, padY, w - padOuter, padY + r)
+            pathBuf.lineTo(w - padOuter, h - padY - r)
+            pathBuf.quadTo(w - padOuter, h - padY, w - padOuter - r, h - padY)
+            pathBuf.lineTo(0f, h - padY)
         }
-        for (cIdx in 1 until 11) {
-            val x = gridRect.left + cIdx * cellW
-            canvas.drawLine(x, gridRect.top, x, gridRect.bottom, rulePaint)
+        framePaint.strokeWidth = dp(1.35f)
+        canvas.drawPath(pathBuf, framePaint)
+
+        val tLeft = if (!isRightHalf) padOuter else 0f
+        val tRight = if (!isRightHalf) w else w - padOuter
+        val tw = tRight - tLeft
+        val headerH = dp(17f)
+        val colHeaderH = dp(14f)
+        val headerBot = padY + headerH
+        val colBot = headerBot + colHeaderH
+        val tableBot = h - padY
+
+        rulePaint.strokeWidth = dp(0.9f)
+        canvas.drawLine(tLeft, headerBot, tRight, headerBot, rulePaint)
+        canvas.drawLine(tLeft, colBot, tRight, colBot, rulePaint)
+
+        textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textPaint.textSize = dp(8.2f)
+        textPaint.color = inkBlack
+        val cal = Calendar.getInstance().apply {
+            set(Calendar.YEAR, data.year)
+            set(Calendar.MONTH, data.monthZeroBased)
+            set(Calendar.DAY_OF_MONTH, 1)
+        }
+        val maxDay = cal.getActualMaximum(Calendar.DAY_OF_MONTH)
+        if (!isRightHalf) {
+            textPaint.textAlign = Paint.Align.LEFT
+            canvas.drawText("કારીગરનું નામ: ${data.workerName.take(12)}", tLeft + dp(5f), padY + dp(12f), textPaint)
+        } else {
+            val shortM = SimpleDateFormat("MMM", Locale.US).format(cal.time)
+            val yy = (data.year % 100).toString().padStart(2, '0')
+            textPaint.textAlign = Paint.Align.CENTER
+            canvas.drawText("માસ  $shortM  ૨૦$yy", (tLeft + tRight) / 2f, padY + dp(12f), textPaint)
         }
 
-        var dNum = 1
-        for (rIdx in 0 until 3) {
-            for (cIdx in 0 until 11) {
-                if (dNum > maxDays) break
-                val d = dNum++
-                val dateStr = String.format(Locale.US, "%04d-%02d-%02d", data.year, data.monthZeroBased + 1, d)
-                val rec = data.recordsMap[dateStr]
-                val cx = gridRect.left + cIdx * cellW
-                val cy = gridRect.top + rIdx * cellH
-                val cRect = RectF(cx + dp(1f), cy + dp(1f), cx + cellW - dp(1f), cy + cellH - dp(1f))
-
-                val cellCal = Calendar.getInstance().apply { set(data.year, data.monthZeroBased, d) }
-                val isWeekOff = data.weekOffDay > 0 && cellCal.get(Calendar.DAY_OF_WEEK) == data.weekOffDay
-
-                val (tintBg, inkFg, mark) = when (rec?.status) {
-                    "PRESENT" -> Triple("#1A059669", "#047857", "P")
-                    "DOUBLE" -> Triple("#1A2563EB", "#1D4ED8", "PP")
-                    "WORKING" -> Triple("#1E0284C7", "#0369A1", "⏳")
-                    "WORKING_DOUBLE" -> Triple("#22D97706", "#B45309", "P⏳")
-                    "SHIFT_CHANGE" -> Triple("#26D97706", "#92400E", "P⇄")
-                    "ABSENT" -> Triple("#1CE11D48", "#BE123C", "A")
-                    else -> if (isWeekOff) Triple("#1464748B", "#94A3B8", "-") else Triple("#00000000", "#94A3B8", "·")
-                }
-
-                if (tintBg != "#00000000") {
-                    shadowPaint.color = Color.parseColor(tintBg)
-                    canvas.drawRect(cRect, shadowPaint)
-                }
-
-                // Today or Selected crisp ink frame
-                if (dateStr == data.selectedDateStr) {
-                    rulePaint.color = Color.parseColor("#0F172A")
-                    rulePaint.strokeWidth = dp(1.8f)
-                    canvas.drawRect(cRect, rulePaint)
-                } else if (dateStr == data.todayStr) {
-                    rulePaint.color = Color.parseColor("#4F46E5")
-                    rulePaint.strokeWidth = dp(1.6f)
-                    canvas.drawRect(cRect, rulePaint)
-                }
-
-                textPaint.textAlign = Paint.Align.CENTER
-                if (data.hideDatesMode) {
-                    val isRev = dateStr == data.revealedDateStr
-                    textPaint.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-                    textPaint.textSize = dp(11f)
-                    textPaint.color = Color.parseColor(if (isRev) "#0F172A" else inkFg)
-                    canvas.drawText(if (isRev) d.toString() else mark, cRect.centerX(), cRect.centerY() + dp(4f), textPaint)
-                } else {
-                    // Printed Date Number (top half)
-                    textPaint.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-                    textPaint.textSize = dp(8.8f)
-                    textPaint.color = Color.parseColor("#334155")
-                    canvas.drawText(d.toString(), cRect.centerX(), cRect.top + cellH * 0.36f, textPaint)
-
-                    // Printed Rubber-Stamp Mark (bottom half)
-                    textPaint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-                    textPaint.textSize = if (mark.length >= 2) dp(9.5f) else dp(11f)
-                    textPaint.color = Color.parseColor(inkFg)
-                    canvas.drawText(mark, cRect.centerX(), cRect.top + cellH * 0.80f, textPaint)
-                }
+        val colFracs = floatArrayOf(0f, 0.19f, 0.41f, 0.61f, 0.81f, 1.0f)
+        val colLabels = arrayOf("તા.", "હાજર", "ઓ.ટા.", "ઉપાડ", "સહી")
+        textPaint.textSize = dp(7.4f)
+        textPaint.textAlign = Paint.Align.CENTER
+        for (c in 0 until 5) {
+            val cx = tLeft + tw * (colFracs[c] + colFracs[c + 1]) / 2f
+            canvas.drawText(colLabels[c], cx, headerBot + dp(10.2f), textPaint)
+            if (c > 0) {
+                val vx = tLeft + tw * colFracs[c]
+                canvas.drawLine(vx, headerBot, vx, tableBot, rulePaint)
             }
         }
 
-        // 8. Printed Ledger Totals Footer
-        val totalUnits = data.recordsMap.values.sumOf { it.hajriUnits() }
-        val dbl = data.recordsMap.values.count { it.status == "DOUBLE" }
-        val sc = data.recordsMap.values.count { it.status == "SHIFT_CHANGE" }
-        val absCnt = data.recordsMap.values.count { it.status == "ABSENT" }
+        val rowsPerHalf = 17
+        val rH = (tableBot - colBot) / rowsPerHalf
+        val stats = computeMonthStats(data)
+        val totalUnits = stats[0]
+        val ppCount = stats[2].toInt()
+        val verifiedCount = data.recordsMap.values.count {
+            it.status == "PRESENT" || it.status == "DOUBLE_DUTY" || it.status == "SHIFT_CHANGE"
+        }
 
-        val footY = gridRect.bottom + dp(17f)
-        textPaint.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-        textPaint.textAlign = Paint.Align.LEFT
-        textPaint.textSize = dp(9.8f)
-        textPaint.color = Color.parseColor("#0F172A")
-        canvas.drawText("TOTAL: ${totalUnits}P  •  PP:$dbl  •  P⇄:$sc  •  A:$absCnt", cardRect.left + dp(12f), footY, textPaint)
+        val startDay = if (!isRightHalf) 1 else 16
+        for (rIdx in 0 until rowsPerHalf) {
+            val ryTop = colBot + rIdx * rH
+            val ryBot = ryTop + rH
+            val ryText = ryTop + rH * 0.74f
+            if (rIdx > 0) {
+                rulePaint.strokeWidth = dp(0.7f)
+                canvas.drawLine(tLeft, ryTop, tRight, ryTop, rulePaint)
+            }
 
-        textPaint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
-        textPaint.textAlign = Paint.Align.CENTER
-        textPaint.textSize = dp(8.5f)
-        textPaint.color = Color.parseColor("#64748B")
-        canvas.drawText("◀ Swipe left/right to flip month page ▶", cardRect.centerX(), cardRect.bottom - dp(8f), textPaint)
+            if (isRightHalf && rIdx == 16) {
+                val totalBg = Paint().apply { color = Color.argb(24, 48, 12, 52) }
+                canvas.drawRect(tLeft, ryTop, tRight, ryBot, totalBg)
+                textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                textPaint.textSize = dp(6.8f)
+                textPaint.color = inkBlack
+                textPaint.textAlign = Paint.Align.CENTER
+                canvas.drawText("ટોટલ", tLeft + tw * 0.095f, ryText, textPaint)
+
+                val unitText = if (totalUnits % 1.0 == 0.0) "${totalUnits.toInt()}P" else String.format(Locale.US, "%.1fP", totalUnits)
+                textPaint.color = inkGreen
+                canvas.drawText(unitText, tLeft + tw * 0.30f, ryText, textPaint)
+                if (ppCount > 0) {
+                    textPaint.color = inkBlue
+                    canvas.drawText("${ppCount}PP", tLeft + tw * 0.51f, ryText, textPaint)
+                }
+                if (data.upadAmount > 0) {
+                    textPaint.color = inkBlack
+                    canvas.drawText("${data.upadAmount}", tLeft + tw * 0.71f, ryText, textPaint)
+                }
+                textPaint.color = inkGreen
+                canvas.drawText("${verifiedCount}✓", tLeft + tw * 0.905f, ryText, textPaint)
+                continue
+            }
+
+            if (!isRightHalf && rIdx >= 15) continue
+
+            val dayNum = startDay + rIdx
+            if (dayNum > maxDay) continue
+
+            val dateStr = String.format(Locale.US, "%04d-%02d-%02d", data.year, data.monthZeroBased + 1, dayNum)
+            val rec = data.recordsMap[dateStr]
+            val isToday = dateStr == data.todayStr
+            val isSelected = dateStr == data.selectedDateStr
+
+            if (isToday) {
+                val hi = Paint().apply { color = Color.argb(38, 255, 255, 255) }
+                canvas.drawRect(tLeft, ryTop, tRight, ryBot, hi)
+            }
+            if (isSelected) {
+                val sel = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    style = Paint.Style.STROKE
+                    color = inkBlue
+                    strokeWidth = dp(1.1f)
+                }
+                canvas.drawRect(tLeft + dp(0.8f), ryTop + dp(0.5f), tRight - dp(0.8f), ryBot - dp(0.5f), sel)
+            }
+
+            textPaint.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            textPaint.textSize = dp(7.6f)
+            textPaint.textAlign = Paint.Align.CENTER
+            textPaint.color = if (isToday) inkBlue else inkBlack
+            canvas.drawText(dayNum.toString(), tLeft + tw * 0.095f, ryText, textPaint)
+
+            val (stTxt, stCol) = when (rec?.status) {
+                "PRESENT" -> "P" to inkGreen
+                "DOUBLE_DUTY" -> "PP" to inkBlue
+                "SHIFT_CHANGE" -> "P⇄" to inkAmber
+                "ABSENT" -> "A" to inkRed
+                else -> (if (dateStr < data.todayStr) "·" else "") to inkSoft
+            }
+            if (stTxt.isNotEmpty()) {
+                textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                textPaint.textSize = dp(7.8f)
+                textPaint.color = stCol
+                canvas.drawText(stTxt, tLeft + tw * 0.30f, ryText, textPaint)
+            }
+
+            if (rec?.status == "DOUBLE_DUTY") {
+                textPaint.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                textPaint.textSize = dp(6.8f)
+                textPaint.color = inkBlue
+                canvas.drawText("12H", tLeft + tw * 0.51f, ryText, textPaint)
+            }
+
+            if (rec?.status == "PRESENT" || rec?.status == "DOUBLE_DUTY" || rec?.status == "SHIFT_CHANGE") {
+                textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                textPaint.textSize = dp(7.6f)
+                textPaint.color = inkGreen
+                canvas.drawText("✓", tLeft + tw * 0.905f, ryText, textPaint)
+            }
+        }
+
+        // Clean razor-thin spine hairline only (ZERO mid-page shadow!)
+        if (!isRightHalf) {
+            canvas.drawLine(w - dp(0.3f), padY, w - dp(0.3f), h - padY, hairlinePaint)
+        }
     }
 
-    private fun drawSpecularSheen(canvas: Canvas) {
-        val r = dp(14f)
-        val cx = cardRect.centerX() + smoothTiltX * cardRect.width() * 0.58f
-        val cy = cardRect.centerY() + smoothTiltY * cardRect.height() * 0.45f
-        val bandHalf = cardRect.width() * 0.34f
-        sheenPaint.shader = LinearGradient(
-            cx - bandHalf, cy - bandHalf * 0.6f,
-            cx + bandHalf, cy + bandHalf * 0.6f,
-            intArrayOf(
-                Color.argb(0, 255, 255, 255),
-                Color.argb(62, 255, 252, 240),
-                Color.argb(95, 255, 255, 255),
-                Color.argb(38, 255, 248, 225),
-                Color.argb(0, 255, 255, 255)
-            ),
-            floatArrayOf(0f, 0.34f, 0.50f, 0.68f, 1f),
-            Shader.TileMode.CLAMP
+    private fun renderBackCoverPage(canvas: Canvas, data: CardPageData, w: Float, h: Float) {
+        drawMattePinkPaper(canvas, w, h)
+
+        val insetTop = dp(12f)
+        val insetBot = dp(12f)
+        val insetLeft = dp(9f)
+        val r = dp(12f)
+
+        pathBuf.reset()
+        pathBuf.moveTo(w, insetTop)
+        pathBuf.lineTo(insetLeft + r, insetTop)
+        pathBuf.quadTo(insetLeft, insetTop, insetLeft, insetTop + r)
+        pathBuf.lineTo(insetLeft, h - insetBot - r)
+        pathBuf.quadTo(insetLeft, h - insetBot, insetLeft + r, h - insetBot)
+        pathBuf.lineTo(w, h - insetBot)
+        framePaint.strokeWidth = dp(1.5f)
+        canvas.drawPath(pathBuf, framePaint)
+
+        val contentL = insetLeft + dp(8f)
+        val contentR = w - dp(9f)
+
+        val stats = computeMonthStats(data)
+        val totalUnits = stats[0]
+        val pCount = stats[1].toInt()
+        val ppCount = stats[2].toInt()
+        val scCount = stats[3].toInt()
+        val absCount = stats[4].toInt()
+        val grossPay = if (data.dailyRate > 0) (totalUnits * data.dailyRate).toInt() else 0
+        val afterExp = if (grossPay > 0) (grossPay - data.expensesAmount).coerceAtLeast(0) else 0
+        val netPay = if (grossPay > 0) (afterExp - data.upadAmount).coerceAtLeast(0) else 0
+        val unitStr = if (totalUnits % 1.0 == 0.0) "${totalUnits.toInt()} P" else String.format(Locale.US, "%.1f P", totalUnits)
+
+        val rows = listOf(
+            "કુલ દિવસ" to unitStr,
+            "રોજનો દર" to (if (data.dailyRate > 0) "₹${data.dailyRate}" else "—"),
+            "ઉપાડ" to (if (data.upadAmount > 0) "₹${data.upadAmount}" else "—"),
+            "કુલ પગાર" to (if (grossPay > 0) "₹$grossPay" else "Auto"),
+            "ખર્ચી બાદ" to (if (grossPay > 0) "₹$afterExp" else "—"),
+            "બાકી રકમ" to (if (grossPay > 0) "₹$netPay" else unitStr)
         )
-        canvas.drawRoundRect(cardRect, r, r, sheenPaint)
-        sheenPaint.shader = null
+
+        var y = insetTop + dp(21f)
+        val stepY = dp(22f)
+        rulePaint.strokeWidth = dp(0.95f)
+
+        rows.forEachIndexed { idx, (label, value) ->
+            textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textPaint.textSize = dp(9.3f)
+            textPaint.textAlign = Paint.Align.LEFT
+            textPaint.color = inkBlack
+            canvas.drawText(label, contentL, y, textPaint)
+
+            val lblEnd = contentL + textPaint.measureText(label) + dp(5f)
+            textPaint.textAlign = Paint.Align.RIGHT
+            textPaint.color = if (idx == 0 || idx == 5) inkGreen else inkBlack
+            canvas.drawText(value, contentR - dp(2f), y - dp(1.5f), textPaint)
+            canvas.drawLine(lblEnd, y + dp(2f), contentR, y + dp(2f), rulePaint)
+            y += stepY
+        }
+
+        val boxTop = y - dp(2f)
+        val boxBot = h - insetBot - dp(9f)
+        val boxRect = RectF(contentL, boxTop, contentR, boxBot)
+        framePaint.strokeWidth = dp(1.1f)
+        canvas.drawRoundRect(boxRect, dp(12f), dp(12f), framePaint)
+
+        textPaint.textAlign = Paint.Align.CENTER
+        textPaint.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        textPaint.textSize = dp(8.5f)
+        textPaint.color = inkGreen
+        canvas.drawText("AUTO HAJRI • VERIFIED", boxRect.centerX(), boxRect.centerY() - dp(4f), textPaint)
+
+        textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textPaint.textSize = dp(8.2f)
+        textPaint.color = inkSoft
+        canvas.drawText("P:$pCount  PP:$ppCount  P⇄:$scCount  A:$absCount", boxRect.centerX(), boxRect.centerY() + dp(10f), textPaint)
+    }
+
+    private fun computeMonthStats(data: CardPageData): DoubleArray {
+        var totalUnits = 0.0
+        var pCount = 0.0
+        var ppCount = 0.0
+        var scCount = 0.0
+        var absCount = 0.0
+        data.recordsMap.values.forEach { rec ->
+            when (rec.status) {
+                "PRESENT" -> { pCount += 1.0; totalUnits += 1.0 }
+                "DOUBLE_DUTY" -> { ppCount += 1.0; totalUnits += 2.0 }
+                "SHIFT_CHANGE" -> { scCount += 1.0; totalUnits += 1.0 }
+                "ABSENT" -> absCount += 1.0
+            }
+        }
+        return doubleArrayOf(totalUnits, pCount, ppCount, scCount, absCount)
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val data = currentData ?: return
+        if (currentData == null) return
         val w = width.toFloat()
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
 
-        if (flipProgress > 0.001f && currentBitmap != null && targetBitmap != null) {
-            draw3dPageFlip(canvas, w, h)
-        } else {
-            drawCardPage(canvas, data, w, h)
-            drawSpecularSheen(canvas)
+        computePageMetrics(w, h)
+        ensurePageBitmaps()
+
+        val front = bmpFront ?: return
+        val inLeft = bmpInsideLeft ?: return
+        val inRight = bmpInsideRight ?: return
+        val back = bmpBack ?: return
+
+        val p = bookProgress.coerceIn(0f, 2f)
+        val cx = w / 2f
+        val top = pageTop
+        val midY = top + pageH / 2f
+
+        val spineX = when {
+            p <= 1f -> (cx - pageW / 2f) + (pageW / 2f) * p
+            else -> cx + (pageW / 2f) * (p - 1f)
         }
-    }
 
-    private fun draw3dPageFlip(canvas: Canvas, w: Float, h: Float) {
-        val curBmp = currentBitmap ?: return
-        val tgtBmp = targetBitmap ?: return
-        val p = flipProgress.coerceIn(0f, 1f)
+        // Track exact visible card bounds (in unzoomed local coords) for accurate outside-tap vanish
+        val visL = when {
+            p <= 0.5f -> spineX
+            else -> spineX - pageW
+        }
+        val visR = when {
+            p < 1.5f -> spineX + pageW
+            else -> spineX
+        }
+        visibleCardBounds.set(visL, top, visR, top + pageH)
 
-        // 1. Underlying destination month page
-        canvas.drawBitmap(tgtBmp, 0f, 0f, null)
+        // Update hit-test rects for date rows
+        val colTop = top + dp(8f) + dp(17f) + dp(14f)
+        val tableBot = top + pageH - dp(8f)
+        leftTableRect.set(spineX - pageW + dp(7f), colTop, spineX, tableBot)
+        rightTableRect.set(spineX, colTop, spineX + pageW - dp(7f), tableBot)
+        rowHeight = (tableBot - colTop) / 17f
 
-        // 2. Dynamic cast shadow thrown by the lifting page onto the page underneath
-        val shadowAlpha = ((1f - p) * 115f).toInt().coerceIn(0, 120)
-        shadowPaint.shader = LinearGradient(
-            if (flipDirection > 0) w * (1f - p) else 0f, 0f,
-            if (flipDirection > 0) w else w * p, 0f,
-            Color.argb(shadowAlpha, 15, 23, 42),
-            Color.TRANSPARENT,
-            Shader.TileMode.CLAMP
-        )
-        canvas.drawRect(cardRect, shadowPaint)
-        shadowPaint.shader = null
-
-        // 3. Turning page rotated in true 3D around the spine hinge
-        val angleDeg = if (flipDirection > 0) -180f * p else 180f * p
-        val pivotX = if (flipDirection > 0) cardRect.left else cardRect.right
-        val pivotY = cardRect.centerY()
-
+        // Apply Pinch-to-Zoom & Pan transform cleanly around view center
         canvas.save()
-        camera3d.save()
-        camera3d.setLocation(0f, 0f, -18f)
-        camera3d.rotateY(angleDeg)
-        camera3d.getMatrix(matrix3d)
-        camera3d.restore()
+        canvas.translate(panX, panY)
+        canvas.scale(zoomScale, zoomScale, cx, midY)
 
-        matrix3d.preTranslate(-pivotX, -pivotY)
-        matrix3d.postTranslate(pivotX, pivotY)
-        canvas.concat(matrix3d)
+        // Soft natural contact shadow strictly beneath the visible card footprint
+        shadowPaint.color = Color.argb(56, 0, 0, 0)
+        shadowPaint.setShadowLayer(dp(10f), 0f, dp(4f), Color.argb(66, 0, 0, 0))
+        canvas.drawRect(visL + dp(2f), top + dp(2f), visR - dp(2f), top + pageH, shadowPaint)
+        shadowPaint.clearShadowLayer()
 
-        if (p <= 0.5f) {
-            canvas.drawBitmap(curBmp, 0f, 0f, null)
-            // Dynamic lighting on lifting front face (bright highlight near bend, shade near edge)
-            val liftShade = (sin(p * Math.PI).toFloat() * 78f).toInt().coerceIn(0, 90)
-            shadowPaint.color = Color.argb(liftShade, 255, 252, 240)
-            canvas.drawRoundRect(cardRect, dp(14f), dp(14f), shadowPaint)
+        if (p <= 1f) {
+            // PHASE 1: Front Cover (0.0) unfolding open into Inside Spread (1.0)
+            canvas.drawBitmap(inRight, spineX, top, null)
+
+            // Subtle natural shadow only while cover is mid-turn (0 at rest!)
+            val foldSin = sin(p * Math.PI).toFloat()
+            if (foldSin > 0.02f) {
+                val underAlpha = (foldSin * 42f).toInt().coerceIn(0, 48)
+                canvas.drawRect(spineX, top, spineX + pageW, top + pageH, Paint().apply { color = Color.argb(underAlpha, 22, 6, 24) })
+            }
+
+            canvas.save()
+            camera3d.save()
+            camera3d.setLocation(0f, 0f, -28f)
+            if (p <= 0.5f) {
+                val angleDeg = -p * 180f
+                camera3d.rotateY(angleDeg)
+                camera3d.getMatrix(matrix3d)
+                camera3d.restore()
+                matrix3d.preTranslate(-spineX, -midY)
+                matrix3d.postTranslate(spineX, midY)
+                canvas.concat(matrix3d)
+                canvas.drawBitmap(front, spineX, top, null)
+
+                val shadeAlpha = (sin(Math.toRadians(abs(angleDeg).toDouble())) * 52.0).toInt().coerceIn(0, 58)
+                if (shadeAlpha > 1) {
+                    canvas.drawRect(spineX, top, spineX + pageW, top + pageH, Paint().apply { color = Color.argb(shadeAlpha, 24, 6, 26) })
+                }
+            } else {
+                val backAngle = (1f - p) * 180f
+                camera3d.rotateY(backAngle)
+                camera3d.getMatrix(matrix3d)
+                camera3d.restore()
+                matrix3d.preTranslate(-spineX, -midY)
+                matrix3d.postTranslate(spineX, midY)
+                canvas.concat(matrix3d)
+                canvas.drawBitmap(inLeft, spineX - pageW, top, null)
+
+                val shadeAlpha = (sin(Math.toRadians(abs(backAngle).toDouble())) * 52.0).toInt().coerceIn(0, 58)
+                if (shadeAlpha > 1) {
+                    canvas.drawRect(spineX - pageW, top, spineX, top + pageH, Paint().apply { color = Color.argb(shadeAlpha, 24, 6, 26) })
+                }
+            }
+            canvas.restore()
         } else {
-            // Back of the turned cream cardstock page
-            paperPaint.shader = LinearGradient(
-                cardRect.left, cardRect.top, cardRect.right, cardRect.bottom,
-                Color.parseColor("#EFE6D2"),
-                Color.parseColor("#E2D6BC"),
-                Shader.TileMode.CLAMP
-            )
-            canvas.drawRoundRect(cardRect, dp(14f), dp(14f), paperPaint)
-            canvas.drawRoundRect(cardRect, dp(14f), dp(14f), borderPaint)
-            val backShadow = (abs(cos(p * Math.PI)).toFloat() * 65f).toInt().coerceIn(0, 75)
-            shadowPaint.color = Color.argb(backShadow, 15, 23, 42)
-            canvas.drawRoundRect(cardRect, dp(14f), dp(14f), shadowPaint)
+            // PHASE 2: Inside Spread (1.0) folding shut into Back Cover (2.0)
+            val q = p - 1f
+            canvas.drawBitmap(inLeft, spineX - pageW, top, null)
+
+            val foldSin = sin(q * Math.PI).toFloat()
+            if (foldSin > 0.02f) {
+                val underAlpha = (foldSin * 42f).toInt().coerceIn(0, 48)
+                canvas.drawRect(spineX - pageW, top, spineX, top + pageH, Paint().apply { color = Color.argb(underAlpha, 22, 6, 24) })
+            }
+
+            canvas.save()
+            camera3d.save()
+            camera3d.setLocation(0f, 0f, -28f)
+            if (q <= 0.5f) {
+                val angleDeg = -q * 180f
+                camera3d.rotateY(angleDeg)
+                camera3d.getMatrix(matrix3d)
+                camera3d.restore()
+                matrix3d.preTranslate(-spineX, -midY)
+                matrix3d.postTranslate(spineX, midY)
+                canvas.concat(matrix3d)
+                canvas.drawBitmap(inRight, spineX, top, null)
+
+                val shadeAlpha = (sin(Math.toRadians(abs(angleDeg).toDouble())) * 52.0).toInt().coerceIn(0, 58)
+                if (shadeAlpha > 1) {
+                    canvas.drawRect(spineX, top, spineX + pageW, top + pageH, Paint().apply { color = Color.argb(shadeAlpha, 24, 6, 26) })
+                }
+            } else {
+                val backAngle = (1f - q) * 180f
+                camera3d.rotateY(backAngle)
+                camera3d.getMatrix(matrix3d)
+                camera3d.restore()
+                matrix3d.preTranslate(-spineX, -midY)
+                matrix3d.postTranslate(spineX, midY)
+                canvas.concat(matrix3d)
+                canvas.drawBitmap(back, spineX - pageW, top, null)
+
+                val shadeAlpha = (sin(Math.toRadians(abs(backAngle).toDouble())) * 52.0).toInt().coerceIn(0, 58)
+                if (shadeAlpha > 1) {
+                    canvas.drawRect(spineX - pageW, top, spineX, top + pageH, Paint().apply { color = Color.argb(shadeAlpha, 24, 6, 26) })
+                }
+            }
+            canvas.restore()
         }
+
         canvas.restore()
     }
 
-    private fun prepareFlipBitmaps(direction: Int) {
-        val data = currentData ?: return
-        if (width <= 0 || height <= 0) return
-        recycleBitmaps()
-        currentBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { bmp ->
-            val c = Canvas(bmp)
-            drawCardPage(c, data, width.toFloat(), height.toFloat())
-        }
-        val nextCal = Calendar.getInstance().apply {
-            clear()
-            set(data.year, data.monthZeroBased, 1)
-            add(Calendar.MONTH, direction)
-        }
-        val targetData = previewDataProvider?.invoke(
-            nextCal.get(Calendar.YEAR),
-            nextCal.get(Calendar.MONTH)
-        ) ?: data.copy(
-            year = nextCal.get(Calendar.YEAR),
-            monthZeroBased = nextCal.get(Calendar.MONTH),
-            recordsMap = emptyMap()
-        )
-        targetBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { bmp ->
-            val c = Canvas(bmp)
-            drawCardPage(c, targetData, width.toFloat(), height.toFloat())
-        }
-    }
-
-    private fun recycleBitmaps() {
-        currentBitmap?.recycle()
-        targetBitmap?.recycle()
-        currentBitmap = null
-        targetBitmap = null
-    }
-
-    private fun animateFlipTo(target: Float, commitOnEnd: Boolean) {
+    private fun animateBookTo(target: Float) {
         flipAnimator?.cancel()
-        val start = flipProgress
-        val dur = (380f * abs(target - start)).toLong().coerceIn(130L, 420L)
+        val start = bookProgress
+        val dist = abs(target - start)
+        // Slow, weighty cardstock flip (~760ms - 920ms)
+        val duration = (dist * 880f).toLong().coerceIn(340L, 920L)
         flipAnimator = ValueAnimator.ofFloat(start, target).apply {
-            duration = dur
-            interpolator = DecelerateInterpolator(1.7f)
-            addUpdateListener { anim ->
-                flipProgress = anim.animatedValue as Float
+            this.duration = duration
+            interpolator = DecelerateInterpolator(2.1f)
+            addUpdateListener {
+                bookProgress = it.animatedValue as Float
                 invalidate()
             }
             addListener(object : android.animation.AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: android.animation.Animator) {
-                    val dir = flipDirection
-                    flipProgress = 0f
-                    flipDirection = 0
-                    recycleBitmaps()
-                    if (commitOnEnd && dir != 0) {
-                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                        onMonthFlipped?.invoke(dir)
-                    }
+                    bookProgress = target
+                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                     invalidate()
                 }
             })
@@ -581,13 +824,55 @@ class PhysicalHajriCardView @JvmOverloads constructor(
         }
     }
 
+    private fun animateZoomTo(targetScale: Float) {
+        zoomAnimator?.cancel()
+        val startScale = zoomScale
+        val startPanX = panX
+        val startPanY = panY
+        zoomAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 320L
+            interpolator = DecelerateInterpolator(1.8f)
+            addUpdateListener {
+                val f = it.animatedValue as Float
+                zoomScale = startScale + (targetScale - startScale) * f
+                if (targetScale <= 1.01f) {
+                    panX = startPanX * (1f - f)
+                    panY = startPanY * (1f - f)
+                } else {
+                    clampPan()
+                }
+                invalidate()
+            }
+            start()
+        }
+    }
+
+    private fun screenToCardCoords(sx: Float, sy: Float): Pair<Float, Float> {
+        val cx = width / 2f
+        val midY = pageTop + pageH / 2f
+        val lx = (sx - panX - cx) / zoomScale + cx
+        val ly = (sy - panY - midY) / zoomScale + midY
+        return lx to ly
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (currentData == null) return super.onTouchEvent(event)
+        scaleDetector.onTouchEvent(event)
+        if (isScaling || event.pointerCount > 1) {
+            isDraggingFlip = false
+            isPanning = false
+            return true
+        }
+
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                flipAnimator?.cancel()
                 downX = event.x
                 downY = event.y
+                lastTouchX = event.x
+                lastTouchY = event.y
+                startProgress = bookProgress
                 isDraggingFlip = false
+                isPanning = false
                 velocityTracker?.recycle()
                 velocityTracker = VelocityTracker.obtain().apply { addMovement(event) }
                 return true
@@ -596,38 +881,66 @@ class PhysicalHajriCardView @JvmOverloads constructor(
                 velocityTracker?.addMovement(event)
                 val dx = event.x - downX
                 val dy = event.y - downY
-                if (!isDraggingFlip && abs(dx) > touchSlop && abs(dx) > abs(dy) * 1.25f) {
-                    isDraggingFlip = true
-                    parent?.requestDisallowInterceptTouchEvent(true)
-                    flipDirection = if (dx < 0) 1 else -1
-                    prepareFlipBitmaps(flipDirection)
+
+                // When zoomed in, 1-finger drag pans smoothly instead of flipping
+                if (zoomScale > 1.04f) {
+                    if (!isPanning && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
+                        isPanning = true
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                    }
+                    if (isPanning) {
+                        panX += (event.x - lastTouchX)
+                        panY += (event.y - lastTouchY)
+                        clampPan()
+                        lastTouchX = event.x
+                        lastTouchY = event.y
+                        invalidate()
+                        return true
+                    }
+                } else {
+                    if (!isDraggingFlip && abs(dx) > touchSlop * 1.4f && abs(dx) > abs(dy) * 1.25f) {
+                        val (lx, ly) = screenToCardCoords(downX, downY)
+                        if (visibleCardBounds.contains(lx, ly)) {
+                            isDraggingFlip = true
+                            parent?.requestDisallowInterceptTouchEvent(true)
+                            flipAnimator?.cancel()
+                        }
+                    }
+                    if (isDraggingFlip) {
+                        // Calm, weighty drag sensitivity (1.65x page width)
+                        val span = (pageW * 1.65f).coerceAtLeast(1f)
+                        bookProgress = (startProgress - dx / span).coerceIn(0f, 2f)
+                        invalidate()
+                        return true
+                    }
                 }
-                if (isDraggingFlip) {
-                    val effectiveDx = if (flipDirection > 0) -dx else dx
-                    flipProgress = (effectiveDx / (width * 0.78f)).coerceIn(0f, 1f)
-                    invalidate()
-                    return true
-                }
+                lastTouchX = event.x
+                lastTouchY = event.y
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                parent?.requestDisallowInterceptTouchEvent(false)
                 velocityTracker?.addMovement(event)
                 velocityTracker?.computeCurrentVelocity(1000)
                 val vx = velocityTracker?.xVelocity ?: 0f
                 velocityTracker?.recycle()
                 velocityTracker = null
+                parent?.requestDisallowInterceptTouchEvent(false)
 
                 if (isDraggingFlip) {
                     isDraggingFlip = false
-                    val flingForward = (flipDirection > 0 && vx < -650f) || (flipDirection < 0 && vx > 650f)
-                    if (flipProgress >= 0.30f || flingForward) {
-                        animateFlipTo(1f, commitOnEnd = true)
-                    } else {
-                        animateFlipTo(0f, commitOnEnd = false)
+                    val target = when {
+                        vx < -720f -> (kotlin.math.floor(startProgress + 0.05f) + 1f).coerceAtMost(2f)
+                        vx > 720f -> (kotlin.math.ceil(startProgress - 0.05f) - 1f).coerceAtLeast(0f)
+                        else -> kotlin.math.round(bookProgress).coerceIn(0f, 2f)
                     }
+                    animateBookTo(target)
                     return true
-                } else if (event.actionMasked == MotionEvent.ACTION_UP) {
-                    handleDateTap(event.x, event.y)
+                }
+                if (isPanning) {
+                    isPanning = false
+                    return true
+                }
+                if (event.actionMasked == MotionEvent.ACTION_UP) {
+                    handleSingleOrDoubleTap(event.x, event.y)
                     return true
                 }
             }
@@ -635,19 +948,64 @@ class PhysicalHajriCardView @JvmOverloads constructor(
         return super.onTouchEvent(event)
     }
 
-    private fun handleDateTap(x: Float, y: Float) {
-        val data = currentData ?: return
-        if (!gridRect.contains(x, y) || cellW <= 0f || cellH <= 0f) return
-        val col = ((x - gridRect.left) / cellW).toInt().coerceIn(0, 10)
-        val row = ((y - gridRect.top) / cellH).toInt().coerceIn(0, 2)
-        val dayNum = row * 11 + col + 1
-        val cal = Calendar.getInstance().apply {
-            clear()
-            set(data.year, data.monthZeroBased, 1)
+    private fun handleSingleOrDoubleTap(sx: Float, sy: Float) {
+        val (lx, ly) = screenToCardCoords(sx, sy)
+
+        // 1. Tapped OUTSIDE the visible card -> vanish!
+        if (!visibleCardBounds.contains(lx, ly)) {
+            onOutsideCardTapped?.invoke()
+            return
         }
-        val maxDays = cal.getActualMaximum(Calendar.DAY_OF_MONTH)
-        if (dayNum in 1..maxDays) {
-            performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+
+        // 2. Check secret 5-tap on top title region of card
+        if (ly >= pageTop && ly <= pageTop + dp(44f)) {
+            val now = System.currentTimeMillis()
+            if (now - lastSecretTapMs > 1800L) secretTapCount = 0
+            lastSecretTapMs = now
+            secretTapCount++
+            if (secretTapCount >= 5) {
+                secretTapCount = 0
+                onSecretTitleFiveTap?.invoke()
+                return
+            }
+        }
+
+        // 3. Double-tap toggles smooth zoom (1.0x <-> 1.9x)
+        val now = System.currentTimeMillis()
+        if (now - lastTapUpMs < 290L && abs(sx - lastTapUpX) < dp(32f) && abs(sy - lastTapUpY) < dp(32f)) {
+            lastTapUpMs = 0L
+            animateZoomTo(if (zoomScale > 1.25f) 1f else 1.9f)
+            return
+        }
+        lastTapUpMs = now
+        lastTapUpX = sx
+        lastTapUpY = sy
+
+        // 4. Single tap NEVER flips the card! Only selects date row when Inside Spread is open.
+        if (bookProgress < 0.85f || bookProgress > 1.15f) return
+
+        val data = currentData ?: return
+        val cal = Calendar.getInstance().apply {
+            set(Calendar.YEAR, data.year)
+            set(Calendar.MONTH, data.monthZeroBased)
+            set(Calendar.DAY_OF_MONTH, 1)
+        }
+        val maxDay = cal.getActualMaximum(Calendar.DAY_OF_MONTH)
+
+        val dayNum = when {
+            leftTableRect.contains(lx, ly) && rowHeight > 0f -> {
+                val r = ((ly - leftTableRect.top) / rowHeight).toInt()
+                if (r in 0..14) 1 + r else -1
+            }
+            rightTableRect.contains(lx, ly) && rowHeight > 0f -> {
+                val r = ((ly - rightTableRect.top) / rowHeight).toInt()
+                if (r in 0..15) 16 + r else -1
+            }
+            else -> -1
+        }
+
+        if (dayNum in 1..maxDay) {
+            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
             val dateStr = String.format(Locale.US, "%04d-%02d-%02d", data.year, data.monthZeroBased + 1, dayNum)
             onDateTapped?.invoke(dateStr)
         }

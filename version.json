@@ -1,9 +1,9 @@
 {
-  "versionCode": 60,
-  "versionName": "11.20",
+  "versionCode": 63,
+  "versionName": "11.23",
   "workerApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Worker.apk",
   "masterApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Master.apk",
   "forceUpdate": false,
   "releaseNotes": "V11.8: 3-Step Visual + Kore Hindi Voice Permission Coach + Master AI Daily Attendance Audit Agent + Automated 08:15 AM/PM Cloud Audit + Play Protect Clean",
-  "changelog": "V11.20: Real-World Physical Hajri Card UI (Laminated Cream Mill Cardstock, Printed Ledger Grid, Hardware Tilt Specular Light Reflection & 3D Shadow, Finger-Driven 3D Page-Flip Physics Between Months on both Worker & Master Apps)."
+  "changelog": "V11.23 Pure Floating Hajri Card Polish: Zero mid-page shadow, slow weighty cardstock flip, pinch & double-tap zoom + pan (1.0x-2.6x), no flip on single touch, tap outside card to vanish cleanly"
 }
