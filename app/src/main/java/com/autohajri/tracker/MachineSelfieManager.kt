@@ -56,6 +56,26 @@ object MachineSelfieManager {
     private const val PREF_NAME = "machine_selfie_proofs_v1"
     private const val PREF_HISAB = "hajri_card_hisab_v1"
     private const val RTDB_BASE = "https://auto-hajri-default-rtdb.firebaseio.com"
+    private const val PREF_SELFIE_RULES = "machine_selfie_rules_v1"
+
+    const val MODE_OPTIONAL = "OPTIONAL"
+    const val MODE_PENDING_TAG = "PENDING_TAG"
+    const val MODE_STRICT = "STRICT"
+
+    const val POLICY_GLOBAL = "GLOBAL"
+    const val POLICY_EXEMPT = "EXEMPT"
+    const val POLICY_MANDATORY = "MANDATORY"
+
+    data class WorkerSelfieOverride(
+        val selfiePolicy: String = POLICY_GLOBAL,
+        val forceWorkingDate: String = "",
+        val forceStopDate: String = ""
+    )
+
+    data class SelfieRulesSnapshot(
+        val globalMode: String = MODE_OPTIONAL,
+        val overrides: Map<String, WorkerSelfieOverride> = emptyMap()
+    )
     private val ioExec = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -397,24 +417,378 @@ object MachineSelfieManager {
      * Returns dates in the given month where Selfie 1 is captured and Selfie 2 is still pending
      * (worker is currently live on the loom -> plays animated Loom-Operator in that date row!).
      */
-    fun getActiveLoomDatesForMonth(context: Context, year: Int, monthZeroBased: Int): Set<String> {
-        val prefix = String.format(Locale.US, "%04d-%02d-", year, monthZeroBased + 1)
-        val out = mutableSetOf<String>()
-        val cal = Calendar.getInstance().apply {
-            set(Calendar.YEAR, year)
-            set(Calendar.MONTH, monthZeroBased)
-            set(Calendar.DAY_OF_MONTH, 1)
+    @SuppressLint("MissingPermission")
+    private fun isCurrentlyInsideMill(context: Context, store: AttendanceStore): Boolean {
+        return runCatching {
+            val cfg = store.getConfig()
+            if (!cfg.isSet) return@runCatching false
+            val hasLoc = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+                ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            if (!hasLoc) return@runCatching false
+            val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return@runCatching false
+            val providers = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)
+            var best: android.location.Location? = null
+            for (p in providers) {
+                val loc = runCatching { lm.getLastKnownLocation(p) }.getOrNull() ?: continue
+                if (best == null || loc.time > best.time) best = loc
+            }
+            if (best == null) return@runCatching false
+            // Fresh location within last 2 hours and within company mill radius
+            val ageMs = System.currentTimeMillis() - best.time
+            if (ageMs > 2 * 60 * 60 * 1000L) return@runCatching false
+            val dist = store.calculateDistanceMeters(best.latitude, best.longitude, cfg.lat, cfg.lng)
+            dist <= cfg.radiusMeters.coerceIn(100f, 350f)
+        }.getOrDefault(false)
+    }
+
+    // =========================================================================
+    // V11.34 Working-First Rule + Master Live Control (Global + Per-Worker)
+    // =========================================================================
+
+    fun getGlobalSelfieMode(context: Context): String {
+        val prefs = context.getSharedPreferences(PREF_SELFIE_RULES, Context.MODE_PRIVATE)
+        val raw = prefs.getString("global_mode", MODE_OPTIONAL) ?: MODE_OPTIONAL
+        return if (raw in setOf(MODE_OPTIONAL, MODE_PENDING_TAG, MODE_STRICT)) raw else MODE_OPTIONAL
+    }
+
+    fun getGlobalSelfieModeLabel(mode: String): String = when (mode) {
+        MODE_PENDING_TAG -> "🟡 Working + 📷! Pending Tag"
+        MODE_STRICT -> "🔴 Strict Selfie Required"
+        else -> "🟢 Selfie Optional (Working First)"
+    }
+
+    fun getWorkerPolicyLabel(policy: String): String = when (policy) {
+        POLICY_EXEMPT -> "🔓 Selfie Free"
+        POLICY_MANDATORY -> "🔒 Selfie Mandatory"
+        else -> "🌐 Follow Global"
+    }
+
+    fun nextWorkerPolicy(current: String): String = when (current) {
+        POLICY_GLOBAL -> POLICY_EXEMPT
+        POLICY_EXEMPT -> POLICY_MANDATORY
+        else -> POLICY_GLOBAL
+    }
+
+    fun getLocalWorkerOverride(context: Context, deviceId: String): WorkerSelfieOverride {
+        val prefs = context.getSharedPreferences(PREF_SELFIE_RULES, Context.MODE_PRIVATE)
+        val raw = prefs.getString("worker_$deviceId", null) ?: return WorkerSelfieOverride()
+        return runCatching {
+            val j = JSONObject(raw)
+            WorkerSelfieOverride(
+                selfiePolicy = j.optString("selfiePolicy", POLICY_GLOBAL),
+                forceWorkingDate = j.optString("forceWorkingDate", ""),
+                forceStopDate = j.optString("forceStopDate", "")
+            )
+        }.getOrDefault(WorkerSelfieOverride())
+    }
+
+    private fun cacheWorkerOverrideLocal(context: Context, deviceId: String, ov: WorkerSelfieOverride) {
+        val prefs = context.getSharedPreferences(PREF_SELFIE_RULES, Context.MODE_PRIVATE)
+        val j = JSONObject().apply {
+            put("selfiePolicy", ov.selfiePolicy)
+            put("forceWorkingDate", ov.forceWorkingDate)
+            put("forceStopDate", ov.forceStopDate)
         }
-        val maxDay = cal.getActualMaximum(Calendar.DAY_OF_MONTH)
-        for (d in 1..maxDay) {
-            val dStr = prefix + String.format(Locale.US, "%02d", d)
-            val hasS1 = getSelfieEntry(context, dStr, 1) != null
-            val hasS2 = getSelfieEntry(context, dStr, 2) != null
-            if (hasS1 && !hasS2) {
-                out.add(dStr)
+        prefs.edit().putString("worker_$deviceId", j.toString()).apply()
+    }
+
+    fun isWorkerSelfieExempt(context: Context, deviceId: String): Boolean {
+        return getLocalWorkerOverride(context, deviceId).selfiePolicy == POLICY_EXEMPT
+    }
+
+    fun setGlobalSelfieMode(
+        context: Context,
+        mode: String,
+        onDone: ((Boolean) -> Unit)? = null
+    ) {
+        val clean = if (mode in setOf(MODE_OPTIONAL, MODE_PENDING_TAG, MODE_STRICT)) mode else MODE_OPTIONAL
+        context.getSharedPreferences(PREF_SELFIE_RULES, Context.MODE_PRIVATE)
+            .edit().putString("global_mode", clean).apply()
+        ioExec.execute {
+            val ok = runCatching {
+                val url = URL("$RTDB_BASE/machine_selfie_rules/global.json")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "PUT"
+                    connectTimeout = 8000
+                    readTimeout = 8000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                }
+                val body = JSONObject().apply {
+                    put("mode", clean)
+                    put("showWorkingWithoutSelfie", clean != MODE_STRICT)
+                    put("updatedAt", System.currentTimeMillis())
+                }.toString()
+                conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                val code = conn.responseCode
+                conn.disconnect()
+                code in 200..299
+            }.getOrDefault(false)
+            if (onDone != null) mainHandler.post { onDone(ok) }
+        }
+    }
+
+    fun saveWorkerSelfieOverride(
+        context: Context,
+        workerDeviceId: String,
+        override: WorkerSelfieOverride,
+        onDone: ((Boolean) -> Unit)? = null
+    ) {
+        cacheWorkerOverrideLocal(context, workerDeviceId, override)
+        ioExec.execute {
+            val ok = runCatching {
+                val url = URL("$RTDB_BASE/machine_selfie_rules/workers/$workerDeviceId.json")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "PUT"
+                    connectTimeout = 8000
+                    readTimeout = 8000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                }
+                val body = JSONObject().apply {
+                    put("selfiePolicy", override.selfiePolicy)
+                    put("forceWorkingDate", override.forceWorkingDate)
+                    put("forceStopDate", override.forceStopDate)
+                    put("updatedAt", System.currentTimeMillis())
+                }.toString()
+                conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                val code = conn.responseCode
+                conn.disconnect()
+                code in 200..299
+            }.getOrDefault(false)
+            if (onDone != null) mainHandler.post { onDone(ok) }
+        }
+    }
+
+    fun fetchAndCacheRulesForWorker(
+        context: Context,
+        deviceId: String,
+        onLoaded: (() -> Unit)? = null
+    ) {
+        ioExec.execute {
+            var changed = false
+            val prefs = context.getSharedPreferences(PREF_SELFIE_RULES, Context.MODE_PRIVATE)
+            runCatching {
+                val gUrl = URL("$RTDB_BASE/machine_selfie_rules/global.json")
+                val gConn = (gUrl.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 7000
+                    readTimeout = 7000
+                }
+                val txt = gConn.inputStream.bufferedReader().use { it.readText() }
+                gConn.disconnect()
+                if (txt != "null" && txt.isNotBlank()) {
+                    val mode = JSONObject(txt).optString("mode", MODE_OPTIONAL)
+                    if (mode in setOf(MODE_OPTIONAL, MODE_PENDING_TAG, MODE_STRICT)) {
+                        if (prefs.getString("global_mode", MODE_OPTIONAL) != mode) changed = true
+                        prefs.edit().putString("global_mode", mode).apply()
+                    }
+                }
+            }
+            if (deviceId.isNotBlank()) {
+                runCatching {
+                    val wUrl = URL("$RTDB_BASE/machine_selfie_rules/workers/$deviceId.json")
+                    val wConn = (wUrl.openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 7000
+                        readTimeout = 7000
+                    }
+                    val txt = wConn.inputStream.bufferedReader().use { it.readText() }
+                    wConn.disconnect()
+                    val ov = if (txt == "null" || txt.isBlank()) {
+                        WorkerSelfieOverride()
+                    } else {
+                        val j = JSONObject(txt)
+                        WorkerSelfieOverride(
+                            selfiePolicy = j.optString("selfiePolicy", POLICY_GLOBAL),
+                            forceWorkingDate = j.optString("forceWorkingDate", ""),
+                            forceStopDate = j.optString("forceStopDate", "")
+                        )
+                    }
+                    val prev = getLocalWorkerOverride(context, deviceId)
+                    if (prev != ov) changed = true
+                    cacheWorkerOverrideLocal(context, deviceId, ov)
+                }
+            }
+            if (changed && onLoaded != null) mainHandler.post { onLoaded() }
+        }
+    }
+
+    fun fetchAllSelfieRulesMap(
+        context: Context,
+        onLoaded: ((SelfieRulesSnapshot) -> Unit)? = null
+    ) {
+        ioExec.execute {
+            val snap = runCatching {
+                val url = URL("$RTDB_BASE/machine_selfie_rules.json")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 8000
+                    readTimeout = 8000
+                }
+                val txt = conn.inputStream.bufferedReader().use { it.readText() }
+                conn.disconnect()
+                if (txt == "null" || txt.isBlank()) {
+                    SelfieRulesSnapshot(globalMode = getGlobalSelfieMode(context))
+                } else {
+                    val root = JSONObject(txt)
+                    val gMode = root.optJSONObject("global")?.optString("mode", MODE_OPTIONAL) ?: MODE_OPTIONAL
+                    val cleanMode = if (gMode in setOf(MODE_OPTIONAL, MODE_PENDING_TAG, MODE_STRICT)) gMode else MODE_OPTIONAL
+                    val prefs = context.getSharedPreferences(PREF_SELFIE_RULES, Context.MODE_PRIVATE)
+                    prefs.edit().putString("global_mode", cleanMode).apply()
+                    val map = mutableMapOf<String, WorkerSelfieOverride>()
+                    val wObj = root.optJSONObject("workers")
+                    if (wObj != null) {
+                        val keys = wObj.keys()
+                        while (keys.hasNext()) {
+                            val devId = keys.next()
+                            val j = wObj.optJSONObject(devId) ?: continue
+                            val ov = WorkerSelfieOverride(
+                                selfiePolicy = j.optString("selfiePolicy", POLICY_GLOBAL),
+                                forceWorkingDate = j.optString("forceWorkingDate", ""),
+                                forceStopDate = j.optString("forceStopDate", "")
+                            )
+                            map[devId] = ov
+                            cacheWorkerOverrideLocal(context, devId, ov)
+                        }
+                    }
+                    SelfieRulesSnapshot(globalMode = cleanMode, overrides = map)
+                }
+            }.getOrDefault(SelfieRulesSnapshot(globalMode = getGlobalSelfieMode(context)))
+            if (onLoaded != null) mainHandler.post { onLoaded(snap) }
+        }
+    }
+
+    fun fetchTodaySelfiePresenceMap(
+        dateStr: String,
+        onLoaded: (Map<String, Pair<Boolean, Boolean>>) -> Unit
+    ) {
+        ioExec.execute {
+            val out = mutableMapOf<String, Pair<Boolean, Boolean>>()
+            runCatching {
+                val url = URL("$RTDB_BASE/machine_selfies.json")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 9000
+                    readTimeout = 9000
+                }
+                val txt = conn.inputStream.bufferedReader().use { it.readText() }
+                conn.disconnect()
+                if (txt != "null" && txt.isNotBlank()) {
+                    val root = JSONObject(txt)
+                    val devKeys = root.keys()
+                    while (devKeys.hasNext()) {
+                        val devId = devKeys.next()
+                        val dateObj = root.optJSONObject(devId)?.optJSONObject(dateStr) ?: continue
+                        val s1 = (dateObj.optJSONObject("s1")?.optString("imgB64", "") ?: "").isNotBlank()
+                        val s2 = (dateObj.optJSONObject("s2")?.optString("imgB64", "") ?: "").isNotBlank()
+                        out[devId] = Pair(s1, s2)
+                    }
+                }
+            }
+            mainHandler.post { onLoaded(out) }
+        }
+    }
+
+    /**
+     * V11.34 Rule: Returns Today's date as active Loom + "working...." whenever worker is on duty
+     * (even if worker has NOT uploaded Selfie 1 yet!), controlled by Master's Global Mode & Per-Worker Override.
+     */
+    fun getActiveLoomDatesForMonth(
+        context: Context,
+        year: Int,
+        monthZeroBased: Int,
+        store: AttendanceStore? = null
+    ): Set<String> {
+        val activeStore = store ?: AttendanceStore(context)
+        val todayStr = activeStore.todayStr()
+        val prefix = String.format(Locale.US, "%04d-%02d-", year, monthZeroBased + 1)
+        if (!todayStr.startsWith(prefix)) return emptySet()
+
+        val devId = runCatching { FirebaseSyncManager.get(context).deviceId() }.getOrDefault("")
+        val ov = if (devId.isNotBlank()) getLocalWorkerOverride(context, devId) else WorkerSelfieOverride()
+        if (ov.forceStopDate == todayStr) return emptySet()
+
+        val hasS2 = getSelfieEntry(context, todayStr, 2) != null
+        if (hasS2) return emptySet()
+
+        val rec = activeStore.getRecord(todayStr)
+        if (rec?.status == "ABSENT") return emptySet()
+
+        if (ov.forceWorkingDate == todayStr) return setOf(todayStr)
+
+        val hasS1 = getSelfieEntry(context, todayStr, 1) != null
+        val globalMode = getGlobalSelfieMode(context)
+        val strictRequired = (ov.selfiePolicy == POLICY_MANDATORY) ||
+            (ov.selfiePolicy == POLICY_GLOBAL && globalMode == MODE_STRICT)
+        if (strictRequired) {
+            return if (hasS1) setOf(todayStr) else emptySet()
+        }
+
+        val isMarkedWorkingOrPresent = rec?.status in setOf(
+            "PRESENT", "DOUBLE", "DOUBLE_DUTY", "SHIFT_CHANGE", "WORKING", "WORKING_DOUBLE"
+        )
+        val isAtMill = isCurrentlyInsideMill(context, activeStore)
+
+        return if (hasS1 || isMarkedWorkingOrPresent || isAtMill) setOf(todayStr) else emptySet()
+    }
+
+    /**
+     * Returns Today's date if worker is actively working WITHOUT Selfie 1 uploaded
+     * (unless Master exempted this worker with Selfie Free).
+     */
+    fun getPendingSelfieDatesForMonth(
+        context: Context,
+        year: Int,
+        monthZeroBased: Int,
+        store: AttendanceStore? = null
+    ): Set<String> {
+        val activeDates = getActiveLoomDatesForMonth(context, year, monthZeroBased, store)
+        if (activeDates.isEmpty()) return emptySet()
+        val todayStr = (store ?: AttendanceStore(context)).todayStr()
+        if (todayStr !in activeDates) return emptySet()
+        val devId = runCatching { FirebaseSyncManager.get(context).deviceId() }.getOrDefault("")
+        if (devId.isNotBlank() && isWorkerSelfieExempt(context, devId)) return emptySet()
+        val hasS1 = getSelfieEntry(context, todayStr, 1) != null
+        return if (!hasS1) setOf(todayStr) else emptySet()
+    }
+
+    /**
+     * Master-side helper to compute (activeLoomDates, pendingSelfieDates) for any remote worker on Today.
+     */
+    fun computeRemoteWorkerLoomState(
+        year: Int,
+        monthZeroBased: Int,
+        todayStr: String,
+        todayRecordStatus: String?,
+        insideZone: Boolean,
+        hasSelfie1: Boolean,
+        hasSelfie2: Boolean,
+        globalMode: String,
+        override: WorkerSelfieOverride
+    ): Pair<Set<String>, Set<String>> {
+        val prefix = String.format(Locale.US, "%04d-%02d-", year, monthZeroBased + 1)
+        if (!todayStr.startsWith(prefix)) return Pair(emptySet(), emptySet())
+        if (override.forceStopDate == todayStr) return Pair(emptySet(), emptySet())
+        if (hasSelfie2 || todayRecordStatus == "ABSENT") return Pair(emptySet(), emptySet())
+
+        val isWorking = if (override.forceWorkingDate == todayStr) {
+            true
+        } else {
+            val strictRequired = (override.selfiePolicy == POLICY_MANDATORY) ||
+                (override.selfiePolicy == POLICY_GLOBAL && globalMode == MODE_STRICT)
+            if (strictRequired) {
+                hasSelfie1
+            } else {
+                val markedWorking = todayRecordStatus in setOf(
+                    "PRESENT", "DOUBLE", "DOUBLE_DUTY", "SHIFT_CHANGE", "WORKING", "WORKING_DOUBLE"
+                )
+                hasSelfie1 || markedWorking || insideZone
             }
         }
-        return out
+        if (!isWorking) return Pair(emptySet(), emptySet())
+        val pending = if (!hasSelfie1 && override.selfiePolicy != POLICY_EXEMPT) setOf(todayStr) else emptySet()
+        return Pair(setOf(todayStr), pending)
     }
 
     /**
@@ -771,6 +1145,88 @@ object MachineSelfieManager {
                     }
                     root.addView(statusRow)
                 }
+
+                // V11.34 Master Live Control Row: Force Working / Stop Working + Per-Worker Selfie Policy
+                var curOv = getLocalWorkerOverride(context, workerDeviceId)
+                val controlRow = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(8) }
+                }
+                val isForcedToday = curOv.forceWorkingDate == dateStr
+                val btnForceWork = TextView(context).apply {
+                    text = if (isForcedToday) "⏹ Stop Working" else "▶ Force Working"
+                    gravity = Gravity.CENTER
+                    setTextColor(Color.WHITE)
+                    setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+                    setTypeface(null, Typeface.BOLD)
+                    setPadding(dp(6), dp(8), dp(6), dp(8))
+                    background = pill(if (isForcedToday) "#B45309" else "#059669", 9)
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                btnForceWork.setOnClickListener {
+                    val nowForced = curOv.forceWorkingDate == dateStr
+                    curOv = if (nowForced) {
+                        curOv.copy(forceWorkingDate = "", forceStopDate = dateStr)
+                    } else {
+                        curOv.copy(forceWorkingDate = dateStr, forceStopDate = "")
+                    }
+                    saveWorkerSelfieOverride(context, workerDeviceId, curOv) { ok ->
+                        btnForceWork.text = if (curOv.forceWorkingDate == dateStr) "⏹ Stop Working" else "▶ Force Working"
+                        btnForceWork.background = pill(if (curOv.forceWorkingDate == dateStr) "#B45309" else "#059669", 9)
+                        Toast.makeText(
+                            context,
+                            if (ok) {
+                                if (curOv.forceWorkingDate == dateStr) "▶ $workerName live working ON ($dateStr)"
+                                else "⏹ $workerName live working STOPPED ($dateStr)"
+                            } else "Firebase sync error",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        onPhotoMutated?.invoke()
+                    }
+                }
+                val btnPolicy = TextView(context).apply {
+                    text = getWorkerPolicyLabel(curOv.selfiePolicy)
+                    gravity = Gravity.CENTER
+                    setTextColor(Color.WHITE)
+                    setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+                    setTypeface(null, Typeface.BOLD)
+                    setPadding(dp(6), dp(8), dp(6), dp(8))
+                    background = pill(
+                        when (curOv.selfiePolicy) {
+                            POLICY_EXEMPT -> "#0F766E"
+                            POLICY_MANDATORY -> "#BE123C"
+                            else -> "#334155"
+                        }, 9
+                    )
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        leftMargin = dp(6)
+                    }
+                }
+                btnPolicy.setOnClickListener {
+                    val nextPol = nextWorkerPolicy(curOv.selfiePolicy)
+                    curOv = curOv.copy(selfiePolicy = nextPol)
+                    saveWorkerSelfieOverride(context, workerDeviceId, curOv) { ok ->
+                        btnPolicy.text = getWorkerPolicyLabel(nextPol)
+                        btnPolicy.background = pill(
+                            when (nextPol) {
+                                POLICY_EXEMPT -> "#0F766E"
+                                POLICY_MANDATORY -> "#BE123C"
+                                else -> "#334155"
+                            }, 9
+                        )
+                        Toast.makeText(
+                            context,
+                            if (ok) "$workerName -> ${getWorkerPolicyLabel(nextPol)}" else "Firebase sync error",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        onPhotoMutated?.invoke()
+                    }
+                }
+                controlRow.addView(btnForceWork)
+                controlRow.addView(btnPolicy)
+                root.addView(controlRow)
 
                 val hasS1 = (json?.optJSONObject("s1")?.optString("imgB64", "") ?: "").isNotBlank()
                 val reqSlot = if (!hasS1) 1 else 2
