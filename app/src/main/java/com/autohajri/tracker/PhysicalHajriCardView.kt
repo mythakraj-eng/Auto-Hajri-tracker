@@ -65,6 +65,7 @@ class PhysicalHajriCardView @JvmOverloads constructor(
     private var onMonthFlipped: ((deltaMonths: Int) -> Unit)? = null
     var onSecretTitleFiveTap: (() -> Unit)? = null
     var onOutsideCardTapped: (() -> Unit)? = null
+    var onSelectedDateSecondTap: ((dateStr: String) -> Unit)? = null
 
     private val density = resources.displayMetrics.density
     private fun dp(v: Float): Float = v * density
@@ -223,16 +224,16 @@ class PhysicalHajriCardView @JvmOverloads constructor(
         val w = MeasureSpec.getSize(widthMeasureSpec).coerceAtLeast(dp(280f).toInt())
         val hMode = MeasureSpec.getMode(heightMeasureSpec)
         val hSize = MeasureSpec.getSize(heightMeasureSpec)
-        val pw = (w - dp(16f)) / 2f
-        val ph = (pw * 1.58f).coerceAtMost(dp(360f))
-        val desiredH = (ph + dp(36f)).toInt()
+        val pw = (w - dp(28f)) / 2f
+        val ph = (pw * 1.58f).coerceAtMost(dp(340f))
+        val desiredH = (ph + dp(136f)).toInt()
         val finalH = if (hMode == MeasureSpec.EXACTLY) hSize else desiredH
         setMeasuredDimension(w, finalH)
     }
 
     private fun computePageMetrics(w: Float, h: Float) {
-        pageW = (w - dp(16f)) / 2f
-        pageH = (pageW * 1.58f).coerceAtMost(h - dp(24f))
+        pageW = (w - dp(28f)) / 2f
+        pageH = (pageW * 1.58f).coerceAtMost(h - dp(116f))
         pageTop = (h - pageH) / 2f
     }
 
@@ -285,6 +286,12 @@ class PhysicalHajriCardView @JvmOverloads constructor(
             val gy = grainPoints[i + 1] * h
             canvas.drawCircle(gx, gy, dp(0.55f), if (i % 4 == 0) grainLightPaint else grainDarkPaint)
         }
+        val rimOuter = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = Color.parseColor("#8C3A88")
+            strokeWidth = dp(1.3f)
+        }
+        canvas.drawRect(dp(0.5f), dp(0.5f), w - dp(0.5f), h - dp(0.5f), rimOuter)
     }
 
     private fun renderFrontCoverPage(canvas: Canvas, data: CardPageData, w: Float, h: Float) {
@@ -456,7 +463,7 @@ class PhysicalHajriCardView @JvmOverloads constructor(
         val totalUnits = stats[0]
         val ppCount = stats[2].toInt()
         val verifiedCount = data.recordsMap.values.count {
-            it.status == "PRESENT" || it.status == "DOUBLE_DUTY" || it.status == "SHIFT_CHANGE"
+            it.status == "PRESENT" || (it.status == "DOUBLE" || it.status == "DOUBLE_DUTY") || it.status == "SHIFT_CHANGE"
         }
 
         val startDay = if (!isRightHalf) 1 else 16
@@ -525,7 +532,7 @@ class PhysicalHajriCardView @JvmOverloads constructor(
 
             val (stTxt, stCol) = when (rec?.status) {
                 "PRESENT" -> "P" to inkGreen
-                "DOUBLE_DUTY" -> "PP" to inkBlue
+                "DOUBLE", "DOUBLE_DUTY" -> "PP" to inkBlue
                 "SHIFT_CHANGE" -> "P⇄" to inkAmber
                 "ABSENT" -> "A" to inkRed
                 else -> (if (dateStr < data.todayStr) "·" else "") to inkSoft
@@ -537,14 +544,14 @@ class PhysicalHajriCardView @JvmOverloads constructor(
                 canvas.drawText(stTxt, tLeft + tw * 0.30f, ryText, textPaint)
             }
 
-            if (rec?.status == "DOUBLE_DUTY") {
+            if ((rec?.status == "DOUBLE" || rec?.status == "DOUBLE_DUTY")) {
                 textPaint.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
                 textPaint.textSize = dp(6.8f)
                 textPaint.color = inkBlue
                 canvas.drawText("12H", tLeft + tw * 0.51f, ryText, textPaint)
             }
 
-            if (rec?.status == "PRESENT" || rec?.status == "DOUBLE_DUTY" || rec?.status == "SHIFT_CHANGE") {
+            if (rec?.status == "PRESENT" || (rec?.status == "DOUBLE" || rec?.status == "DOUBLE_DUTY") || rec?.status == "SHIFT_CHANGE") {
                 textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
                 textPaint.textSize = dp(7.6f)
                 textPaint.color = inkGreen
@@ -645,7 +652,7 @@ class PhysicalHajriCardView @JvmOverloads constructor(
         data.recordsMap.values.forEach { rec ->
             when (rec.status) {
                 "PRESENT" -> { pCount += 1.0; totalUnits += 1.0 }
-                "DOUBLE_DUTY" -> { ppCount += 1.0; totalUnits += 2.0 }
+                "DOUBLE", "DOUBLE_DUTY" -> { ppCount += 1.0; totalUnits += 2.0 }
                 "SHIFT_CHANGE" -> { scCount += 1.0; totalUnits += 1.0 }
                 "ABSENT" -> absCount += 1.0
             }
@@ -701,10 +708,12 @@ class PhysicalHajriCardView @JvmOverloads constructor(
         canvas.translate(panX, panY)
         canvas.scale(zoomScale, zoomScale, cx, midY)
 
-        // Soft natural contact shadow strictly beneath the visible card footprint
-        shadowPaint.color = Color.argb(56, 0, 0, 0)
-        shadowPaint.setShadowLayer(dp(10f), 0f, dp(4f), Color.argb(66, 0, 0, 0))
-        canvas.drawRect(visL + dp(2f), top + dp(2f), visR - dp(2f), top + pageH, shadowPaint)
+        // Distinct 2-layer physical elevation shadow so pink card pops cleanly from background
+        shadowPaint.color = Color.argb(95, 10, 4, 14)
+        shadowPaint.setShadowLayer(dp(22f), 0f, dp(10f), Color.argb(135, 8, 4, 12))
+        canvas.drawRect(visL + dp(1.5f), top + dp(2f), visR - dp(1.5f), top + pageH, shadowPaint)
+        shadowPaint.setShadowLayer(dp(7f), 0f, dp(3f), Color.argb(120, 12, 4, 16))
+        canvas.drawRect(visL + dp(1f), top + dp(1f), visR - dp(1f), top + pageH, shadowPaint)
         shadowPaint.clearShadowLayer()
 
         if (p <= 1f) {
@@ -970,7 +979,40 @@ class PhysicalHajriCardView @JvmOverloads constructor(
             }
         }
 
-        // 3. Double-tap toggles smooth zoom (1.0x <-> 1.9x)
+        // 3. Inside Spread Date Row 2-Tap Interaction:
+        //    1st tap selects the row; 2nd tap on the SAME selected row opens the Selfie Proof Window!
+        val data = currentData
+        if (data != null && bookProgress in 0.85f..1.15f && rowHeight > 0f) {
+            val cal = Calendar.getInstance().apply {
+                set(Calendar.YEAR, data.year)
+                set(Calendar.MONTH, data.monthZeroBased)
+                set(Calendar.DAY_OF_MONTH, 1)
+            }
+            val maxDay = cal.getActualMaximum(Calendar.DAY_OF_MONTH)
+            val dayNum = when {
+                leftTableRect.contains(lx, ly) -> {
+                    val r = ((ly - leftTableRect.top) / rowHeight).toInt()
+                    if (r in 0..14) 1 + r else -1
+                }
+                rightTableRect.contains(lx, ly) -> {
+                    val r = ((ly - rightTableRect.top) / rowHeight).toInt()
+                    if (r in 0..15) 16 + r else -1
+                }
+                else -> -1
+            }
+            if (dayNum in 1..maxDay) {
+                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                val dateStr = String.format(Locale.US, "%04d-%02d-%02d", data.year, data.monthZeroBased + 1, dayNum)
+                if (dateStr == data.selectedDateStr) {
+                    onSelectedDateSecondTap?.invoke(dateStr)
+                } else {
+                    onDateTapped?.invoke(dateStr)
+                }
+                return
+            }
+        }
+
+        // 4. Double-tap on cover/non-row area toggles smooth zoom (1.0x <-> 1.9x). Single tap NEVER flips!
         val now = System.currentTimeMillis()
         if (now - lastTapUpMs < 290L && abs(sx - lastTapUpX) < dp(32f) && abs(sy - lastTapUpY) < dp(32f)) {
             lastTapUpMs = 0L
@@ -980,34 +1022,5 @@ class PhysicalHajriCardView @JvmOverloads constructor(
         lastTapUpMs = now
         lastTapUpX = sx
         lastTapUpY = sy
-
-        // 4. Single tap NEVER flips the card! Only selects date row when Inside Spread is open.
-        if (bookProgress < 0.85f || bookProgress > 1.15f) return
-
-        val data = currentData ?: return
-        val cal = Calendar.getInstance().apply {
-            set(Calendar.YEAR, data.year)
-            set(Calendar.MONTH, data.monthZeroBased)
-            set(Calendar.DAY_OF_MONTH, 1)
-        }
-        val maxDay = cal.getActualMaximum(Calendar.DAY_OF_MONTH)
-
-        val dayNum = when {
-            leftTableRect.contains(lx, ly) && rowHeight > 0f -> {
-                val r = ((ly - leftTableRect.top) / rowHeight).toInt()
-                if (r in 0..14) 1 + r else -1
-            }
-            rightTableRect.contains(lx, ly) && rowHeight > 0f -> {
-                val r = ((ly - rightTableRect.top) / rowHeight).toInt()
-                if (r in 0..15) 16 + r else -1
-            }
-            else -> -1
-        }
-
-        if (dayNum in 1..maxDay) {
-            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-            val dateStr = String.format(Locale.US, "%04d-%02d-%02d", data.year, data.monthZeroBased + 1, dayNum)
-            onDateTapped?.invoke(dateStr)
-        }
     }
 }

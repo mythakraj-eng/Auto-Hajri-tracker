@@ -51,6 +51,39 @@ class MainActivity : AppCompatActivity() {
     private var flipHideDatesMode: Boolean = true
     private var revealedFlipDateStr: String? = null
     private var physicalCardView: PhysicalHajriCardView? = null
+    private var pendingSelfieDateStr: String? = null
+    private var pendingSelfieSlot: Int = 1
+    private var pendingSelfieFile: java.io.File? = null
+    private val takeMachineSelfieLauncher = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.TakePicture()
+    ) { ok ->
+        val dStr = pendingSelfieDateStr
+        val rawF = pendingSelfieFile
+        val slot = pendingSelfieSlot
+        if (ok && dStr != null && rawF != null) {
+            MachineSelfieManager.finalizeCapturedSelfie(this, store, dStr, slot, rawF) { entry ->
+                if (entry != null) {
+                    Toast.makeText(this, "Selfie $slot saved • ${entry.timestampText}", Toast.LENGTH_SHORT).show()
+                    renderCalendar()
+                    MachineSelfieManager.showSelfieProofWindow(this, dStr, allowCapture = true) { nextSlot ->
+                        launchMachineSelfieCapture(dStr, nextSlot)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun launchMachineSelfieCapture(dateStr: String, slot: Int) {
+        val (rawFile, uri) = MachineSelfieManager.prepareCaptureFile(this, dateStr, slot)
+        pendingSelfieDateStr = dateStr
+        pendingSelfieSlot = slot
+        pendingSelfieFile = rawFile
+        runCatching {
+            takeMachineSelfieLauncher.launch(uri)
+        }.onFailure {
+            Toast.makeText(this, "Camera unavailable on this device", Toast.LENGTH_SHORT).show()
+        }
+    }
     private var hasPromptedOtaThisSession: Boolean = false
     private var hasTriggeredWorkerAutoSetup: Boolean = false
     private var pendingOtaInfo: OtaVersionInfo? = null
@@ -137,7 +170,7 @@ class MainActivity : AppCompatActivity() {
                 finish()
             }
         }
-        selectedDateStr = store.resolveShiftAndDutyDate().second
+        selectedDateStr = ""
 
         // Register unique phone installation & daily active heartbeat in background
         InstallTelemetryManager.reportInstallAndDailyActiveIfNeeded(this)
@@ -202,16 +235,16 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             runCatching { requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 901) }
         }
-        window.decorView.post {
-            SHARED_BG_EXECUTOR.execute {
-                runCatching {
-                    AutoAbsentWorker.schedule(applicationContext)
-                    GuardianWorker.schedule(applicationContext)
-                    ShiftBoundaryAlarmReceiver.scheduleNextBoundaryPulse(applicationContext)
-                }
+        // V11.24: ZERO background activity/processes — cancel any previously scheduled background work
+        runCatching { androidx.work.WorkManager.getInstance(applicationContext).cancelAllWork() }
+        // Android 12+ subtle behind-screen blur so floating pink Hajri Card stands out cleanly
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching {
+                window.addFlags(android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
+                window.attributes = window.attributes.apply { blurBehindRadius = 18 }
+                window.setBackgroundBlurRadius(18)
             }
         }
-        AutoHajriForegroundService.syncLiveNotification(this)
 
         findViewById<MaterialButton>(R.id.btnSetCurrentGps).setOnClickListener {
             ensurePermissionsAndRun {
@@ -351,55 +384,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        // V11.11: Immediately sync foreground notification window (DAY/NIGHT) on every resume
-        AutoHajriForegroundService.syncLiveNotification(this)
-        if (!BuildConfig.IS_MASTER_APP) {
-            val pHealth = PermissionCoachDialog.inspectHealth(this)
-            val appHealth = AppHealthManager.inspect(this, store)
-            val coachBtn = findViewById<MaterialButton>(R.id.btnPermissionCoachPill)
-            if (appHealth.isHealthy) {
-                coachBtn?.visibility = View.GONE
-            } else {
-                coachBtn?.visibility = View.VISIBLE
-                coachBtn?.text = if (!pHealth.allGreen) {
-                    "Complete Auto-Hajri Setup · Step ${pHealth.missingStepNumber}/3  →"
-                } else {
-                    appHealth.pillLabel()
-                }
-                if (!pHealth.allGreen) {
-                    window.decorView.postDelayed({
-                        if (!isFinishing && !isDestroyed) {
-                            PermissionCoachDialog.showNextStepIfNeeded(this, forceShow = false)
-                        }
-                    }, 900L)
-                }
-            }
-        }
-        ShiftBoundaryAlarmReceiver.scheduleNextBoundaryPulse(this)
-        if (GeofenceHelper.hasRequiredLocationPermissions(this)) {
-            if (!isDeviceLocationEnabled()) {
-                if (!hasTriggeredWorkerAutoSetup) {
-                    hasTriggeredWorkerAutoSetup = true
-                    promptEnableDeviceGpsSwitch()
-                }
-            } else {
-                reRegisterGeofenceIfConfigured()
-                probeLiveDistanceRadar()
-                if (!BuildConfig.IS_MASTER_APP && !store.getConfig().isSet && !hasTriggeredWorkerAutoSetup) {
-                    hasTriggeredWorkerAutoSetup = true
-                    captureAndSaveDutySpot()
-                }
-            }
-        } else if (!BuildConfig.IS_MASTER_APP && !hasTriggeredWorkerAutoSetup) {
-            hasTriggeredWorkerAutoSetup = true
-            ensurePermissionsAndRun {
-                promptEnableDeviceGpsSwitch {
-                    if (!store.getConfig().isSet) {
-                        captureAndSaveDutySpot()
-                    }
-                }
-            }
-        }
+        // V11.24: Pure on-demand foreground only — zero background service, alarms, or geofences
         FirebaseSyncManager.get(this).registerUiSyncListener(uiSyncCallback)
         FirebaseSyncManager.get(this).startRealtimeListener()
         // V11.13: Act on Master's In-App Remote Reminder (Update / Fix Health / Fix Phone)
@@ -1263,7 +1248,6 @@ class MainActivity : AppCompatActivity() {
 
         renderCalendar()
         masterDashboard?.syncInMemoryWorkersAndRender()
-        AutoHajriForegroundService.syncLiveNotification(this)
     }
 
     /**
@@ -1309,12 +1293,27 @@ class MainActivity : AppCompatActivity() {
                     }.start()
                 }
             }
+            it.onSelectedDateSecondTap = { dateStr ->
+                MachineSelfieManager.showSelfieProofWindow(
+                    this,
+                    dateStr,
+                    allowCapture = true
+                ) { slot ->
+                    launchMachineSelfieCapture(dateStr, slot)
+                }
+            }
             physicalCardView = it
         }
         if (cardView.parent != grid) {
             (cardView.parent as? android.view.ViewGroup)?.removeView(cardView)
             grid.removeAllViews()
             grid.addView(cardView)
+            var pView: android.view.ViewParent? = grid
+            while (pView is android.view.ViewGroup) {
+                pView.clipChildren = false
+                pView.clipToPadding = false
+                pView = pView.parent
+            }
         }
         val todayStr = store.todayStr()
         fun buildPageData(y: Int, m: Int): PhysicalHajriCardView.CardPageData {
