@@ -160,7 +160,19 @@ class MasterExecutiveDashboard(
         }
     }
 
+    private var selfieRulesSnapshot = MachineSelfieManager.SelfieRulesSnapshot()
+    private var todaySelfiePresence: Map<String, Pair<Boolean, Boolean>> = emptyMap()
+
     fun refreshFirebaseData(showToast: Boolean = false) {
+        MachineSelfieManager.fetchAllSelfieRulesMap(activity) { snap ->
+            selfieRulesSnapshot = snap
+            renderCurrentTab(preserveScroll = true)
+        }
+        val todaySelfieDate = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        MachineSelfieManager.fetchTodaySelfiePresenceMap(todaySelfieDate) { map ->
+            todaySelfiePresence = map
+            renderCurrentTab(preserveScroll = true)
+        }
         installStats = InstallTelemetryManager.getCachedStats(activity)
         InstallTelemetryManager.fetchMasterInstallStats(activity) { freshStats ->
             installStats = freshStats
@@ -1765,7 +1777,31 @@ class MasterExecutiveDashboard(
                 recordsMap = monthFiltered,
                 todayStr = todayStrMaster,
                 selectedDateStr = null,
-                weekOffDay = w.weekOffDay
+                weekOffDay = w.weekOffDay,
+                activeLoomDates = MachineSelfieManager.computeRemoteWorkerLoomState(
+                    year = y,
+                    monthZeroBased = m,
+                    todayStr = todayStrMaster,
+                    todayRecordStatus = w.recordsMap[todayStrMaster]?.status ?: w.todayStatus,
+                    insideZone = w.insideZone,
+                    hasSelfie1 = todaySelfiePresence[w.deviceId]?.first == true,
+                    hasSelfie2 = todaySelfiePresence[w.deviceId]?.second == true,
+                    globalMode = selfieRulesSnapshot.globalMode,
+                    override = selfieRulesSnapshot.overrides[w.deviceId]
+                        ?: MachineSelfieManager.getLocalWorkerOverride(activity, w.deviceId)
+                ).first,
+                pendingSelfieDates = MachineSelfieManager.computeRemoteWorkerLoomState(
+                    year = y,
+                    monthZeroBased = m,
+                    todayStr = todayStrMaster,
+                    todayRecordStatus = w.recordsMap[todayStrMaster]?.status ?: w.todayStatus,
+                    insideZone = w.insideZone,
+                    hasSelfie1 = todaySelfiePresence[w.deviceId]?.first == true,
+                    hasSelfie2 = todaySelfiePresence[w.deviceId]?.second == true,
+                    globalMode = selfieRulesSnapshot.globalMode,
+                    override = selfieRulesSnapshot.overrides[w.deviceId]
+                        ?: MachineSelfieManager.getLocalWorkerOverride(activity, w.deviceId)
+                ).second
             )
         }
         val physicalMasterCard = PhysicalHajriCardView(activity).apply {
@@ -2812,6 +2848,73 @@ class MasterExecutiveDashboard(
         masterHero.addView(hideToggleBar)
         body.addView(masterHero)
 
+        // V11.34 Global Working-First & Selfie Control Card (Live Firebase Sync)
+        val activeGlobalMode = selfieRulesSnapshot.globalMode.ifBlank {
+            MachineSelfieManager.getGlobalSelfieMode(activity)
+        }
+        val selfieRuleCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            background = roundedRect("#FFFFFF", dp(16), "#CBD5E1", dp(1))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 0, 0, dp(12)) }
+        }
+        selfieRuleCard.addView(TextView(activity).apply {
+            text = "🎛️ Working & Selfie Rule Control (Live Sync)"
+            setTextColor(Color.parseColor("#0F172A"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f)
+            setTypeface(null, Typeface.BOLD)
+        })
+        selfieRuleCard.addView(TextView(activity).apply {
+            text = "Active: ${MachineSelfieManager.getGlobalSelfieModeLabel(activeGlobalMode)}  •  Bina selfie ke bhi worker kaam kar raha hai to live working.... dikhega"
+            setTextColor(Color.parseColor("#475569"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+            setPadding(0, dp(3), 0, dp(10))
+        })
+        val ruleRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        listOf(
+            Triple("🟢 Optional", MachineSelfieManager.MODE_OPTIONAL, "#059669"),
+            Triple("🟡 Pending !", MachineSelfieManager.MODE_PENDING_TAG, "#D97706"),
+            Triple("🔴 Strict", MachineSelfieManager.MODE_STRICT, "#DC2626")
+        ).forEachIndexed { idx, (label, modeCode, activeHex) ->
+            val selected = activeGlobalMode == modeCode
+            ruleRow.addView(TextView(activity).apply {
+                text = label
+                gravity = Gravity.CENTER
+                setTextColor(if (selected) Color.WHITE else Color.parseColor("#334155"))
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+                setTypeface(null, Typeface.BOLD)
+                setPadding(dp(6), dp(9), dp(6), dp(9))
+                background = roundedRect(
+                    if (selected) activeHex else "#F1F5F9",
+                    dp(10),
+                    if (selected) activeHex else "#CBD5E1",
+                    dp(1)
+                )
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (idx > 0) leftMargin = dp(6)
+                }
+                setOnClickListener {
+                    MachineSelfieManager.setGlobalSelfieMode(activity, modeCode) { ok ->
+                        selfieRulesSnapshot = selfieRulesSnapshot.copy(globalMode = modeCode)
+                        Toast.makeText(
+                            activity,
+                            if (ok) "Rule Updated: ${MachineSelfieManager.getGlobalSelfieModeLabel(modeCode)}"
+                            else "Saved locally (Firebase sync error)",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        renderCurrentTab(preserveScroll = true)
+                    }
+                }
+            })
+        }
+        selfieRuleCard.addView(ruleRow)
+        body.addView(selfieRuleCard)
+
         val compHubCard = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(14), dp(14), dp(14))
@@ -3605,6 +3708,61 @@ class MasterExecutiveDashboard(
             options = listOf(
                 MasterSheetUi.SheetOption("📷", "Photo Control (Zoom / Delete / Request)", "View selfies, approve/reject, or request fresh selfie", "#FAF5FF", "#7E22CE") {
                     openMasterFullPhotoControl(w.deviceId, w.name, dateStr, currentRec, w.inTime)
+                },
+                run {
+                    val curOv = selfieRulesSnapshot.overrides[w.deviceId]
+                        ?: MachineSelfieManager.getLocalWorkerOverride(activity, w.deviceId)
+                    val isForced = curOv.forceWorkingDate == dateStr
+                    MasterSheetUi.SheetOption(
+                        if (isForced) "⏹" else "▶",
+                        if (isForced) "Stop Live Working ($dateStr)" else "Force Live Working (No Selfie Needed)",
+                        if (isForced) "Stop animated working.... on ${w.name}'s card" else "Show live Power Loom + working.... immediately",
+                        if (isForced) "#FEF3C7" else "#ECFDF5",
+                        if (isForced) "#B45309" else "#059669"
+                    ) {
+                        val nextOv = if (isForced) curOv.copy(forceWorkingDate = "", forceStopDate = dateStr)
+                        else curOv.copy(forceWorkingDate = dateStr, forceStopDate = "")
+                        MachineSelfieManager.saveWorkerSelfieOverride(activity, w.deviceId, nextOv) { ok ->
+                            val updatedMap = selfieRulesSnapshot.overrides.toMutableMap()
+                            updatedMap[w.deviceId] = nextOv
+                            selfieRulesSnapshot = selfieRulesSnapshot.copy(overrides = updatedMap)
+                            Toast.makeText(
+                                activity,
+                                if (ok) {
+                                    if (nextOv.forceWorkingDate == dateStr) "▶ ${w.name} live working ON!"
+                                    else "⏹ ${w.name} live working STOPPED!"
+                                } else "Firebase sync error",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            renderCurrentTab(preserveScroll = true)
+                        }
+                    }
+                },
+                run {
+                    val curOv = selfieRulesSnapshot.overrides[w.deviceId]
+                        ?: MachineSelfieManager.getLocalWorkerOverride(activity, w.deviceId)
+                    val nextPol = MachineSelfieManager.nextWorkerPolicy(curOv.selfiePolicy)
+                    MasterSheetUi.SheetOption(
+                        "🎛️",
+                        "Selfie Policy: ${MachineSelfieManager.getWorkerPolicyLabel(curOv.selfiePolicy)}",
+                        "Tap to switch -> ${MachineSelfieManager.getWorkerPolicyLabel(nextPol)}",
+                        "#F0F9FF",
+                        "#0369A1"
+                    ) {
+                        val nextOv = curOv.copy(selfiePolicy = nextPol)
+                        MachineSelfieManager.saveWorkerSelfieOverride(activity, w.deviceId, nextOv) { ok ->
+                            val updatedMap = selfieRulesSnapshot.overrides.toMutableMap()
+                            updatedMap[w.deviceId] = nextOv
+                            selfieRulesSnapshot = selfieRulesSnapshot.copy(overrides = updatedMap)
+                            Toast.makeText(
+                                activity,
+                                if (ok) "${w.name} -> ${MachineSelfieManager.getWorkerPolicyLabel(nextPol)}"
+                                else "Firebase sync error",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            renderCurrentTab(preserveScroll = true)
+                        }
+                    }
                 },
                 MasterSheetUi.SheetOption("P", "Single P — Day Shift", "1 Hajri (08:00 AM – 08:00 PM)", "#ECFDF5", "#047857") { applyStatus("PRESENT_DAY") },
                 MasterSheetUi.SheetOption("🌙", "Single P — Night Shift", "1 Hajri (08:00 PM – 08:00 AM)", "#EEF2FF", "#3730A3") { applyStatus("PRESENT_NIGHT") },
