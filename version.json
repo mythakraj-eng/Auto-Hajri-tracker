@@ -1,9 +1,9 @@
 {
-  "versionCode": 69,
-  "versionName": "11.29",
+  "versionCode": 70,
+  "versionName": "11.30",
   "workerApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Worker.apk",
   "masterApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Master.apk",
   "forceUpdate": false,
   "releaseNotes": "V11.8: 3-Step Visual + Kore Hindi Voice Permission Coach + Master AI Daily Attendance Audit Agent + Automated 08:15 AM/PM Cloud Audit + Play Protect Clean",
-  "changelog": "V11.29 Update Voice Notification Restored: Dedicated high-priority Kore Hindi voice notification channel + lightweight 6-hour background OTA check + robust AudioAttributes voice playback inside update sheet"
+  "changelog": "V11.30 Detailed Live Loom & Working Dots: Live detailed Power Loom + Worker animation strictly on Today's on-duty row + sequential 'working....' animated dots in cell after P"
 }
