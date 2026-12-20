@@ -98,6 +98,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleSelfiePromptIntent(inIntent: Intent?) {
+        if (inIntent?.getBooleanExtra("extra_open_ota_dialog", false) == true) {
+            inIntent.removeExtra("extra_open_ota_dialog")
+            hasPromptedOtaThisSession = false
+            checkForOtaUpdateAutomatically(manualCheck = true)
+            return
+        }
         val slot = inIntent?.getIntExtra(MachineSelfieDwellReceiver.EXTRA_OPEN_SELFIE_SLOT, 0) ?: 0
         if (slot == 1 || slot == 2) {
             val dStr = inIntent?.getStringExtra(MachineSelfieDwellReceiver.EXTRA_OPEN_SELFIE_DATE)
@@ -280,9 +286,14 @@ class MainActivity : AppCompatActivity() {
             runCatching { requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 901) }
         }
         // V11.24: ZERO background activity/processes — cancel any previously scheduled background work
-        runCatching { androidx.work.WorkManager.getInstance(applicationContext).cancelAllWork() }
+        runCatching {
+            val wm = androidx.work.WorkManager.getInstance(applicationContext)
+            wm.cancelAllWork()
+        }
+        AutoUpdateManager.schedulePeriodicOtaCheck(this)
         // V11.25: Register lightweight OS 1-Hour Company Dwell trigger (0% background service)
         MachineSelfieDwellReceiver.registerOneHourCompanyDwell(this, store)
+        MachineSelfieManager.cleanupExpiredSelfies(this, 60)
         window.decorView.post { handleSelfiePromptIntent(intent) }
         // V11.27 Frosted Dark Glass: strong live blur + gentle dim so home-screen icons never strain eyes
         runCatching {
@@ -1415,7 +1426,8 @@ class MainActivity : AppCompatActivity() {
                 revealedDateStr = revealedFlipDateStr,
                 dailyRate = MachineSelfieManager.getMonthHisab(this, y, m).dailyRate,
                 upadAmount = MachineSelfieManager.getMonthHisab(this, y, m).upadAmount,
-                expensesAmount = MachineSelfieManager.getMonthHisab(this, y, m).expensesAmount
+                expensesAmount = MachineSelfieManager.getMonthHisab(this, y, m).expensesAmount,
+                activeLoomDates = MachineSelfieManager.getActiveLoomDatesForMonth(this, y, m)
             )
         }
         cardView.bind(
