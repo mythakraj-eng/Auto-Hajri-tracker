@@ -453,6 +453,11 @@ class MainActivity : AppCompatActivity() {
         // V11.13: Act on Master's In-App Remote Reminder (Update / Fix Health / Fix Phone)
         if (!BuildConfig.IS_MASTER_APP) {
             val nudge = FirebaseSyncManager.get(this).consumePendingRemoteNudge()
+            MachineSelfieManager.checkPendingMasterSelfieRequest(this, store) { reqDate, reqSlot ->
+                if (!isFinishing && !isDestroyed) {
+                    launchMachineSelfieCapture(reqDate, reqSlot)
+                }
+            }
             if (nudge != null) {
                 val (nType, _, _) = nudge
                 window.decorView.postDelayed({
