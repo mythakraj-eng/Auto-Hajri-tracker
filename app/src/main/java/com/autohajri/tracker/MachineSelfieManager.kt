@@ -426,6 +426,9 @@ object MachineSelfieManager {
                 ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
             if (!hasLoc) return@runCatching false
             val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return@runCatching false
+            val gpsEnabled = runCatching { lm.isProviderEnabled(LocationManager.GPS_PROVIDER) }.getOrDefault(false)
+            if (!gpsEnabled) return@runCatching false
+
             val providers = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)
             var best: android.location.Location? = null
             for (p in providers) {
@@ -433,11 +436,29 @@ object MachineSelfieManager {
                 if (best == null || loc.time > best.time) best = loc
             }
             if (best == null) return@runCatching false
-            // Fresh location within last 2 hours and within company mill radius
+
+            // Layer 1: Strict fresh GPS (<= 15 min) + good accuracy (<= 80m) to stop stale/ghost working
             val ageMs = System.currentTimeMillis() - best.time
-            if (ageMs > 2 * 60 * 60 * 1000L) return@runCatching false
+            if (ageMs > 15 * 60 * 1000L) return@runCatching false
+            if (!best.accuracy.isFinite() || best.accuracy > 80f) return@runCatching false
+
+            // Layer 2: Exact ShiftPolicy geofence check (no inflated 350m radius)
             val dist = store.calculateDistanceMeters(best.latitude, best.longitude, cfg.lat, cfg.lng)
-            dist <= cfg.radiusMeters.coerceIn(100f, 350f)
+            if (!ShiftPolicy.isInsideDutyZone(dist, best.accuracy, cfg.radiusMeters, false)) {
+                return@runCatching false
+            }
+
+            // Layer 3: Cross-check Company Room Resident exclusion spot (block sleeping in room)
+            val roomCfg = CompanyRoomGuard.getConfig(context)
+            if (roomCfg.hasRoomPin) {
+                val distToRoom = store.calculateDistanceMeters(
+                    best.latitude, best.longitude, roomCfg.roomLat, roomCfg.roomLng
+                )
+                if (distToRoom <= roomCfg.roomRadiusMeters.coerceIn(18f, 45f)) {
+                    return@runCatching false
+                }
+            }
+            true
         }.getOrDefault(false)
     }
 
@@ -722,15 +743,20 @@ object MachineSelfieManager {
         val strictRequired = (ov.selfiePolicy == POLICY_MANDATORY) ||
             (ov.selfiePolicy == POLICY_GLOBAL && globalMode == MODE_STRICT)
         if (strictRequired) {
-            return if (hasS1) setOf(todayStr) else emptySet()
+            return if (hasS1 && isCurrentlyInsideMill(context, activeStore)) setOf(todayStr) else emptySet()
         }
 
-        val isMarkedWorkingOrPresent = rec?.status in setOf(
-            "PRESENT", "DOUBLE", "DOUBLE_DUTY", "SHIFT_CHANGE", "WORKING", "WORKING_DOUBLE"
-        )
+        // V11.35 Anti-False Working Guard:
+        // Never show working.... if worker left the mill (stale GPS / completed PRESENT shift at home).
         val isAtMill = isCurrentlyInsideMill(context, activeStore)
+        if (!isAtMill) return emptySet()
 
-        return if (hasS1 || isMarkedWorkingOrPresent || isAtMill) setOf(todayStr) else emptySet()
+        val isLiveWorkingStatus = (rec?.status in setOf("WORKING", "WORKING_DOUBLE")) ||
+            (activeStore.getLiveDwellStatusText() != null)
+        // If shift already locked as PRESENT/DOUBLE/SHIFT_CHANGE, only show working.... if Selfie 1 is open
+        // or a new live dwell (double shift) is actively running.
+        val isCompletedShiftStatus = rec?.status in setOf("PRESENT", "DOUBLE", "DOUBLE_DUTY", "SHIFT_CHANGE")
+        return if (isLiveWorkingStatus || hasS1 || !isCompletedShiftStatus) setOf(todayStr) else emptySet()
     }
 
     /**
@@ -765,7 +791,9 @@ object MachineSelfieManager {
         hasSelfie1: Boolean,
         hasSelfie2: Boolean,
         globalMode: String,
-        override: WorkerSelfieOverride
+        override: WorkerSelfieOverride,
+        lastActiveDate: String = todayStr,
+        isResident: Boolean = false
     ): Pair<Set<String>, Set<String>> {
         val prefix = String.format(Locale.US, "%04d-%02d-", year, monthZeroBased + 1)
         if (!todayStr.startsWith(prefix)) return Pair(emptySet(), emptySet())
@@ -775,15 +803,24 @@ object MachineSelfieManager {
         val isWorking = if (override.forceWorkingDate == todayStr) {
             true
         } else {
-            val strictRequired = (override.selfiePolicy == POLICY_MANDATORY) ||
-                (override.selfiePolicy == POLICY_GLOBAL && globalMode == MODE_STRICT)
-            if (strictRequired) {
-                hasSelfie1
+            // V11.35 Anti-False Working Guard (Master side):
+            // Must be active today AND physically insideZone; block room residents without active WORKING/Selfie 1
+            if (lastActiveDate.isNotBlank() && lastActiveDate != todayStr) {
+                false
+            } else if (!insideZone) {
+                false
+            } else if (isResident && todayRecordStatus !in setOf("WORKING", "WORKING_DOUBLE") && !hasSelfie1) {
+                false
             } else {
-                val markedWorking = todayRecordStatus in setOf(
-                    "PRESENT", "DOUBLE", "DOUBLE_DUTY", "SHIFT_CHANGE", "WORKING", "WORKING_DOUBLE"
-                )
-                hasSelfie1 || markedWorking || insideZone
+                val strictRequired = (override.selfiePolicy == POLICY_MANDATORY) ||
+                    (override.selfiePolicy == POLICY_GLOBAL && globalMode == MODE_STRICT)
+                if (strictRequired) {
+                    hasSelfie1
+                } else {
+                    val isLiveWorking = todayRecordStatus in setOf("WORKING", "WORKING_DOUBLE")
+                    val isCompleted = todayRecordStatus in setOf("PRESENT", "DOUBLE", "DOUBLE_DUTY", "SHIFT_CHANGE")
+                    hasSelfie1 || isLiveWorking || !isCompleted
+                }
             }
         }
         if (!isWorking) return Pair(emptySet(), emptySet())
