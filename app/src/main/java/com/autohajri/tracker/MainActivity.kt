@@ -472,12 +472,16 @@ class MainActivity : AppCompatActivity() {
                 }, 700L)
             }
         }
+        if (!BuildConfig.IS_MASTER_APP) {
+            WorkerVoicePromptManager.runCardOpenChecks(this, store) { refreshAll() }
+        }
         checkForOtaUpdateAutomatically()
         refreshAll()
     }
 
     override fun onPause() {
         super.onPause()
+        WorkerVoicePromptManager.stopSpeaking()
         FirebaseSyncManager.get(this).stopRealtimeListener()
         FirebaseSyncManager.get(this).unregisterUiSyncListener(uiSyncCallback)
     }
