@@ -1788,7 +1788,9 @@ class MasterExecutiveDashboard(
                     hasSelfie2 = todaySelfiePresence[w.deviceId]?.second == true,
                     globalMode = selfieRulesSnapshot.globalMode,
                     override = selfieRulesSnapshot.overrides[w.deviceId]
-                        ?: MachineSelfieManager.getLocalWorkerOverride(activity, w.deviceId)
+                        ?: MachineSelfieManager.getLocalWorkerOverride(activity, w.deviceId),
+                    lastActiveDate = w.lastActiveDate,
+                    isResident = w.isResident
                 ).first,
                 pendingSelfieDates = MachineSelfieManager.computeRemoteWorkerLoomState(
                     year = y,
@@ -1800,7 +1802,9 @@ class MasterExecutiveDashboard(
                     hasSelfie2 = todaySelfiePresence[w.deviceId]?.second == true,
                     globalMode = selfieRulesSnapshot.globalMode,
                     override = selfieRulesSnapshot.overrides[w.deviceId]
-                        ?: MachineSelfieManager.getLocalWorkerOverride(activity, w.deviceId)
+                        ?: MachineSelfieManager.getLocalWorkerOverride(activity, w.deviceId),
+                    lastActiveDate = w.lastActiveDate,
+                    isResident = w.isResident
                 ).second
             )
         }
