@@ -1,9 +1,9 @@
 {
-  "versionCode": 74,
-  "versionName": "11.34",
+  "versionCode": 75,
+  "versionName": "11.35",
   "workerApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Worker.apk",
   "masterApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Master.apk",
   "forceUpdate": false,
   "releaseNotes": "V11.8: 3-Step Visual + Kore Hindi Voice Permission Coach + Master AI Daily Attendance Audit Agent + Automated 08:15 AM/PM Cloud Audit + Play Protect Clean",
-  "changelog": "V11.34 Working-First Rule + Master Live Control: Worker shows live Power Loom + working.... even without selfie upload (with amber pending indicator), plus Master Global Selfie Rule toggle (Optional / Pending / Strict) and per-worker Force Working / Stop Working / Selfie Exempt controls synced via Firebase RTDB."
+  "changelog": "V11.35 Voice Name & GPS/Permission Alerts + Anti-False Working: (1) Card kholte hi missing-name workers ko Hindi voice + written prompt, (2) GPS/Location/Background/Battery/Notification band hone par Hindi voice + high-priority alert + 1-tap fix, (3) 4-layer anti-false working guard (15-min fresh GPS, <=80m accuracy, ShiftPolicy geofence, Company Room guard & Master live sync)."
 }
