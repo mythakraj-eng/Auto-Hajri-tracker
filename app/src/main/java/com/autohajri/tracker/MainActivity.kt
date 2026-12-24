@@ -285,14 +285,16 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             runCatching { requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 901) }
         }
-        // V11.24: ZERO background activity/processes — cancel any previously scheduled background work
-        runCatching {
-            val wm = androidx.work.WorkManager.getInstance(applicationContext)
-            wm.cancelAllWork()
+        // V11.36: Zero-Miss Auto P & Auto A — restore lightweight OS-scheduled workers, shift boundary alarms & geofences (Worker APK only)
+        if (!BuildConfig.IS_MASTER_APP) {
+            runCatching { GuardianWorker.schedule(applicationContext) }
+            runCatching { AutoAbsentWorker.schedule(applicationContext) }
+            runCatching { SyncFlushWorker.schedule(applicationContext) }
+            runCatching { ShiftBoundaryAlarmReceiver.scheduleNextBoundaryPulse(applicationContext) }
+            runCatching { reRegisterGeofenceIfConfigured() }
+            runCatching { MachineSelfieDwellReceiver.registerOneHourCompanyDwell(this, store) }
         }
         AutoUpdateManager.schedulePeriodicOtaCheck(this)
-        // V11.25: Register lightweight OS 1-Hour Company Dwell trigger (0% background service)
-        MachineSelfieDwellReceiver.registerOneHourCompanyDwell(this, store)
         MachineSelfieManager.cleanupExpiredSelfies(this, 60)
         window.decorView.post { handleSelfiePromptIntent(intent) }
         // V11.27 Frosted Dark Glass: strong live blur + gentle dim so home-screen icons never strain eyes
@@ -474,6 +476,22 @@ class MainActivity : AppCompatActivity() {
         }
         if (!BuildConfig.IS_MASTER_APP) {
             WorkerVoicePromptManager.runCardOpenChecks(this, store) { refreshAll() }
+            // V11.36: On-Open Catch-Up Sweep for any missed Auto A past days + live Auto P evaluation
+            val appCtx = applicationContext
+            Thread {
+                runCatching {
+                    FullShiftLedgerEngine.finalizeCompletedShiftLedgersIfEligible(appCtx, store)
+                    AutoAbsentWorker.verifyContinuousShiftRollover(appCtx)
+                    AutoAbsentWorker.checkPastDaysAbsent(appCtx)
+                    ShiftBoundaryAlarmReceiver.scheduleNextBoundaryPulse(appCtx)
+                    if (store.getConfig().isSet) {
+                        ActiveDwellVerificationWorker.triggerImmediateCheck(appCtx)
+                    }
+                }
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) refreshAll()
+                }
+            }.start()
         }
         checkForOtaUpdateAutomatically()
         refreshAll()

@@ -212,15 +212,22 @@ class MachineSelfieDwellReceiver : BroadcastReceiver() {
         val store = AttendanceStore(context)
         val (_, dutyDate) = store.resolveShiftAndDutyDate()
 
+        // V11.36: Hardware 15-min company dwell ALWAYS triggers Auto P presence verification (even for selfie-exempt workers)
+        if (action == ACTION_COMPANY_DWELL_1H) {
+            val dwellEvent = GeofencingEvent.fromIntent(intent)
+            if (dwellEvent != null && dwellEvent.hasError()) return
+            if (dwellEvent != null && dwellEvent.geofenceTransition != Geofence.GEOFENCE_TRANSITION_DWELL) return
+            if (!BuildConfig.IS_MASTER_APP) {
+                runCatching { ActiveDwellVerificationWorker.triggerImmediateCheck(context.applicationContext) }
+            }
+        }
+
         val localDevId = runCatching { FirebaseSyncManager.get(context).deviceId() }.getOrDefault("")
         if (localDevId.isNotBlank() && MachineSelfieManager.isWorkerSelfieExempt(context, localDevId)) {
             return
         }
         when (action) {
             ACTION_COMPANY_DWELL_1H -> {
-                val event = GeofencingEvent.fromIntent(intent)
-                if (event != null && event.hasError()) return
-                if (event != null && event.geofenceTransition != Geofence.GEOFENCE_TRANSITION_DWELL) return
 
                 if (MachineSelfieManager.getSelfieEntry(context, dutyDate, 1) == null) {
                     postSelfiePromptNotification(

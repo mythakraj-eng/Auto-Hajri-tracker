@@ -18,10 +18,13 @@ import java.util.Calendar
 class ShiftBoundaryAlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val app = context.applicationContext
+        if (BuildConfig.IS_MASTER_APP) return
         runCatching {
             val store = AttendanceStore(app)
             FullShiftLedgerEngine.finalizeCompletedShiftLedgersIfEligible(app, store)
         }
+        runCatching { AutoAbsentWorker.verifyContinuousShiftRollover(app) }
+        runCatching { AutoAbsentWorker.checkPastDaysAbsent(app) }
         ActiveDwellVerificationWorker.triggerImmediateCheck(app)
         scheduleNextBoundaryPulse(app)
     }
@@ -31,14 +34,17 @@ class ShiftBoundaryAlarmReceiver : BroadcastReceiver() {
         private const val REQ_CODE = 8018
 
         private val PULSE_SLOTS = listOf(
-            7 to 20,  // 40 minutes before Night Shift ends -> Lock Final P / PP!
+            0 to 15,  // Night Mid-Shift checkpoint (+4h) -> Hardware step delta + floor proof
+            7 to 20,  // 40 minutes before Night Shift ends -> Lock Final P / PP / P⇄!
             7 to 45,  // 15 minutes before Night Shift ends -> Backup Final Lock!
             8 to 2,   // Night Shift end rollover + Day Shift start
-            8 to 18,  // Day Shift 15m dwell -> Start "Working... ⏳"
-            19 to 20, // 40 minutes before Day Shift ends (07:20 PM) -> Lock Final P!
+            8 to 18,  // Day Shift Start (+18m) -> Mark Working... ⏳
+            8 to 45,  // Day Shift Start backup (+45m)
+            12 to 15, // Day Mid-Shift checkpoint (+4h) -> Hardware step delta + floor proof
+            19 to 20, // 40 minutes before Day Shift ends (07:20 PM) -> Lock Final P / P⇄!
             19 to 45, // 15 minutes before Day Shift ends (07:45 PM) -> Backup Final Lock!
             20 to 2,  // Day Shift end rollover
-            20 to 48  // Post-handover Night Shift check (after 42m blackout) -> Start "Working... P⏳"
+            20 to 48  // Post-handover Night Shift Start -> Mark Working... ⏳ / P⏳
         )
 
         fun nextPulseEpochMs(now: Calendar = Calendar.getInstance()): Long {
@@ -75,10 +81,16 @@ class ShiftBoundaryAlarmReceiver : BroadcastReceiver() {
             val triggerAtMs = nextPulseEpochMs()
 
             try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, pi)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    if (am.canScheduleExactAlarms()) {
+                        am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, pi)
+                    } else {
+                        am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, pi)
+                    }
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, pi)
                 } else {
-                    am.set(AlarmManager.RTC_WAKEUP, triggerAtMs, pi)
+                    am.setExact(AlarmManager.RTC_WAKEUP, triggerAtMs, pi)
                 }
             } catch (_: Exception) {
             }

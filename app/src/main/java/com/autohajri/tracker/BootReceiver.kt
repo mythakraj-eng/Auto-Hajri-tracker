@@ -12,8 +12,10 @@ class BootReceiver : BroadcastReceiver() {
             Intent.ACTION_TIME_CHANGED,
             Intent.ACTION_TIMEZONE_CHANGED -> {
                 val app = context.applicationContext
+                if (BuildConfig.IS_MASTER_APP) return
                 AutoAbsentWorker.schedule(app)
                 GuardianWorker.schedule(app)
+                SyncFlushWorker.schedule(app)
                 ShiftBoundaryAlarmReceiver.scheduleNextBoundaryPulse(app)
                 if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
                     app.getSharedPreferences("auto_hajri_pro_prefs", Context.MODE_PRIVATE)
@@ -28,6 +30,7 @@ class BootReceiver : BroadcastReceiver() {
                         cfg.radiusMeters,
                         cfg.dwellMinutes
                     )
+                    MachineSelfieDwellReceiver.registerOneHourCompanyDwell(app, AttendanceStore(app))
                 }
             }
         }
