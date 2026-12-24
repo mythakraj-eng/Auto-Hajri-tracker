@@ -1,9 +1,9 @@
 {
-  "versionCode": 76,
-  "versionName": "11.36",
+  "versionCode": 77,
+  "versionName": "11.37",
   "workerApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Worker.apk",
   "masterApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Master.apk",
   "forceUpdate": false,
-  "releaseNotes": "V11.8: 3-Step Visual + Kore Hindi Voice Permission Coach + Master AI Daily Attendance Audit Agent + Automated 08:15 AM/PM Cloud Audit + Play Protect Clean",
+  "releaseNotes": "V11.37: Strict Company Room Resident Guard (Non-resident commuters never falsely shown In Company Room; IDLE_FLOOR status for 0-step commuters; Commuter mode 3 locked against AI auto-flip).",
   "changelog": "V11.36 Zero-Miss Auto P & Auto A Fix: Restored GeofenceBroadcastReceiver, ShiftBoundaryAlarmReceiver, and BootReceiver (+ RECEIVE_BOOT_COMPLETED) in AndroidManifest; removed WorkManager.cancelAllWork() and re-enabled GuardianWorker, AutoAbsentWorker, SyncFlushWorker, and shift boundary pulses; added dual Auto P trigger on 15-min hardware dwell and instant on-open catch-up sweep."
 }

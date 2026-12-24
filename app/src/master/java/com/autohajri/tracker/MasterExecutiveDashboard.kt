@@ -2032,25 +2032,39 @@ class MasterExecutiveDashboard(
         val isOutside = w.aiLearnedZoneOverride == "OUTSIDE" ||
             !w.insideZone || rawDistM > 260f || rawDistM > maxAllowedFence
 
-        val isLearnedRoomOrZeroStepResident = !isOutside && w.aiLearnedZoneOverride != "FLOOR" && (
+        // V11.37 Strict Company Room Resident Gate:
+        // Never classify a Daily Commuter (roomMode == 3) or non-resident as "In Company Room".
+        val isExplicitCommuter = w.roomMode == 3 && !w.hasLockedRoomPin && w.aiLearnedZoneOverride != "ROOM"
+        val isActualRoomResident = !isExplicitCommuter && (
+            w.aiLearnedZoneOverride == "ROOM" ||
+                w.hasLockedRoomPin ||
+                w.roomMode == 1 ||
+                w.roomMode == 2 ||
+                w.isResident
+            )
+
+        val isLearnedRoomOrZeroStepResident = !isOutside && isActualRoomResident && w.aiLearnedZoneOverride != "FLOOR" && (
             w.aiLearnedZoneOverride == "ROOM" ||
                 w.todayBadge == "🏠" ||
                 w.isSeedEchoZeroSteps ||
-                (w.shiftSteps == 0 && (w.isResident || w.hasLockedRoomPin || w.aiScore <= 25 || w.aiMode.contains("ROOM/REST", ignoreCase = true))) ||
+                w.shiftSteps == 0 ||
                 (w.shiftSteps < 45 && w.hasLockedRoomPin)
             )
 
-        val isWorkingNow = !isOutside && !isLearnedRoomOrZeroStepResident && (
+        val isCommuterStaleSeedEcho = !isOutside && !isActualRoomResident && w.isSeedEchoZeroSteps &&
+            w.todayStatus !in setOf("WORKING", "WORKING_DOUBLE")
+
+        val isWorkingNow = !isOutside && !isLearnedRoomOrZeroStepResident && !isCommuterStaleSeedEcho && (
             w.todayStatus == "WORKING" || w.todayStatus == "WORKING_DOUBLE" || w.shiftSteps >= 80
             )
 
-        val isIdleZeroSteps = !isOutside && !isLearnedRoomOrZeroStepResident && w.shiftSteps == 0
+        val isIdleZeroSteps = !isOutside && !isLearnedRoomOrZeroStepResident && !isCommuterStaleSeedEcho && w.shiftSteps == 0
 
         val zoneCat = when {
-            isOutside -> "OUTSIDE"
+            isOutside || isCommuterStaleSeedEcho -> "OUTSIDE"
             isLearnedRoomOrZeroStepResident -> "ROOM"
             isWorkingNow -> "WORKING"
-            isIdleZeroSteps -> "ROOM"
+            isIdleZeroSteps -> "IDLE_FLOOR"
             else -> "FLOOR"
         }
 
@@ -2115,6 +2129,11 @@ class MasterExecutiveDashboard(
                 "Working Floor",
                 "#0284C7"
             )
+            "IDLE_FLOOR" -> Triple(
+                "🟡 Inside Factory (Idle · ${w.shiftSteps} Steps · Commuter)",
+                "Idle on Floor",
+                "#CA8A04"
+            )
             else -> Triple(
                 "🟢 Verified on Machine Floor ($distFormatted · ${w.shiftSteps} Steps)",
                 "Machine Floor",
@@ -2128,7 +2147,8 @@ class MasterExecutiveDashboard(
             } else {
                 "🚫 Outside Factory Perimeter ($distFormatted away) — Auto-Dwelling Paused until Gate Re-Entry"
             }
-            "ROOM" -> "🧠 AI Spatio-Temporal Filter: 0 Physical Steps + Room/Off-Duty Signature — Filtered out of Machine Floor into Company Room Zone"
+            "ROOM" -> "🧠 AI Spatio-Temporal Filter: 0 Physical Steps + Room Resident Signature — Filtered out of Machine Floor into Company Room Zone"
+            "IDLE_FLOOR" -> "🟡 Commuter Inside Factory Gate (0 Steps) — Waiting for Floor Movement (Not a Company Room Resident)"
             else -> {
                 val shiftM = w.rlDriftMeters.toInt()
                 if (shiftM > 0) {

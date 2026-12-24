@@ -842,12 +842,12 @@ object AutonomousFactoryMapper {
                         .apply()
                 }
                 shiftSteps == 0 && (hr >= 21 || hr in 0..6) -> {
-                    prefs.edit()
-                        .putInt("sleeping_room_cells", (prefs.getInt("sleeping_room_cells", 2) + 1).coerceAtMost(16))
-                        .putString("commute_profile", "RESIDENT_ROOM")
-                        .apply()
-                    if (CompanyRoomGuard.getModeInt(appCtx) == 3) {
-                        CompanyRoomGuard.setMode(appCtx, 0)
+                    // V11.37: Respect explicit Daily Commuter mode (3) — never auto-flip commuters into Company Room residents!
+                    if (CompanyRoomGuard.getModeInt(appCtx) != 3) {
+                        prefs.edit()
+                            .putInt("sleeping_room_cells", (prefs.getInt("sleeping_room_cells", 2) + 1).coerceAtMost(16))
+                            .putString("commute_profile", "RESIDENT_ROOM")
+                            .apply()
                     }
                 }
             }

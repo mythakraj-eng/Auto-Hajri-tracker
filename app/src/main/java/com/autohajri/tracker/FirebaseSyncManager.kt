@@ -1196,10 +1196,12 @@ class FirebaseSyncManager private constructor(context: Context) {
         freezeWorkerEdit: Boolean,
         onComplete: (Boolean) -> Unit
     ) {
+        val effectiveResident = (roomMode == 1 || roomMode == 2) || (roomMode != 3 && lockCurrentSpotAsRoomPin)
         cachedWorkersMap[targetDeviceId]?.let { cur ->
             cachedWorkersMap[targetDeviceId] = cur.copy(
                 roomMode = roomMode,
-                isResident = roomMode != 3 || lockCurrentSpotAsRoomPin,
+                isResident = effectiveResident,
+                hasLockedRoomPin = if (roomMode == 3 && !lockCurrentSpotAsRoomPin) false else (lockCurrentSpotAsRoomPin || cur.hasLockedRoomPin),
                 dutyRadiusMeters = radiusMeters,
                 dwellMinutes = dwellMinutes,
                 weekOffDay = weekOffDay,
@@ -1224,7 +1226,10 @@ class FirebaseSyncManager private constructor(context: Context) {
             val (code, _) = httpWriteWithQueue("PUT", "$RTDB_BASE_URL/workers/$targetDeviceId/remote_settings.json", payload.toString())
             val profPatch = JSONObject().apply {
                 put("roomMode", roomMode)
-                put("isResident", roomMode != 3 || lockCurrentSpotAsRoomPin)
+                put("isResident", effectiveResident)
+                if (roomMode == 3 && !lockCurrentSpotAsRoomPin) {
+                    put("hasLockedRoomPin", false)
+                }
                 put("dutyRadius", radiusMeters.toDouble())
                 put("dwellMinutes", dwellMinutes)
                 put("weekOffDay", weekOffDay)
@@ -1532,9 +1537,16 @@ class FirebaseSyncManager private constructor(context: Context) {
             put("shiftSteps", shiftSteps)
             put("dwellMinutes", cfg.dwellMinutes)
             put("weekOffDay", cfg.weekOffDay)
-            put("roomMode", CompanyRoomGuard.modeToInt(roomCfg.mode))
+            val roomModeInt = CompanyRoomGuard.modeToInt(roomCfg.mode)
+            val computedResident = roomModeInt != 3 && (
+                roomCfg.hasRoomPin ||
+                    roomModeInt == 1 ||
+                    roomModeInt == 2 ||
+                    WorkEnvironmentClassifier.isAutoDetectedCompanyResident(appContext)
+                )
+            put("roomMode", roomModeInt)
             put("workerSettingsLockedByMaster", dutyPrefs.getBoolean("worker_settings_locked_by_master", false))
-            put("isResident", roomCfg.hasRoomPin || WorkEnvironmentClassifier.isAutoDetectedCompanyResident(appContext))
+            put("isResident", computedResident)
             put("distanceMeters", if (lastDist >= 0f) lastDist.toDouble() else 0.0)
             put("insideZone", insideZone)
             put("aiScore", aiScore)
@@ -1830,8 +1842,20 @@ class FirebaseSyncManager private constructor(context: Context) {
                 wSteps in 1..45 && (hasRoomPinLocked || p.optBoolean("isResident", false)) -> minOf(wAiScore, 28)
                 else -> wAiScore
             }
+            val wRoomModeCheck = p.optInt("roomMode", 0)
+            val wEffectiveResident = wRoomModeCheck != 3 && (
+                p.optBoolean("isResident", false) ||
+                    hasRoomPinLocked ||
+                    wRoomModeCheck == 1 ||
+                    wRoomModeCheck == 2 ||
+                    learnedZoneOverride == "ROOM"
+                )
             val bayesianAiMode = if (bayesianFloorScore <= 22 && wSteps == 0) {
-                "ROOM/REST CLUSTER (${100 - bayesianFloorScore}/100) · AI Learned: Company Room / Off-Duty (0 Physical Steps)"
+                if (wEffectiveResident) {
+                    "ROOM/REST CLUSTER (${100 - bayesianFloorScore}/100) · AI Learned: Company Room / Off-Duty (0 Physical Steps)"
+                } else {
+                    "IDLE / OFF-DUTY (${100 - bayesianFloorScore}/100) · Commuter (0 Physical Steps)"
+                }
             } else {
                 wAiMode.ifBlank { "Spatial RL + 10-Sensor Habit AI Active" }
             }
