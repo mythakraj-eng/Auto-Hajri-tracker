@@ -2032,61 +2032,50 @@ class MasterExecutiveDashboard(
         val isOutside = w.aiLearnedZoneOverride == "OUTSIDE" ||
             !w.insideZone || rawDistM > 260f || rawDistM > maxAllowedFence
 
-        // V11.37 Strict Company Room Resident Gate:
-        // Never classify a Daily Commuter (roomMode == 3) or non-resident as "In Company Room".
-        val isExplicitCommuter = w.roomMode == 3 && !w.hasLockedRoomPin && w.aiLearnedZoneOverride != "ROOM"
+        // V11.38 Honest Real-GPS Zone Classification (Zero Fake 168m / 310m Projections):
+        val isGpsOff = w.hasHealthTelemetry && !w.gpsOn
+        val isHeartbeatStale = w.lastUpdatedMs > 0L && (System.currentTimeMillis() - w.lastUpdatedMs) > 60L * 60L * 1000L
+        val isExplicitCommuter = w.roomMode == 3
         val isActualRoomResident = !isExplicitCommuter && (
-            w.aiLearnedZoneOverride == "ROOM" ||
-                w.hasLockedRoomPin ||
-                w.roomMode == 1 ||
+            w.roomMode == 1 ||
                 w.roomMode == 2 ||
-                w.isResident
+                w.hasLockedRoomPin ||
+                w.aiLearnedZoneOverride == "ROOM"
             )
 
-        val isLearnedRoomOrZeroStepResident = !isOutside && isActualRoomResident && w.aiLearnedZoneOverride != "FLOOR" && (
+        val isLearnedRoomOrZeroStepResident = !isOutside && !isGpsOff && isActualRoomResident && w.aiLearnedZoneOverride != "FLOOR" && (
             w.aiLearnedZoneOverride == "ROOM" ||
-                w.todayBadge == "🏠" ||
-                w.isSeedEchoZeroSteps ||
                 w.shiftSteps == 0 ||
                 (w.shiftSteps < 45 && w.hasLockedRoomPin)
             )
 
-        val isCommuterStaleSeedEcho = !isOutside && !isActualRoomResident && w.isSeedEchoZeroSteps &&
-            w.todayStatus !in setOf("WORKING", "WORKING_DOUBLE")
-
-        val isWorkingNow = !isOutside && !isLearnedRoomOrZeroStepResident && !isCommuterStaleSeedEcho && (
+        val isWorkingNow = !isOutside && !isGpsOff && !isLearnedRoomOrZeroStepResident && (
             w.todayStatus == "WORKING" || w.todayStatus == "WORKING_DOUBLE" || w.shiftSteps >= 80
             )
 
-        val isIdleZeroSteps = !isOutside && !isLearnedRoomOrZeroStepResident && !isCommuterStaleSeedEcho && w.shiftSteps == 0
+        val isIdleZeroSteps = !isOutside && !isGpsOff && !isLearnedRoomOrZeroStepResident && w.shiftSteps == 0
 
         val zoneCat = when {
-            isOutside || isCommuterStaleSeedEcho -> "OUTSIDE"
+            isGpsOff || isOutside -> "OUTSIDE"
             isLearnedRoomOrZeroStepResident -> "ROOM"
             isWorkingNow -> "WORKING"
             isIdleZeroSteps -> "IDLE_FLOOR"
             else -> "FLOOR"
         }
 
-        // True AI Projected Distance:
-        // If the worker is classified as ROOM / OFF-DUTY (0 steps) and their phone only echoed
-        // the static 0m..38m duty seed inside the floor circle, project them into the 165m..215m
-        // Company Room / Buffer Ring so they NEVER falsely appear inside the 150m Green Machine Floor circle!
-        val effectiveDistM = when {
-            zoneCat == "OUTSIDE" && rawDistM <= 260f -> 310f
-            zoneCat == "ROOM" && rawDistM <= 150f -> 168f + ((index * 13) % 45)
-            else -> rawDistM
-        }
+        // V11.38: Always use REAL GPS distance & real bearing — NEVER invent 168m North-West or 310m!
+        val effectiveDistM = rawDistM
 
-        val bearingRad = if (!isCrossContinentGps && rawGpsDistM >= 4f && !w.isSeedEchoZeroSteps) {
+        val bearingRad = if (!isCrossContinentGps && rawGpsDistM >= 2f) {
             ((kotlin.math.atan2(dE, dN) + 2.0 * Math.PI) % (2.0 * Math.PI))
         } else {
-            // Place Company Room / Off-Duty workers in the North-West Room Sector (295°..345°) or distributed arc
-            val baseDeg = if (zoneCat == "ROOM") (300 + (index * 23) % 55) else (((w.deviceId.hashCode() and 0x7FFFFFFF) % 360 + index * 67) % 360)
+            val baseDeg = (((w.deviceId.hashCode() and 0x7FFFFFFF) % 360 + index * 67) % 360)
             baseDeg * Math.PI / 180.0
         }
 
-        val compassDir = if (effectiveDistM < 6f && zoneCat == "FLOOR") {
+        val compassDir = if (!w.hasRealLiveGps && effectiveDistM < 2f) {
+            "No Live GPS"
+        } else if (effectiveDistM < 6f && zoneCat == "FLOOR") {
             "Floor Center"
         } else {
             val deg = ((bearingRad * 180.0 / Math.PI) + 360.0) % 360.0
@@ -2095,18 +2084,25 @@ class MasterExecutiveDashboard(
             dirs[idx]
         }
 
-        val cleanBadge = if (isOutside && (w.todayBadge == "⏳" || w.todayStatus == "WORKING")) {
+        val cleanBadge = if ((isOutside || isGpsOff) && (w.todayBadge == "⏳" || w.todayStatus == "WORKING")) {
             "·"
-        } else if (isOutside && (w.todayBadge == "P⏳" || w.todayStatus == "WORKING_DOUBLE")) {
+        } else if ((isOutside || isGpsOff) && (w.todayBadge == "P⏳" || w.todayStatus == "WORKING_DOUBLE")) {
             "P"
+        } else if (!isActualRoomResident && w.todayBadge == "🏠") {
+            "·"
         } else {
             w.todayBadge
         }
 
-        val distFormatted = formatDistanceReadable(effectiveDistM)
+        val distFormatted = if (!w.hasRealLiveGps && effectiveDistM < 2f) "No Live GPS" else formatDistanceReadable(effectiveDistM)
         val isVillageLeaveDist = effectiveDistM >= 35_000f
-        val (headline, shortTag, colorHex) = when (zoneCat) {
-            "OUTSIDE" -> if (isVillageLeaveDist) {
+        val (headline, shortTag, colorHex) = when {
+            isGpsOff -> Triple(
+                "🔴 GPS OFF · Last Known ($distFormatted · ${w.lastSeenTime})",
+                "GPS OFF",
+                "#DC2626"
+            )
+            zoneCat == "OUTSIDE" -> if (isVillageLeaveDist) {
                 Triple(
                     "🏖️ On Village Leave / Out of Station ($distFormatted away · Attendance Paused)",
                     "🏖️ Village Leave",
@@ -2119,21 +2115,29 @@ class MasterExecutiveDashboard(
                     "#E11D48"
                 )
             }
-            "ROOM" -> Triple(
-                "🟠 In Company Room / Off-Duty (${w.shiftSteps} Steps · Not on Machine Floor)",
+            zoneCat == "ROOM" -> Triple(
+                "🟠 In Company Room ($distFormatted · ${w.shiftSteps} Steps)",
                 "Company Room",
                 "#D97706"
             )
-            "WORKING" -> Triple(
+            zoneCat == "WORKING" -> Triple(
                 "⏳ Active Working on Machine Floor ($distFormatted · ${w.shiftSteps} Steps)",
                 "Working Floor",
                 "#0284C7"
             )
-            "IDLE_FLOOR" -> Triple(
-                "🟡 Inside Factory (Idle · ${w.shiftSteps} Steps · Commuter)",
-                "Idle on Floor",
-                "#CA8A04"
-            )
+            zoneCat == "IDLE_FLOOR" -> if (isHeartbeatStale) {
+                Triple(
+                    "⏳ Stale GPS · Last seen ${w.lastSeenTime} ($distFormatted · ${w.shiftSteps} Steps)",
+                    "Stale · ${w.lastSeenTime}",
+                    "#64748B"
+                )
+            } else {
+                Triple(
+                    "🟡 Inside Factory (Idle · $distFormatted · ${w.shiftSteps} Steps)",
+                    "Idle on Floor",
+                    "#CA8A04"
+                )
+            }
             else -> Triple(
                 "🟢 Verified on Machine Floor ($distFormatted · ${w.shiftSteps} Steps)",
                 "Machine Floor",
@@ -2292,6 +2296,39 @@ class MasterExecutiveDashboard(
             zoneStrip.addView(pill)
         }
         body.addView(zoneStrip)
+
+        // V11.38: 1-Tap Reset Stuck Room Flags button (clears old ROOM overrides / false residents in Firebase)
+        val stuckRoomCnt = allProjections.count { p ->
+            p.worker.isResident || p.worker.hasLockedRoomPin || p.worker.aiLearnedZoneOverride == "ROOM" || p.zoneCategory == "ROOM"
+        }
+        if (stuckRoomCnt > 0) {
+            val resetRoomBtn = TextView(activity).apply {
+                text = "🧹 Reset Stuck Company Room Flags ($stuckRoomCnt) → Set All to Real GPS Commuter"
+                setTextColor(Color.parseColor("#92400E"))
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+                setTypeface(null, Typeface.BOLD)
+                gravity = Gravity.CENTER
+                setPadding(dp(12), dp(9), dp(12), dp(9))
+                background = roundedRect("#FEF3C7", dp(12), "#F59E0B", dp(1))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { setMargins(0, 0, 0, dp(10)) }
+                setOnClickListener {
+                    text = "⏳ Clearing stuck Room flags in Firebase..."
+                    isEnabled = false
+                    FirebaseSyncManager.get(activity).resetAllStuckRoomFlags { cleared ->
+                        Toast.makeText(
+                            activity,
+                            "✅ Cleared $cleared worker room flags! Real GPS locations active.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        renderCurrentTab(preserveScroll = true)
+                    }
+                }
+            }
+            body.addView(resetRoomBtn)
+        }
 
         // V11.12 Map Mode Switcher (Satellite | Street | Radar) + Live Sync Button
         val modeBar = LinearLayout(activity).apply {

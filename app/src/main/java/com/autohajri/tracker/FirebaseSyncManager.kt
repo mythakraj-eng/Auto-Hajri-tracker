@@ -109,7 +109,8 @@ data class FirebaseWorkerNode(
     val switchSignalLng: Double = 0.0,
     val switchSignalDistKm: Float = 0f,
     val switchSignalDays: Int = 0,
-    val companyHistoryJson: String = ""
+    val companyHistoryJson: String = "",
+    val lastUpdatedMs: Long = 0L
 )
 
 class FirebaseSyncManager private constructor(context: Context) {
@@ -671,24 +672,20 @@ class FirebaseSyncManager private constructor(context: Context) {
                 "OUTSIDE" -> 4
                 else -> 88
             }
-            val newDist = when (learnedZone) {
-                "ROOM" -> if (cur.distanceMeters < 155f) 168f else cur.distanceMeters
-                "OUTSIDE" -> if (cur.distanceMeters < 275f) 320f else cur.distanceMeters
-                else -> if (cur.distanceMeters > 140f) 24f else cur.distanceMeters
-            }
+            val isRoomTeach = learnedZone == "ROOM"
             val newInside = learnedZone != "OUTSIDE"
-            val newRes = learnedZone == "ROOM" || cur.isResident
+            val clearOverride = if (isRoomTeach) "ROOM" else ""
             cachedWorkersMap[targetDeviceId] = cur.copy(
-                aiLearnedZoneOverride = learnedZone,
-                hasLockedRoomPin = learnedZone == "ROOM" || cur.hasLockedRoomPin,
-                isSeedEchoZeroSteps = learnedZone == "ROOM" || learnedZone == "OUTSIDE",
-                isResident = newRes,
+                aiLearnedZoneOverride = clearOverride,
+                hasLockedRoomPin = isRoomTeach,
+                roomMode = if (isRoomTeach) 1 else 3,
+                isSeedEchoZeroSteps = false,
+                isResident = isRoomTeach,
                 insideZone = newInside,
-                distanceMeters = newDist,
                 aiScore = newScore,
                 aiMode = when (learnedZone) {
                     "ROOM" -> "ROOM/REST CLUSTER (88/100) · AI Supervised: Verified in Company Room"
-                    "OUTSIDE" -> "OUTSIDE PERIMETER (96/100) · AI Supervised: Verified Outside Company"
+                    "OUTSIDE" -> "OUTSIDE PERIMETER (96/100) · AI Supervised: Verified Outside Company (Commuter)"
                     else -> "WORK CLUSTER (88/100) · AI Supervised: Verified on Machine Floor"
                 }
             )
@@ -698,28 +695,28 @@ class FirebaseSyncManager private constructor(context: Context) {
         fastExecutor.execute {
             val now = System.currentTimeMillis()
             val cur = cachedWorkersMap[targetDeviceId]
+            val isRoomTeach = learnedZone == "ROOM"
             val settingsPatch = JSONObject().apply {
-                put("aiLearnedZoneOverride", learnedZone)
-                if (learnedZone == "ROOM") {
-                    put("lockCurrentAsRoomPin", true)
-                    put("roomMode", 1)
-                    if (cur != null && cur.lastLat != 0.0) {
-                        put("roomPinLat", cur.lastLat)
-                        put("roomPinLng", cur.lastLng)
-                    }
+                put("aiLearnedZoneOverride", if (isRoomTeach) "ROOM" else "")
+                put("lockCurrentAsRoomPin", isRoomTeach)
+                put("roomMode", if (isRoomTeach) 1 else 3)
+                if (isRoomTeach && cur != null && cur.lastLat != 0.0) {
+                    put("roomPinLat", cur.lastLat)
+                    put("roomPinLng", cur.lastLng)
                 }
                 put("pushedAtMs", now)
             }
             httpWriteWithQueue("PATCH", "$RTDB_BASE_URL/workers/$targetDeviceId/remote_settings.json", settingsPatch.toString())
 
             val profPatch = JSONObject().apply {
-                put("aiLearnedZoneOverride", learnedZone)
+                put("aiLearnedZoneOverride", if (isRoomTeach) "ROOM" else "")
+                put("roomMode", if (isRoomTeach) 1 else 3)
+                put("isResident", isRoomTeach)
+                put("hasLockedRoomPin", isRoomTeach)
                 if (cur != null) {
                     put("aiScore", cur.aiScore)
                     put("aiMode", cur.aiMode)
-                    put("isResident", cur.isResident)
                     put("insideZone", cur.insideZone)
-                    put("distanceMeters", cur.distanceMeters.toDouble())
                 }
             }
             val (code, _) = httpWriteWithQueue("PATCH", "$RTDB_BASE_URL/workers/$targetDeviceId/profile.json", profPatch.toString())
@@ -1197,11 +1194,13 @@ class FirebaseSyncManager private constructor(context: Context) {
         onComplete: (Boolean) -> Unit
     ) {
         val effectiveResident = (roomMode == 1 || roomMode == 2) || (roomMode != 3 && lockCurrentSpotAsRoomPin)
+        val clearStuckRoom = roomMode == 3 && !lockCurrentSpotAsRoomPin
         cachedWorkersMap[targetDeviceId]?.let { cur ->
             cachedWorkersMap[targetDeviceId] = cur.copy(
                 roomMode = roomMode,
                 isResident = effectiveResident,
-                hasLockedRoomPin = if (roomMode == 3 && !lockCurrentSpotAsRoomPin) false else (lockCurrentSpotAsRoomPin || cur.hasLockedRoomPin),
+                hasLockedRoomPin = if (clearStuckRoom) false else (lockCurrentSpotAsRoomPin || cur.hasLockedRoomPin),
+                aiLearnedZoneOverride = if (clearStuckRoom) "" else cur.aiLearnedZoneOverride,
                 dutyRadiusMeters = radiusMeters,
                 dwellMinutes = dwellMinutes,
                 weekOffDay = weekOffDay,
@@ -1215,6 +1214,9 @@ class FirebaseSyncManager private constructor(context: Context) {
             val payload = JSONObject().apply {
                 put("roomMode", roomMode)
                 put("lockCurrentAsRoomPin", lockCurrentSpotAsRoomPin)
+                if (clearStuckRoom) {
+                    put("aiLearnedZoneOverride", "")
+                }
                 put("roomPinLat", workerLiveLat)
                 put("roomPinLng", workerLiveLng)
                 put("radiusMeters", radiusMeters.toDouble())
@@ -1227,8 +1229,9 @@ class FirebaseSyncManager private constructor(context: Context) {
             val profPatch = JSONObject().apply {
                 put("roomMode", roomMode)
                 put("isResident", effectiveResident)
-                if (roomMode == 3 && !lockCurrentSpotAsRoomPin) {
+                if (clearStuckRoom) {
                     put("hasLockedRoomPin", false)
+                    put("aiLearnedZoneOverride", "")
                 }
                 put("dutyRadius", radiusMeters.toDouble())
                 put("dwellMinutes", dwellMinutes)
@@ -1237,6 +1240,56 @@ class FirebaseSyncManager private constructor(context: Context) {
             }
             httpWriteWithQueue("PATCH", "$RTDB_BASE_URL/workers/$targetDeviceId/profile.json", profPatch.toString())
             mainHandler.post { onComplete(code in 200..299) }
+        }
+    }
+
+    /**
+     * V11.38: 1-Tap Master Reset — clears all stuck aiLearnedZoneOverride="ROOM",
+     * false isResident=true, and accidental room pins across Firebase RTDB so commuters
+     * immediately display their real GPS location instead of fake "Company Room".
+     */
+    fun resetAllStuckRoomFlags(onComplete: (Int) -> Unit) {
+        val targets = cachedWorkersMap.values.filter { w ->
+            w.isResident || w.hasLockedRoomPin || w.aiLearnedZoneOverride == "ROOM" || w.roomMode != 3
+        }
+        if (targets.isEmpty()) {
+            mainHandler.post { onComplete(0) }
+            return
+        }
+        for (w in targets) {
+            cachedWorkersMap[w.deviceId] = w.copy(
+                roomMode = 3,
+                isResident = false,
+                hasLockedRoomPin = false,
+                aiLearnedZoneOverride = "",
+                isSeedEchoZeroSteps = false,
+                todayBadge = if (w.todayBadge == "🏠") "·" else w.todayBadge
+            )
+        }
+        notifyAllInterfacesChanged()
+
+        fastExecutor.execute {
+            val now = System.currentTimeMillis()
+            var count = 0
+            for (w in targets) {
+                val id = w.deviceId
+                val remPatch = JSONObject().apply {
+                    put("roomMode", 3)
+                    put("lockCurrentAsRoomPin", false)
+                    put("aiLearnedZoneOverride", "")
+                    put("pushedAtMs", now)
+                }
+                val profPatch = JSONObject().apply {
+                    put("roomMode", 3)
+                    put("isResident", false)
+                    put("hasLockedRoomPin", false)
+                    put("aiLearnedZoneOverride", "")
+                }
+                httpWriteWithQueue("PATCH", "$RTDB_BASE_URL/workers/$id/remote_settings.json", remPatch.toString())
+                httpWriteWithQueue("PATCH", "$RTDB_BASE_URL/workers/$id/profile.json", profPatch.toString())
+                count++
+            }
+            mainHandler.post { onComplete(count) }
         }
     }
 
@@ -1538,12 +1591,8 @@ class FirebaseSyncManager private constructor(context: Context) {
             put("dwellMinutes", cfg.dwellMinutes)
             put("weekOffDay", cfg.weekOffDay)
             val roomModeInt = CompanyRoomGuard.modeToInt(roomCfg.mode)
-            val computedResident = roomModeInt != 3 && (
-                roomCfg.hasRoomPin ||
-                    roomModeInt == 1 ||
-                    roomModeInt == 2 ||
-                    WorkEnvironmentClassifier.isAutoDetectedCompanyResident(appContext)
-                )
+            // V11.38: Explicit Company Room Resident ONLY (never auto-mark commuters as residents)
+            val computedResident = (roomModeInt == 1 || roomModeInt == 2) || (roomModeInt != 3 && roomCfg.hasRoomPin)
             put("roomMode", roomModeInt)
             put("workerSettingsLockedByMaster", dutyPrefs.getBoolean("worker_settings_locked_by_master", false))
             put("isResident", computedResident)
@@ -1794,7 +1843,11 @@ class FirebaseSyncManager private constructor(context: Context) {
                 else -> rawTodayStatus
             }
 
-            val badge = statusToBadge(status, p.optBoolean("isResident", false))
+            val snapRoomMode = p.optInt("roomMode", 0)
+            val snapRemSettings = node.optJSONObject("remote_settings")
+            val snapHasPin = snapRemSettings?.optBoolean("lockCurrentAsRoomPin", false) == true
+            val snapExplicitRes = snapRoomMode != 3 && (snapRoomMode == 1 || snapRoomMode == 2 || snapHasPin)
+            val badge = statusToBadge(status, snapExplicitRes)
 
             val calcUnits = if (recMap.isNotEmpty()) recMap.values.sumOf { it.hajriUnits() } else p.optInt("totalUnits", 0)
             val calcDouble = if (recMap.isNotEmpty()) recMap.values.count { it.status == "DOUBLE" } else p.optInt("doubleCount", 0)
@@ -1892,7 +1945,7 @@ class FirebaseSyncManager private constructor(context: Context) {
                     shiftSteps = wSteps,
                     distanceMeters = wDistM,
                     insideZone = wInside,
-                    isResident = p.optBoolean("isResident", false),
+                    isResident = snapExplicitRes,
                     aiScore = bayesianFloorScore,
                     aiMode = bayesianAiMode,
                     rlDriftMeters = p.optDouble("rlDriftMeters", 0.0).toFloat(),
@@ -1922,7 +1975,8 @@ class FirebaseSyncManager private constructor(context: Context) {
                     switchSignalLng = p.optDouble("switchSignalLng", 0.0),
                     switchSignalDistKm = p.optDouble("switchSignalDistKm", 0.0).toFloat(),
                     switchSignalDays = p.optInt("switchSignalDays", 0),
-                    companyHistoryJson = p.optString("companyHistoryJson", "")
+                    companyHistoryJson = p.optString("companyHistoryJson", ""),
+                    lastUpdatedMs = p.optLong("updatedAt", 0L)
                 )
             )
         }
