@@ -1293,6 +1293,26 @@ class FirebaseSyncManager private constructor(context: Context) {
         }
     }
 
+    /**
+     * V11.39: Master -> Worker 100% In-App Hindi Voice Fix Trigger (No WhatsApp needed).
+     */
+    fun sendRemoteHindiVoiceFix(targetDeviceId: String, workerName: String, onComplete: (Boolean) -> Unit = {}) {
+        fastExecutor.execute {
+            val now = System.currentTimeMillis()
+            val patch = JSONObject().apply {
+                put("voiceFixTriggerMs", now)
+                put("voiceFixWorkerName", workerName)
+                put("pushedAtMs", now)
+            }
+            val (code, _) = httpWriteWithQueue(
+                "PATCH",
+                "$RTDB_BASE_URL/workers/$targetDeviceId/remote_settings.json",
+                patch.toString()
+            )
+            mainHandler.post { onComplete(code in 200..299) }
+        }
+    }
+
     fun syncRecord(record: HajriRecord) {
         val myId = deviceId()
         cachedWorkersMap[myId]?.let { cur ->
@@ -1357,6 +1377,15 @@ class FirebaseSyncManager private constructor(context: Context) {
             val (sCode, sRaw) = httpRequest("GET", "$RTDB_BASE_URL/workers/$devId/remote_settings.json", null)
             if (sCode in 200..299 && !sRaw.isNullOrBlank() && sRaw != "null") {
                 val sObj = JSONObject(sRaw)
+                // V11.39: Check for Master's In-App Hindi Voice Fix trigger (works for all workers, zero WhatsApp)
+                val vFixMs = sObj.optLong("voiceFixTriggerMs", 0L)
+                if (vFixMs > dutyPrefs.getLong("applied_voice_fix_ms", 0L)) {
+                    dutyPrefs.edit().putLong("applied_voice_fix_ms", vFixMs).apply()
+                    WorkerVoicePromptManager.triggerRemoteVoiceAlertFromBackground(
+                        appContext,
+                        sObj.optString("voiceFixWorkerName", "")
+                    )
+                }
                 val sEpoch = sObj.optLong("pushedAtMs", 0L)
                 if (sEpoch > dutyPrefs.getLong("applied_remote_settings_epoch", 0L)) {
                     val newRoomMode = sObj.optInt("roomMode", -1)

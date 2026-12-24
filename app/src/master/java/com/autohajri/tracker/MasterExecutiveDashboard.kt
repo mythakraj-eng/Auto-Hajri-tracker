@@ -758,7 +758,7 @@ class MasterExecutiveDashboard(
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             })
             fixBar.addView(TextView(activity).apply {
-                text = "⚡ Fix All"
+                text = "🔊 Voice Fix All"
                 setTextColor(Color.WHITE)
                 setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
                 setTypeface(null, Typeface.BOLD)
@@ -766,33 +766,24 @@ class MasterExecutiveDashboard(
                 background = roundedRect("#E11D48", dp(9))
                 setOnClickListener {
                     val fb = FirebaseSyncManager.get(activity)
-                    val oldApkNames = mutableListOf<String>()
-                    var nudgedCnt = 0
+                    var sentCnt = 0
                     for (iw in homeIssueWorkers) {
                         val b = evaluateWorkerHealthBadge(iw)
-                        if (b.level == "OLD_APK") {
-                            oldApkNames.add(iw.name)
-                        } else {
-                            val nType = if (b.issues.any { it.contains("Phone", ignoreCase = true) }) "FIX_PHONE" else "FIX_HEALTH"
-                            fb.sendRemoteNudge(
-                                iw.deviceId,
-                                nType,
-                                if (nType == "FIX_PHONE") "📱 Apna 10-Digit Mobile Number Daalein" else "🩺 Auto Hajri Setting Fix Karein",
-                                "Kripya Auto Hajri kholkar 1 tap mein fix karein (${b.issues.joinToString(", ")})."
-                            )
-                            nudgedCnt++
-                        }
+                        val nType = if (b.issues.any { it.contains("Phone", ignoreCase = true) }) "FIX_PHONE" else "FIX_HEALTH"
+                        fb.sendRemoteHindiVoiceFix(iw.deviceId, iw.name)
+                        fb.sendRemoteNudge(
+                            iw.deviceId,
+                            nType,
+                            if (nType == "FIX_PHONE") "📱 Apna 10-Digit Mobile Number Daalein" else "🔊 Auto Hajri Voice Fix",
+                            "Kripya Auto Hajri kholkar 1 tap mein fix karein (${b.issues.joinToString(", ")})."
+                        )
+                        sentCnt++
                     }
-                    if (oldApkNames.isNotEmpty()) {
-                        val apkUrl = "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Worker.apk"
-                        val waMsg = "Namaste ${oldApkNames.joinToString(", ")}, Auto Hajri Pro ka naya update aa gaya hai. Is link par tap karke update kar lein: $apkUrl"
-                        Toast.makeText(activity, "🔔 Sent $nudgedCnt in-app alerts · Opening WhatsApp for ${oldApkNames.size} old APK", Toast.LENGTH_LONG).show()
-                        runCatching {
-                            activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/?text=${Uri.encode(waMsg)}")))
-                        }
-                    } else {
-                        Toast.makeText(activity, "🔔 Sent high-priority fix alerts to $nudgedCnt workers!", Toast.LENGTH_LONG).show()
-                    }
+                    Toast.makeText(
+                        activity,
+                        "🔊 Sent In-App Hindi Voice Fix to all $sentCnt workers (No WhatsApp)!",
+                        Toast.LENGTH_LONG
+                    ).show()
                 }
             })
             body.addView(fixBar)
@@ -1534,6 +1525,38 @@ class MasterExecutiveDashboard(
         actionRow.addView(btnCall)
         actionRow.addView(btnWa)
         pCard.addView(actionRow)
+
+        // V11.39: 1-Tap In-App Hindi Voice Fix Button (zero WhatsApp)
+        val btnVoiceFix = TextView(activity).apply {
+            text = "🔊 Send In-App Hindi Voice Fix (GPS / Permission Wizard)"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            background = roundedRect("#EA580C", dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(8), 0, 0) }
+            setOnClickListener {
+                val fb = FirebaseSyncManager.get(activity)
+                fb.sendRemoteHindiVoiceFix(w.deviceId, w.name) { ok ->
+                    Toast.makeText(
+                        activity,
+                        if (ok) "🔊 Hindi Voice Fix sent to ${w.name}'s app!" else "⚠️ Queued Hindi Voice Fix (will sync online)",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+                fb.sendRemoteNudge(
+                    w.deviceId,
+                    "FIX_HEALTH",
+                    "🔊 Auto Hajri: Setting Theek Karein",
+                    "Kripya Auto Hajri kholein — Hindi voice aapko 10 second mein step-by-step guide karegi."
+                )
+            }
+        }
+        pCard.addView(btnVoiceFix)
 
         val sysCard = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL

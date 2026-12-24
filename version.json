@@ -1,9 +1,9 @@
 {
-  "versionCode": 78,
-  "versionName": "11.38",
+  "versionCode": 79,
+  "versionName": "11.39",
   "workerApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Worker.apk",
   "masterApkUrl": "https://github.com/mythakraj-eng/Auto-Hajri-tracker/releases/download/latest-apk/AutoHajriPro_Master.apk",
   "forceUpdate": false,
-  "releaseNotes": "V11.38: Real GPS Only (Zero fake 168m/310m projections), Explicit Room Residents Only, Honest GPS OFF & Stale (>60m) status, and 1-Tap Reset Stuck Room Flags in Live Zone.",
+  "releaseNotes": "V11.39: 100% In-App Hindi Voice Fix Wizard for ALL Workers (1-button step-by-step Location, All-Time, GPS & Battery guidance + Master 1-Tap Voice Fix & Voice Fix All, zero WhatsApp).",
   "changelog": "V11.36 Zero-Miss Auto P & Auto A Fix: Restored GeofenceBroadcastReceiver, ShiftBoundaryAlarmReceiver, and BootReceiver (+ RECEIVE_BOOT_COMPLETED) in AndroidManifest; removed WorkManager.cancelAllWork() and re-enabled GuardianWorker, AutoAbsentWorker, SyncFlushWorker, and shift boundary pulses; added dual Auto P trigger on 15-min hardware dwell and instant on-open catch-up sweep."
 }

@@ -279,50 +279,78 @@ object WorkerVoicePromptManager {
     fun checkAndPromptHealthVoiceIfNeeded(
         activity: Activity,
         store: AttendanceStore,
-        onFixed: () -> Unit
+        onFixed: () -> Unit,
+        forceShow: Boolean = false
     ) {
         if (BuildConfig.IS_MASTER_APP || activity.isFinishing || activity.isDestroyed) return
 
         val health = runCatching { AppHealthManager.inspect(activity, store) }.getOrNull() ?: return
         val issues = mutableListOf<Pair<String, String>>() // (Label, Short Voice Phrase)
 
-        if (!health.gpsOn) {
-            issues.add("📍 GPS / Location BAND hai" to "aapke phone ka GPS band hai")
-        }
         if (!health.permFineLoc) {
-            issues.add("🔐 Location Permission BAND hai" to "location permission band hai")
+            issues.add("1. 🔐 Location Permission BAND hai" to "location permission band hai")
         } else if (!health.permBgLoc) {
-            issues.add("🌐 Background Location ('Allow All The Time') BAND hai" to "background location permission band hai")
+            issues.add("2. 🌐 Background Location ('Allow All The Time') BAND hai" to "background location 'Allow all the time' band hai")
+        }
+        if (!health.gpsOn) {
+            issues.add("3. 📍 Phone ka GPS BAND hai" to "phone ka GPS band hai")
         }
         if (!health.batteryUnrestricted) {
-            issues.add("🔋 Battery Optimization ON hai (Unrestricted chahiye)" to "battery setting unrestricted nahi hai")
+            issues.add("4. 🔋 Battery Restricted hai (Unrestricted chahiye)" to "battery setting unrestricted nahi hai")
         }
         if (!health.notifAllowed) {
-            issues.add("🔔 Notification Permission BAND hai" to "notification band hai")
-        }
-
-        val nm = activity.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-        if (issues.isEmpty()) {
-            runCatching { nm?.cancel(NOTIF_ID_HEALTH_VOICE) }
-            return
+            issues.add("5. 🔔 Notification BAND hai" to "notification band hai")
         }
 
         val prefs = activity.getSharedPreferences(PREFS_VOICE, Context.MODE_PRIVATE)
-        val now = System.currentTimeMillis()
-        val voiceReasons = issues.joinToString(", aur ") { it.second }
-        val voiceLine = "Dhyan dein! $voiceReasons. Sahi auto hajri ke liye kripya abhi chalu karein."
+        val nm = activity.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        val profName = FirebaseSyncManager.get(activity).getLocalProfile().name.trim()
+        val workerGreeting = if (!isWorkerNameMissing(profName)) "Namaste $profName ji!" else "Namaste!"
 
-        // 1. High-Priority System Notification (30-min cooldown)
+        if (issues.isEmpty()) {
+            runCatching { nm?.cancel(NOTIF_ID_HEALTH_VOICE) }
+            if (prefs.getBoolean("was_guided_fixing", false)) {
+                prefs.edit().putBoolean("was_guided_fixing", false).putBoolean("pending_master_voice_fix", false).apply()
+                speakHindi(activity, "Shabash! $workerGreeting Aapki Auto Hajri ab 100 percent chalu ho gayi hai.")
+                Toast.makeText(activity, "✅ Auto Hajri 100% Healthy & Active!", Toast.LENGTH_LONG).show()
+                onFixed()
+            }
+            return
+        }
+
+        val pendingMasterFix = prefs.getBoolean("pending_master_voice_fix", false)
+        val now = System.currentTimeMillis()
+
+        // V11.39 Step-by-Step Personalized Hindi Voice Instruction for the exact next missing setting
+        val stepVoiceLine = when {
+            !health.permFineLoc ->
+                "$workerGreeting Aapki Auto Hajri ke liye location permission band hai. Neeche hare button par dabayein aur Allow chunein."
+            !health.permBgLoc ->
+                "$workerGreeting Bahut badhiya! Ab Allow all the time chunein taaki screen band hone par bhi aapki hajri lag sake."
+            !health.gpsOn ->
+                "$workerGreeting Aapke phone ka GPS band hai. Neeche hare button par dabakar Location chalu kar dein."
+            !health.batteryUnrestricted ->
+                "$workerGreeting Aakhiri kadam! Battery ko Unrestricted karein taaki Auto Hajri background mein band na ho."
+            else ->
+                "$workerGreeting Notification chalu karein taaki hajri aur update ki jaankari milti rahe."
+        }
+        val voiceLine = stepVoiceLine
+
+        // 1. High-Priority System Notification (30-min cooldown, bypassed on Master trigger)
         val lastNotifMs = prefs.getLong("last_health_notif_ms", 0L)
-        if (now - lastNotifMs >= HEALTH_NOTIF_COOLDOWN_MS) {
+        if (forceShow || pendingMasterFix || now - lastNotifMs >= HEALTH_NOTIF_COOLDOWN_MS) {
             postHealthAlertNotification(activity, issues.map { it.first })
             prefs.edit().putLong("last_health_notif_ms", now).apply()
         }
 
-        // 2. Compact Floating Voice + Written Dialog (10-min cooldown so user isn't stuck in a loop)
+        // 2. Compact Floating Step-by-Step Voice + Written Dialog (bypassed on Master trigger)
         val lastDialogMs = prefs.getLong("last_health_dialog_ms", 0L)
-        if (now - lastDialogMs < HEALTH_DIALOG_COOLDOWN_MS) return
-        prefs.edit().putLong("last_health_dialog_ms", now).apply()
+        if (!forceShow && !pendingMasterFix && now - lastDialogMs < HEALTH_DIALOG_COOLDOWN_MS) return
+        prefs.edit()
+            .putLong("last_health_dialog_ms", now)
+            .putBoolean("pending_master_voice_fix", false)
+            .putBoolean("was_guided_fixing", true)
+            .apply()
 
         val d = activity.resources.displayMetrics.density
         fun dp(v: Int) = (v * d).toInt()
@@ -393,10 +421,11 @@ object WorkerVoicePromptManager {
         }
 
         val primaryLabel = when {
-            !health.gpsOn -> "📍 GPS Chalu Karein"
-            !health.permFineLoc || !health.permBgLoc -> "🔐 Permission Fix Karein"
-            !health.batteryUnrestricted -> "🔋 Battery Unrestricted Karein"
-            else -> "🔔 Notification Chalu Karein"
+            !health.permFineLoc -> "1. 📍 लोकेशन चालू करें (Allow)"
+            !health.permBgLoc -> "2. 🕒 हर समय लोकेशन (All Time)"
+            !health.gpsOn -> "3. 📡 GPS चालू करें"
+            !health.batteryUnrestricted -> "4. 🔋 बैटरी Unrestricted करें"
+            else -> "5. 🔔 नोटिफिकेशन चालू करें"
         }
 
         val btnRow = LinearLayout(activity).apply {
@@ -433,14 +462,14 @@ object WorkerVoicePromptManager {
             setOnClickListener {
                 stopSpeaking()
                 dialog.dismiss()
-                // Reset dialog cooldown so once they return from Settings we re-check immediately
-                prefs.edit().putLong("last_health_dialog_ms", 0L).apply()
+                // Reset dialog cooldown so once they return from Settings we advance to the next step immediately
+                prefs.edit().putLong("last_health_dialog_ms", 0L).putBoolean("was_guided_fixing", true).apply()
                 when {
-                    !health.gpsOn -> runCatching {
-                        activity.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
-                    }
                     !health.permFineLoc || !health.permBgLoc -> {
                         AppHealthManager.showManagerSheet(activity, store) { onFixed() }
+                    }
+                    !health.gpsOn -> runCatching {
+                        activity.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
                     }
                     !health.batteryUnrestricted -> runCatching {
                         activity.startActivity(OemBatteryHelper.buildBatteryWhitelistIntent(activity))
@@ -472,6 +501,58 @@ object WorkerVoicePromptManager {
         activeDialog = dialog
         dialog.show()
         speakHindi(activity, voiceLine)
+    }
+
+    /**
+     * V11.39: Called in background when Master taps "Send In-App Hindi Voice Fix" (zero WhatsApp).
+     * Immediately posts high-priority Hindi notification, speaks Hindi voice guidance, and arms
+     * the 1-button-at-a-time Hindi Wizard to pop up instantly when the worker opens the app.
+     */
+    fun triggerRemoteVoiceAlertFromBackground(context: Context, customWorkerName: String = "") {
+        if (BuildConfig.IS_MASTER_APP) return
+        val appCtx = context.applicationContext
+        val store = AttendanceStore(appCtx)
+        val health = runCatching { AppHealthManager.inspect(appCtx, store) }.getOrNull() ?: return
+
+        val issues = mutableListOf<String>()
+        val voiceParts = mutableListOf<String>()
+        if (!health.permFineLoc) {
+            issues.add("Location Permission BAND hai")
+            voiceParts.add("location permission band hai")
+        } else if (!health.permBgLoc) {
+            issues.add("Allow All The Time BAND hai")
+            voiceParts.add("background location band hai")
+        }
+        if (!health.gpsOn) {
+            issues.add("Phone ka GPS BAND hai")
+            voiceParts.add("phone ka GPS band hai")
+        }
+        if (!health.batteryUnrestricted) {
+            issues.add("Battery Restricted hai")
+            voiceParts.add("battery unrestricted nahi hai")
+        }
+        if (!health.notifAllowed) {
+            issues.add("Notification BAND hai")
+            voiceParts.add("notification band hai")
+        }
+
+        if (issues.isEmpty()) return
+
+        val prefs = appCtx.getSharedPreferences(PREFS_VOICE, Context.MODE_PRIVATE)
+        prefs.edit()
+            .putBoolean("pending_master_voice_fix", true)
+            .putLong("last_health_dialog_ms", 0L)
+            .putLong("last_health_notif_ms", System.currentTimeMillis())
+            .apply()
+
+        postHealthAlertNotification(appCtx, issues)
+
+        val localName = customWorkerName.ifBlank {
+            FirebaseSyncManager.get(appCtx).getLocalProfile().name.trim()
+        }
+        val greet = if (!isWorkerNameMissing(localName)) "Namaste $localName ji!" else "Namaste!"
+        val speech = "$greet Aapki Auto Hajri ruki hui hai kyunki ${voiceParts.joinToString(", aur ")}. Kripya Auto Hajri app kholkar hare button par dabayein aur 10 second mein theek karein."
+        mainHandler.post { speakHindi(appCtx, speech) }
     }
 
     private fun postHealthAlertNotification(context: Context, issueLabels: List<String>) {
